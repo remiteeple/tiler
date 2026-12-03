@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="tiler: a tiling window manager for Windows" width="100%">
+  <img src="assets/banner.svg" alt="tiler: a tiling window manager" width="100%">
 </p>
 
 <p align="center">
@@ -15,7 +15,8 @@
 tiler lays your windows out as tiles, side by side, so you don't have to resize and arrange them
 by hand. It sits in the system tray and you control it with the keyboard or the mouse.
 
-It's one small `.exe` with no installer and nothing running in the background but itself.
+It's one small program with no installer and nothing running in the background but itself. Today
+it runs on Windows; everything that talks to the system is in one module, so that others can follow.
 
 <p align="center">
   <img src="assets/tiling.gif" alt="Five windows open one after another and tiler arranges them: the first in the middle of a wide display, the others beside it" width="100%">
@@ -96,7 +97,7 @@ A layout decides where a new window goes. It is a short list of rules, written a
 rule that applies decides. On the layout page of the settings, **edit** opens the rules of the layout
 in use, to read or to change, and **new** starts a layout of your own from them. **apply** puts what
 you typed into effect; if it can't be read, the reason is shown with its line and nothing changes.
-The path of the file is shown under the editor: click it to see the file in Explorer.
+The path of the file is shown under the editor: click it to see the file in the file browser.
 
 ```xml
 <layout>

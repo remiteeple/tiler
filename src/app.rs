@@ -143,7 +143,7 @@ impl App {
         app.apply_settings();
         app.stay_alert();
         if app.settings.notify_virtual_desktop_service_incompatibility && !app.world.vd.can_switch() {
-            app.toast(headline("Tiler can't switch virtual desktops on this version of Windows"), 2 * TOAST_MS);
+            app.toast(headline("Tiler can't switch virtual desktops on this version of the system"), 2 * TOAST_MS);
         } else if app.settings.show_startup_window {
             let hotkey = app.settings.activation_hotkey.as_ref().map_or("the tray icon".to_string(), keys::keys_label);
             app.toast(headline(format!("Tiler is running. Press {hotkey}, then a command key.")), 2 * TOAST_MS);

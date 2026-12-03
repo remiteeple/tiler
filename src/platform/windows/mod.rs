@@ -202,6 +202,9 @@ pub fn set_timer(timer: Timer, interval: Option<u32>) {
     }
 }
 
+/// What this system calls the key that the core knows as the super key.
+pub const SUPER_KEY: &str = "Win";
+
 /// Aero Snap fights with tiling, so it is off while we run: for this session only, never in the
 /// user's profile. The profile therefore still says what the user wants, and that is what is put
 /// back at the end, also after an earlier run that ended without the chance to (it was killed).
