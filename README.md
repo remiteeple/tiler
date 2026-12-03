@@ -206,6 +206,18 @@ prints the case as a `SEED`, and `SEED=7 cargo test its_name` runs just that cas
 A release is a tag. Pushing one makes [CI](.github/workflows/ci.yml) test the code, build
 `tiler.exe` and publish it, with its SHA-256, as a GitHub release.
 
+The [Release](.github/workflows/release.yml) workflow does all of it: on the **Actions** page choose
+**Release**, then **Run workflow**, and type the new version (like `0.2.0`). Or from a terminal:
+
+```
+gh workflow run release.yml -f version=0.2.0
+```
+
+It sets the version in `Cargo.toml` and `Cargo.lock`, commits and tags that on the branch it was
+run from, and starts CI on the tag.
+
+The same by hand:
+
 1. Set the new `version` in `Cargo.toml`, then run `cargo test` (this also updates `Cargo.lock`).
 2. Commit both files.
 3. Tag the commit with the same version and push:
