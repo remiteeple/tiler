@@ -377,6 +377,9 @@ const GAME_FOLDERS: &[&str] = &["\\steamapps\\common\\", "\\epic games\\", "\\xb
 /// of Windows, and Java, which runs much besides games.
 const NOT_GAMES: &[&str] = &["\\epic games\\launcher\\", "\\riot games\\riot client\\", "\\windows\\system32\\", "\\windows\\syswow64\\", "\\java.exe", "\\javaw.exe"];
 
+/// Steam's own window is made with a library games use (its class is SDL_app), and is no game.
+const LAUNCHERS: &[&str] = &["\\steamwebhelper.exe", "\\steam.exe"];
+
 /// A game or a program that renders in 3D, as far as can be told from outside: by the class of its
 /// window, by the folder its executable is in, or because Windows itself has it down as a game.
 pub fn is_game(hwnd: WindowId) -> bool {
@@ -386,7 +389,8 @@ pub fn is_game(hwnd: WindowId) -> bool {
 fn looks_like_game(class: &str, path: &str, known: &[String]) -> bool {
     let path = path.to_lowercase();
     // The class of a window is proof on its own: Java opens a game's window with LWJGL or GLFW.
-    GAME_CLASSES.contains(&class) || !NOT_GAMES.iter().any(|part| path.contains(part)) && (GAME_FOLDERS.iter().any(|folder| path.contains(folder)) || known.contains(&path))
+    let game = GAME_CLASSES.contains(&class) || !NOT_GAMES.iter().any(|part| path.contains(part)) && (GAME_FOLDERS.iter().any(|folder| path.contains(folder)) || known.contains(&path));
+    game && !LAUNCHERS.iter().any(|exe| path.ends_with(exe))
 }
 
 /// The executables Windows has noted as games, for the Game Bar and Game Mode: full paths in lower case.
@@ -462,6 +466,14 @@ pub fn accent_color() -> Option<u32> {
     }
     let (mut color, mut opaque) = (0u32, 0);
     (unsafe { DwmGetColorizationColor(&mut color, &mut opaque) } == 0).then_some(color & 0xFFFFFF)
+}
+
+/// Whether the user's profile has windows snap to the edges of the screen (Settings, Multitasking):
+/// it does unless it says otherwise.
+pub fn wants_snap() -> bool {
+    let (mut text, mut size) = ([0u16; 8], 16u32);
+    let status = unsafe { RegGetValueW(HKEY_CURRENT_USER, wide("Control Panel\\Desktop").as_ptr(), wide("WindowArrangementActive").as_ptr(), RRF_RT_REG_SZ, null_mut(), text.as_mut_ptr() as *mut _, &mut size) };
+    !(status == 0 && text[0] == b'0' as u16)
 }
 
 fn registry_flag(key: &str, value: &str) -> Option<u32> {
@@ -624,5 +636,7 @@ mod tests {
         assert!(!looks_like_game("SunAwtFrame", r"C:\Java\bin\javaw.exe", &known) && looks_like_game("GLFW30", r"C:\Java\bin\javaw.exe", &known));
         assert!(!looks_like_game("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe", &known));
         assert!(!looks_like_game("", "", &known));
+        // Steam itself: its window is of a class that games have.
+        assert!(!looks_like_game("SDL_app", r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe", &[]) && looks_like_game("SDL_app", r"D:\Games\thing.exe", &[]));
     }
 }

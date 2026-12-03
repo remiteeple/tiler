@@ -70,20 +70,27 @@ thread_local! {
     static SHARED: RefCell<Shared> = RefCell::new(Shared::default());
 }
 
+/// The font of tab titles where the theme names none: the system's, or the monospaced one of the terminal look.
+pub(super) fn bar_face(mono: bool) -> &'static str {
+    match (mono, window::has_rounded_corners()) {
+        (true, true) => "Cascadia Mono",
+        (true, false) => "Consolas",
+        (false, true) => "Segoe UI Variable Text",
+        (false, false) => "Segoe UI",
+    }
+}
+
 impl Shared {
     fn font(&mut self, pixels: i32, face: Face) -> isize {
+        let named = self.theme.as_ref().and_then(|theme| theme.font.clone());
         *self.fonts.entry((pixels, face)).or_insert_with(|| unsafe {
             // What goes through `Canvas::text` needs greyscale smoothing (4): ClearType (5) has no single coverage.
-            let windows_11 = window::has_rounded_corners();
-            let mono = if windows_11 { "Cascadia Mono" } else { "Consolas" };
             let (name, weight, quality) = match face {
-                Face::Regular => (mono, 400, 5),
-                Face::Bold => (mono, 700, 5),
-                Face::Bar if windows_11 => ("Segoe UI Variable Text", 400, 4),
-                Face::Bar => ("Segoe UI", 400, 4),
-                Face::BarMono => (mono, 400, 4),
+                Face::Regular => (bar_face(true).to_string(), 400, 5),
+                Face::Bold => (bar_face(true).to_string(), 700, 5),
+                Face::Bar | Face::BarMono => (named.unwrap_or_else(|| bar_face(face == Face::BarMono).to_string()), 400, 4),
             };
-            CreateFontW(-pixels, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, quality, 0, wide(name).as_ptr()) as isize
+            CreateFontW(-pixels, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, quality, 0, wide(&name).as_ptr()) as isize
         })
     }
 
@@ -317,21 +324,24 @@ impl Canvas {
     }
 }
 
-/// The application's icon: three tiles in one colour and nothing else. Drawn on a 16-unit grid, so
-/// that it is crisp at 16 and 32 pixels.
+/// The application's icon: one rounded square in one colour, tiled in three by the gaps between its
+/// tiles, and the gaps are a T. The tiles are rounded where they meet the gaps too, as windows are:
+/// by two thirds of what the square itself is, which still shows at the size of the notification area.
 pub(super) fn logo(size: i32, color: u32) -> HICON {
-    let Some(mut canvas) = Canvas::new(size, size) else { return null_mut() };
-    let area = |left: i32, top: i32, right: i32, bottom: i32| RECT { left: left * size / 16, top: top * size / 16, right: right * size / 16, bottom: bottom * size / 16 };
-    for tile in [area(1, 1, 8, 15), area(10, 1, 15, 7), area(10, 9, 15, 15)] {
-        canvas.rounded(tile, size / 16, 0, 0, OPAQUE | color);
+    let (Some(mut canvas), Some(mut square)) = (Canvas::new(size, size), Canvas::new(size, size)) else { return null_mut() };
+    let units = |count: i32| count * size / 16;
+    // At any size the two gaps are as wide as each other, and the one down the middle is in the middle.
+    let gap = ((size / 8) & !1).max(2);
+    let (top, left) = (units(5), (size - gap) / 2);
+    for (left, top, right, bottom) in [(0, 0, size, top), (0, top + gap, left, size), (left + gap, top + gap, size, size)] {
+        canvas.rounded(RECT { left, top, right, bottom }, units(2), 0, 0, OPAQUE | color);
     }
-    // An icon takes its colours as they are; the canvas has them multiplied by their alpha, as layered
-    // windows want them, and that would darken the rounded corners.
-    for pixel in canvas.pixels() {
-        let alpha = *pixel >> 24;
-        if alpha != 0 && alpha != 255 {
-            *pixel = [16, 8, 0].iter().fold(alpha << 24, |out, shift| out | ((*pixel >> shift & 0xFF) * 255 / alpha).min(255) << shift);
-        }
+    // Outside, the three have the corners of the square they make up: a pixel is as solid as the lesser of the two.
+    square.rounded(RECT { left: 0, top: 0, right: size, bottom: size }, units(3), 0, 0, OPAQUE | color);
+    // An icon takes its colours as they are, not multiplied by their alpha as the canvas has them.
+    for (pixel, outer) in canvas.pixels().iter_mut().zip(square.pixels().iter()) {
+        let alpha = (*pixel >> 24).min(*outer >> 24);
+        *pixel = if alpha == 0 { 0 } else { alpha << 24 | color };
     }
     canvas.make_icon()
 }
@@ -797,7 +807,17 @@ impl Overlay {
     pub fn set_theme(&mut self, theme: Theme, font_size: i32, dark: bool) {
         // The windows are created to suit the theme (backdrop, corners): start over.
         self.reset();
-        SHARED.with_borrow_mut(|s| (s.theme, s.font_size, s.dark) = (Some(theme), font_size, dark));
+        SHARED.with_borrow_mut(|s| {
+            // The theme may name another font for the tabs: the ones made for the last theme go.
+            s.fonts.retain(|(_, face), font| {
+                let kept = matches!(face, Face::Regular | Face::Bold);
+                if !kept {
+                    unsafe { DeleteObject(*font as HGDIOBJ) };
+                }
+                kept
+            });
+            (s.theme, s.font_size, s.dark) = (Some(theme), font_size, dark);
+        });
     }
 
     /// Says where the bars belong and what is on them; `animate` takes them there.
@@ -1060,6 +1080,127 @@ mod tests {
         });
     }
 
+    /// `cargo test -- --ignored live_editing_and_sharing`: goes through the appearance, layout and
+    /// sharing pages of the settings window as a user would, and writes tiler-*.bmp pictures of them
+    /// to the temp directory. Tests write no files of the user's and leave the clipboard alone.
+    #[test]
+    #[ignore = "opens windows on the live desktop"]
+    fn live_editing_and_sharing() {
+        use super::super::config::{EV_BACK, EV_EDIT, EV_NAV, EV_ON, EV_PRIMARY, EV_RESET, LAYOUTS_PAGE, SEGMENTS, SHARING, THEME};
+        unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let mut config = ConfigWindow::open(&Settings::default(), 1.0);
+        let show = |config: &mut ConfigWindow, name: &str| {
+            unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (300 << 16 | 400) as LPARAM) };
+            config.animate(false);
+            pump();
+            snapshot(config.hwnd, name);
+        };
+        // As typing does: the text, and the mark that it was changed (0xB9: EM_SETMODIFY).
+        let type_in = |config: &ConfigWindow, text: &str| unsafe {
+            SetWindowTextW(GetDlgItem(config.hwnd, 4), wide(text).as_ptr());
+            SendMessageW(GetDlgItem(config.hwnd, 4), 0xB9, 1, 0);
+        };
+
+        // Appearance: the theme and what it is made of, on one page. An arrow changes the corners of
+        // the tab bars, and the theme as text says so.
+        config.on_event(EV_NAV, THEME as u32);
+        show(&mut config, "tiler-appearance.bmp");
+        let corners = config.row_of("tab bar corners (px)");
+        let ConfigOutcome::Saved { close: false, .. } = config.on_event(EV_ON, corners) else { panic!("not applied") };
+        let edit = config.row_of("the theme as text");
+        config.on_event(EV_PRIMARY, edit);
+        show(&mut config, "tiler-theme-editor.bmp");
+        let whole = config.source();
+        assert!(whole.contains("panel-bar {") && whole.contains("font-size: 12px") && whole.contains("border-radius: 5px"), "{whole}");
+        // What is typed is the theme once it is applied; back leaves the editor.
+        type_in(&config, &whole.replace("font-size: 12px", "font-size: 15px"));
+        let ConfigOutcome::Saved { close: false, .. } = config.on_event(EV_EDIT, 2) else { panic!("not applied") };
+        assert!(config.source().contains("font-size: 15px") && config.said() == "applied");
+        config.on_event(EV_EDIT, 0);
+        // The theme is no longer as it came. Undoing that is asked about first, and done at the second click.
+        let undo = config.row_of("undo your changes to this theme");
+        assert!(matches!(config.on_event(EV_PRIMARY, undo), ConfigOutcome::Nothing) && config.said().starts_with("click again"));
+        show(&mut config, "tiler-confirm.bmp");
+        assert!(matches!(config.on_event(EV_PRIMARY, undo), ConfigOutcome::Saved { close: false, .. }));
+        assert_eq!("terminal is as it came", config.said());
+
+        // Scrolled by the wheel (three notches away from the user: nine rows), the list glides: half-way
+        // there, rows are cut off where the list ends.
+        unsafe { SendMessageW(config.hwnd, WM_MOUSEWHEEL, (-360i32 as u32 as WPARAM) << 16, 0) };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        config.animate(true);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        config.animate(true);
+        pump();
+        snapshot(config.hwnd, "tiler-scrolling.bmp");
+        show(&mut config, "tiler-scrolled.bmp");
+        unsafe { SendMessageW(config.hwnd, WM_MOUSEWHEEL, (360u32 as WPARAM) << 16, 0) };
+
+        // The layout page: the rules of the layout are edited the same way. Rules that cannot be read
+        // change nothing and keep the editor open, with what is wrong with them below.
+        config.on_event(EV_NAV, LAYOUTS_PAGE as u32);
+        show(&mut config, "tiler-layout.bmp");
+        let rules = config.row_of("its rules");
+        config.on_event(EV_PRIMARY, rules);
+        assert!(config.source().contains("<use layout=\"MasterStack\"/>"), "{}", config.source());
+        type_in(&config, "<layout><place into=\"biggest\"/></layout>");
+        assert!(matches!(config.on_event(EV_EDIT, 0), ConfigOutcome::Nothing));
+        assert!(config.said().contains("is not a tile") && config.source().contains("biggest"), "{}", config.said());
+        show(&mut config, "tiler-layout-editor.bmp");
+        type_in(&config, "<layout>\r\n  <place when=\"tiles below 2\" new=\"tile\" main=\"70%\"/>\r\n  <place into=\"last\"/>\r\n</layout>");
+        assert!(matches!(config.on_event(EV_EDIT, 0), ConfigOutcome::Saved { close: false, .. }));
+
+        // Segmentation: a way to split the display up is chosen and given its shape with the arrows;
+        // one more is made like it, and taken off the list again, which asks first.
+        config.on_event(EV_NAV, SEGMENTS as u32);
+        show(&mut config, "tiler-segmentation-none.bmp");
+        let in_use = config.row_of("split the display up");
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_ON, in_use) else { panic!("not applied") };
+        assert_eq!(Some("3 columns".to_string()), settings.segments().map(|segments| segments.label()));
+        let (rows, wider) = (config.row_of("rows in a column"), config.row_of("wider column"));
+        config.on_event(EV_ON, rows);
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_BACK, wider) else { panic!("not applied") };
+        assert_eq!(Some("3 columns, 2 rows, wide right".to_string()), settings.segments().map(|segments| segments.label()));
+        show(&mut config, "tiler-segmentation.bmp");
+        let another = config.row_of("another way to split it up");
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, another) else { panic!("not applied") };
+        assert_eq!((5, 5), (settings.segmentations.len(), settings.segmentation));
+        let remove = config.row_of("remove this one");
+        assert!(matches!(config.on_event(EV_PRIMARY, remove), ConfigOutcome::Nothing) && config.said().starts_with("click again"));
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, remove) else { panic!("not applied") };
+        assert_eq!((4, None), (settings.segmentations.len(), settings.segments()));
+
+        // Sharing: a code holds the settings and what the user made of the layout.
+        config.on_event(EV_NAV, 0);
+        config.on_event(EV_PRIMARY, 2); // "show the hotkey when tiler starts": off
+        config.on_event(EV_NAV, SHARING as u32);
+        let copy = config.row_of("your settings as a code");
+        config.on_event(EV_PRIMARY, copy);
+        show(&mut config, "tiler-sharing.bmp");
+        assert!(config.said().starts_with("copied a code"), "{}", config.said());
+        // Everything back as it came (which asks first), and then only the layout page of the code is taken.
+        config.on_event(EV_RESET, 0);
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_RESET, 0) else { panic!("not reset") };
+        assert!(settings.show_startup_window);
+        let layout = config.row_of("only layout");
+        assert!(matches!(config.on_event(EV_PRIMARY, layout), ConfigOutcome::Nothing));
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, layout) else { panic!("not imported") };
+        assert!(settings.show_startup_window && config.said() == "imported the layout settings", "{}", config.said());
+        config.on_event(EV_NAV, LAYOUTS_PAGE as u32);
+        let rules = config.row_of("its rules");
+        config.on_event(EV_PRIMARY, rules);
+        assert!(config.source().contains("main=\"70%\""), "{}", config.source());
+        config.on_event(EV_EDIT, 0);
+        // All of it brings the rest.
+        config.on_event(EV_NAV, SHARING as u32);
+        let everything = config.row_of("everything in it");
+        config.on_event(EV_PRIMARY, everything);
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, everything) else { panic!("not imported") };
+        assert!(!settings.show_startup_window);
+        drop(config);
+        pump();
+    }
+
     /// Saves what a window of ours shows as a .bmp, for a human to look at.
     fn snapshot(hwnd: HWND, name: &str) {
         unsafe {
@@ -1069,7 +1210,15 @@ mod tests {
             let memory = CreateCompatibleDC(dc);
             let bitmap = CreateCompatibleBitmap(dc, width, height);
             let old = SelectObject(memory, bitmap);
-            BitBlt(memory, 0, 0, width, height, dc, 0, 0, SRCCOPY);
+            // As the system shows it, edit controls included, which a copy of the window's own surface gets
+            // wrong (1 | 2: PW_CLIENTONLY | PW_RENDERFULLCONTENT). It is a frame behind what was painted.
+            #[link(name = "user32")]
+            unsafe extern "system" {
+                fn PrintWindow(hwnd: HWND, dc: HDC, flags: u32) -> i32;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            pump();
+            PrintWindow(hwnd, memory, 3);
             SelectObject(memory, old);
             let mut info: BITMAPINFO = std::mem::zeroed();
             info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: width, biHeight: height, biPlanes: 1, biBitCount: 32, ..std::mem::zeroed() };
@@ -1191,6 +1340,10 @@ mod tests {
             GetCursorPos(&mut before);
             SendMessageW(overlay.bars[0], WM_LBUTTONDOWN, 0, 500);
             SetCursorPos(before.x + 40, before.y + 40);
+            // Where the real cursor happens to be over the bar, that is a move of its own: it is
+            // not one of those this is about.
+            pump();
+            take_ui_events();
             SendMessageW(overlay.bars[0], WM_MOUSEMOVE, 0, 350);
         }
         overlay.wake();
@@ -1223,9 +1376,9 @@ mod tests {
         assert_eq!([2, 0, 1, 3], [0, 1, 2, 3].map(|i| place_of(i, Some((0, 2)))));
         overlay.reset();
 
-        use super::super::config::{EV_CLEAR, EV_CLOSE, EV_LISTS, EV_NAV, EV_ON, EV_PICK, EV_PRIMARY, EV_SEARCH};
+        use super::super::config::{EV_CLEAR, EV_CLOSE, EV_LISTS, EV_NAV, EV_ON, EV_PICK, EV_PRIMARY, EV_SEARCH, EXCLUSIONS, KEYS};
         let mut config = ConfigWindow::open(&Settings::default(), 1.0);
-        for page in 0..5 {
+        for page in 0..7 {
             assert!(matches!(config.on_event(EV_NAV, page), ConfigOutcome::Nothing));
             // As if the mouse were over the second row.
             unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (96 << 16 | 400) as LPARAM) };
@@ -1247,8 +1400,8 @@ mod tests {
         assert!(!settings.show_startup_window);
         config.on_event(EV_NAV, 1);
         let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_ON, 1) else { panic!("not applied") };
-        assert_eq!(crate::layout::Policy::Classic, settings.layout_policy);
-        config.on_event(EV_NAV, 3);
+        assert_eq!("Classic", settings.layout);
+        config.on_event(EV_NAV, KEYS as u32);
         unsafe { SetWindowTextW(GetDlgItem(config.hwnd, 1), wide("swap").as_ptr()) };
         config.on_event(EV_SEARCH, 0);
         // The four of them, under their heading.
@@ -1256,7 +1409,7 @@ mod tests {
         let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_CLEAR, 1) else { panic!("not applied") };
         assert_eq!(1, settings.keybindings.iter().filter(|(_, b)| b.is_none()).count());
         // The eyedropper covers the screen until it is used or, as here with a right click, called off.
-        config.on_event(EV_NAV, 4);
+        config.on_event(EV_NAV, EXCLUSIONS as u32);
         assert!(matches!(config.on_event(EV_PICK, 0), ConfigOutcome::Nothing));
         let picker = unsafe { FindWindowW(wide("TilerPicker").as_ptr(), null()) };
         assert!(!picker.is_null());

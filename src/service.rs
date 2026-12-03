@@ -7,10 +7,11 @@ use regex_lite::Regex;
 
 use crate::flex::Grow;
 use crate::geom::{Point, Rect};
+use crate::segments::Segments;
 use crate::settings::Settings;
 use crate::tree::{Direction, WindowId, Kind, NodeId, Orientation};
 use crate::platform::{window as win, Display, WinState};
-use crate::layout::{Area, Grouping, Hints, Policy};
+use crate::layout::{self, Area, Grouping};
 use crate::ui::{Bar, Tab};
 use crate::workspace::{DesktopId, Error, Preview, TilingError, TilingWorkspace};
 use crate::world::{Event, World};
@@ -73,8 +74,11 @@ pub struct Service {
     show_focus: bool,
     window_padding: i32,
     panel_height: i32,
-    layout_policy: Policy,
+    /// The name of the layout new windows are placed by.
+    layout: String,
     matchers: Vec<Matcher>,
+    /// The ways there are to split a display up, which `next_segmentation` goes through.
+    segmentations: Vec<Segments>,
     /// Windows that appeared since the last layout; these are placed without animation.
     new_windows: HashSet<WindowId>,
     /// Where the window being dragged would land.
@@ -95,6 +99,19 @@ pub struct Service {
     edge_armed: bool,
     /// A resize drag hit a limit of the layout: the cursor is confined to this.
     clip: Option<Rect>,
+    /// Where the cursor last was with the drop preview that is shown, if that is a place among the
+    /// tiles. The preview holds until the cursor is clear of there (see `holds`), and there is where
+    /// the drop happens: what is dropped lands where the preview is.
+    aimed_at: Option<Point>,
+    /// Since when the drop preview has been what it is.
+    aimed_since: Option<Instant>,
+    /// How long the cursor rests at the edge of a window before a place beside it is offered.
+    split_delay: Duration,
+    /// The edge the cursor is resting at (by where the dragged window would go) and since when.
+    resting: Option<(Rect, Instant)>,
+    /// Whether the preview worked out last, and the one that is shown, put the window beside another.
+    aim_beside: bool,
+    aimed_beside: bool,
 }
 
 /// No confinement yet.
@@ -117,6 +134,35 @@ fn clip_at_limit(mut clip: Rect, cursor: Point, grabbed: Rect, new: Rect, past: 
         _ => {}
     }
     clip
+}
+
+/// How far (pixels, before scaling) the cursor goes past where a drop preview last held true before
+/// another place among the tiles is taken up instead.
+const STEADY: i32 = 14;
+/// How long a drop preview stays as it is before the windows it displaces are outlined too: only
+/// the place itself follows the cursor, and what comes of it is shown where the cursor rests.
+const SETTLED: Duration = Duration::from_millis(150);
+
+/// Whether the preview that is `shown`, taken up with the cursor at `from`, holds against a `new`
+/// one. On the line between two places a hand that trembles would otherwise flip between them.
+fn holds(shown: Option<Rect>, new: Option<Rect>, from: Option<Point>, cursor: Point, reach: i32) -> bool {
+    shown.is_some() && new.is_some() && shown != new && from.is_some_and(|from| (cursor.x - from.x).abs().max((cursor.y - from.y).abs()) < reach)
+}
+
+/// Which of the two things a drop at the edge of a window could mean is offered: a place `beside`
+/// that window, or what the middle of it means (`plain`: the two trade places). Beside is offered
+/// once the cursor has rested at that edge for `delay`; `resting` keeps which edge (by where the
+/// dragged window would go) and since when. True with a preview that is the `beside` one.
+fn offered(beside: Option<Preview>, plain: Option<Preview>, resting: &mut Option<(Rect, Instant)>, delay: Duration, now: Instant) -> (Option<Preview>, bool) {
+    // Not at an edge, or no room beside: nothing to wait for.
+    let Some(rect) = beside.as_ref().map(|preview| preview.rect).filter(|_| beside != plain) else {
+        *resting = None;
+        return (plain, false);
+    };
+    let since = resting.filter(|(edge, _)| *edge == rect).map_or(now, |(_, since)| since);
+    *resting = Some((rect, since));
+    // Where trading places is not to be had, beside is all a drop there can mean.
+    if plain.is_none() || now.duration_since(since) >= delay { (beside, true) } else { (plain, false) }
 }
 
 fn within(last: Option<Instant>, duration: Duration) -> bool {
@@ -154,8 +200,9 @@ impl Service {
             show_focus: false,
             window_padding: 0,
             panel_height: 0,
-            layout_policy: Policy::Classic,
+            layout: String::new(),
             matchers: Vec::new(),
+            segmentations: Vec::new(),
             new_windows: HashSet::new(),
             preview: None,
             affected: Vec::new(),
@@ -168,6 +215,12 @@ impl Service {
             edge_armed: false,
             grab: None,
             clip: None,
+            aimed_at: None,
+            aimed_since: None,
+            split_delay: Duration::ZERO,
+            resting: None,
+            aim_beside: false,
+            aimed_beside: false,
         };
         crate::info!("Managing display {} (bounds {:?}, scale {})", s.display.name, s.display.bounds, s.display.scaling);
         s.apply_settings(w, settings);
@@ -197,9 +250,19 @@ impl Service {
         self.animate = settings.animate_window_movement;
         self.show_focus = settings.show_focus;
         self.panel_height = settings.panel_height;
-        self.layout_policy = settings.layout_policy;
-        self.backend.layout = Hints::for_display(self.layout_policy, self.display.work_area, self.display.scaling);
+        self.layout = settings.layout.clone();
+        self.reload_layout();
+        self.segmentations = settings.segmentations.clone();
+        let segments = settings.segments();
+        if segments != self.backend.segments {
+            // Split up another way: every desktop is, and its windows are put in afresh.
+            self.backend.segments = segments;
+            for desktop in self.backend.desktops() {
+                self.backend.segment(desktop, segments, self.auto_split_count);
+            }
+        }
         self.delay_reposition = settings.delay_reposition;
+        self.split_delay = Duration::from_millis(settings.split_delay.max(0) as u64);
         // Re-tiling during the drag would move the drop zones under the cursor.
         self.backend.drop_zones = settings.delay_reposition;
         self.auto_float_new_windows = settings.auto_float_new_windows;
@@ -263,8 +326,18 @@ impl Service {
     pub fn set_display(&mut self, display: Display) {
         self.display = display;
         self.backend.scale = self.display.scaling;
-        self.backend.layout = Hints::for_display(self.layout_policy, self.display.work_area, self.display.scaling);
+        self.backend.layout = self.backend.rules.hints(self.display.work_area, self.display.scaling);
         self.restyle_panels();
+    }
+
+    /// Reads the rules of the layout again: it was chosen, or its file was edited.
+    pub fn reload_layout(&mut self) {
+        let (rules, problem) = layout::load(&self.layout);
+        if let Some(problem) = problem {
+            crate::info!("{problem}");
+        }
+        self.backend.rules = rules;
+        self.backend.layout = self.backend.rules.hints(self.display.work_area, self.display.scaling);
     }
 
     /// Re-applies spacing to every panel, after a settings or DPI change.
@@ -328,6 +401,12 @@ impl Service {
     fn ensure_desktop(&mut self, desktop: DesktopId) {
         if self.backend.tree(desktop).is_none() {
             let _ = self.backend.register_desktop(desktop, self.display.work_area, self.backend.layout.orientation);
+            // Styled from the start: the panels that are made in it (its segments) take after it.
+            let (spacing, padding) = (self.panel_spacing(), self.panel_padding());
+            if let Some(tree) = self.backend.tree_mut(desktop) {
+                let root = tree.node_mut(tree.root);
+                (root.spacing, root.padding) = (spacing, padding);
+            }
         }
     }
 
@@ -337,7 +416,9 @@ impl Service {
         self.ensure_desktop(desktop);
         // With a window of the same program if that is wanted, the first of them that has room for it;
         // otherwise where the layout policy says.
-        let app = Some(win::process_name(hwnd)).filter(|app| self.group_similar && !app.is_empty());
+        // Free space first: a window that could fill it does not go and share another window's tile.
+        let free = self.backend.tree(desktop).is_some_and(|tree| tree.nodes(tree.root).into_iter().any(|n| tree.is_placeholder(n)));
+        let app = Some(win::process_name(hwnd)).filter(|app| self.group_similar && !app.is_empty() && !free);
         let alike: Vec<NodeId> = app.zip(self.backend.tree(desktop)).map_or(Vec::new(), |(app, tree)| {
             tree.windows(tree.root).into_iter().filter(|&n| tree.hwnd(n).is_some_and(|other| other != hwnd && win::process_name(other) == app)).collect()
         });
@@ -574,6 +655,8 @@ impl Service {
                 });
                 Bar { panel, rect: Rect::new(r.left + inset, top, r.right - inset, top + height), scale: self.display.scaling, tabs: tabs.collect() }
             })
+            // (A segment that is nothing but free places has no windows to name.)
+            .filter(|bar: &Bar| !bar.tabs.is_empty())
             .collect()
     }
 
@@ -590,20 +673,41 @@ impl Service {
     /// The slots reserved in new panels: empty space a window can be dropped into.
     pub fn placeholders(&self, w: &World) -> Vec<Rect> {
         let Some(tree) = self.backend.tree(w.vd.current).filter(|_| self.active) else { return Vec::new() };
-        // Not the free space at the top level: that is simply where nothing is tiled.
-        let reserved = |n: &NodeId| tree.is_placeholder(*n) && tree.parent(*n) != Some(tree.root);
+        let dragging = self.interaction == Interaction::Moving || self.preview.is_some();
+        // Not the free space at the top level: that is simply where nothing is tiled. A segment that
+        // is free is desktop too, and shown while something is dragged that could go there.
+        let reserved = |n: &NodeId| {
+            tree.is_placeholder(*n) && tree.parent(*n).is_some_and(|panel| if tree.keeps_slots(panel) { dragging } else { panel != tree.root })
+        };
         tree.nodes(tree.root).into_iter().filter(reserved).map(|n| tree.computed_rect(n)).collect()
     }
 
     /// Shows what a drop would do, or nothing.
     fn show(&mut self, preview: Option<Preview>) {
         let (rect, others) = preview.map(|p| (p.rect, p.others)).unzip();
+        if rect != self.preview {
+            self.aimed_since = Some(Instant::now());
+        }
         (self.preview, self.affected) = (rect, others.unwrap_or_default());
     }
 
-    /// Where the drop that is being previewed would send the windows it displaces.
+    /// Shows what a drop at the cursor would do. From one place among the tiles to the next the
+    /// preview holds for a few pixels (see `holds`); an edge of the screen and free space are taken
+    /// at their word, as the drop takes them.
+    fn aim_at(&mut self, preview: Option<Preview>, at_edge: bool) {
+        let (cursor, rect) = (win::cursor(), preview.as_ref().map(|p| p.rect));
+        if !at_edge && holds(self.preview, rect, self.aimed_at, cursor, (STEADY as f64 * self.display.scaling) as i32) {
+            return;
+        }
+        // Here is where this preview is true, others and all: the drop is made from here.
+        (self.aimed_at, self.aimed_beside) = (rect.filter(|_| !at_edge).map(|_| cursor), self.aim_beside);
+        self.show(preview);
+    }
+
+    /// Where the drop that is being previewed would send the windows it displaces, once the preview
+    /// has stayed put for a moment: while the cursor travels, only the place itself is shown.
     pub fn affected(&self) -> &[Rect] {
-        if self.preview.is_some() { &self.affected } else { &[] }
+        if self.preview.is_some() && self.aimed_since.is_some_and(|since| since.elapsed() >= SETTLED) { &self.affected } else { &[] }
     }
 
     /// Every tile and every free space of the current desktop, while something is being dragged.
@@ -854,10 +958,13 @@ impl Service {
     }
 
     /// Drops the dragged window where the cursor is.
-    fn do_window_move(&mut self, hwnd: WindowId) -> Result<(), Error> {
+    fn do_window_move(&mut self, hwnd: WindowId, at: Point, beside: bool) -> Result<(), Error> {
         if self.backend.has_window(hwnd) {
-            // Holding Shift swaps instead of nesting.
-            self.backend.move_window(hwnd, win::cursor(), !win::is_shift_down())?;
+            // As the preview had it: beside the window it is dropped on only if that was what was offered.
+            self.backend.edge_drops = beside;
+            let moved = self.backend.move_window(hwnd, at, !win::is_shift_down());
+            self.backend.edge_drops = true;
+            moved?;
             self.backend.set_focus_window(hwnd);
             if let Some((_, node)) = self.backend.find_window(hwnd) {
                 self.style_parent(node); // the drop may have created a panel
@@ -869,7 +976,8 @@ impl Service {
     /// A drag is over, or its window is gone: nothing of it may linger, least of all the cursor clip.
     fn end_interaction(&mut self, hwnd: WindowId) {
         self.ignore_reposition.remove(&hwnd);
-        (self.interaction, self.preview, self.grab, self.torn) = (Interaction::None, None, None, None);
+        (self.interaction, self.preview, self.grab, self.torn, self.aimed_at) = (Interaction::None, None, None, None, None);
+        (self.resting, self.aim_beside, self.aimed_beside) = (None, false, false);
         if self.clip.take().is_some() {
             win::clip_cursor(None);
         }
@@ -877,6 +985,8 @@ impl Service {
 
     fn move_size_end(&mut self, w: &mut World, hwnd: WindowId) {
         let moved = self.interaction == Interaction::Moving;
+        // Where the preview that was shown was taken up: the drop is there, so that the two agree.
+        let (at, beside) = (self.aimed_at.unwrap_or_else(win::cursor), self.aimed_beside);
         self.end_interaction(hwnd);
         if !self.active {
             return;
@@ -888,11 +998,11 @@ impl Service {
             None if moved && self.backend.over_free_space(hwnd, win::cursor()) => self.let_go(w, hwnd),
             None if moved && !self.backend.has_window(hwnd) => {
                 if win::is_shift_down() && self.joinable(w, hwnd) {
-                    self.join(w, hwnd);
+                    self.join(w, hwnd, at);
                 }
             }
             None if moved && self.delay_reposition => {
-                if let Some(reason) = self.do_window_move(hwnd).err().and_then(reason) {
+                if let Some(reason) = self.do_window_move(hwnd, at, beside).err().and_then(reason) {
                     self.placement_failed(w, reason, Some(hwnd));
                 }
             }
@@ -930,12 +1040,36 @@ impl Service {
         self.floating.insert(hwnd);
         self.detect_changes(w, hwnd);
         let size = size.unwrap_or(at.size());
-        w.set_position(hwnd, Rect::offset_and_size(at.left, at.top, size.x, size.y), false);
+        // All of it on the display it was dropped on: its old size may be more than fits below the cursor.
+        let area = w.displays.iter().find(|d| d.bounds.contains(at.center())).map_or(self.display.work_area, |d| d.work_area);
+        let (left, top) = (at.left.clamp(area.left, (area.right - size.x).max(area.left)), at.top.clamp(area.top, (area.bottom - size.y).max(area.top)));
+        w.set_position(hwnd, Rect::offset_and_size(left, top, size.x, size.y), false);
     }
 
-    /// "Re-tile": gives up the free space and looks at every window again.
+    /// Splits the current desktop up the next way there is; after the last, not at all. Returns
+    /// what that way is called.
+    pub fn next_segmentation(&mut self, w: &mut World) -> String {
+        let desktop = w.vd.current;
+        self.ensure_desktop(desktop);
+        let now = self.backend.tree(desktop).and_then(|tree| tree.segments);
+        let next = match now.map(|now| self.segmentations.iter().position(|segments| *segments == now)) {
+            None => self.segmentations.first(),
+            Some(at) => at.and_then(|at| self.segmentations.get(at + 1)),
+        };
+        let next = next.copied();
+        self.backend.segment(desktop, next, self.auto_split_count);
+        self.refresh(w);
+        self.invalidate();
+        next.map_or("Not split up".to_string(), |segments| segments.label())
+    }
+
+    /// "Re-tile": looks at every window again. A desktop that is split up is split up afresh; one
+    /// that is not gives up its free space.
     pub fn retile(&mut self, w: &mut World) {
-        self.backend.fill_free_space(w.vd.current);
+        match self.backend.tree(w.vd.current).and_then(|tree| tree.segments) {
+            Some(segments) => self.backend.segment(w.vd.current, Some(segments), self.auto_split_count),
+            None => self.backend.fill_free_space(w.vd.current),
+        }
         self.refresh(w);
         self.invalidate();
     }
@@ -979,14 +1113,12 @@ impl Service {
         };
         let tiled = self.backend.has_window(hwnd);
         if edge.is_some() || !tiled || moving && self.delay_reposition {
+            // Nothing is laid out while this goes on: the tiles hold still until the drop.
             let preview = if moving { self.aim(w, hwnd, edge, win::is_shift_down()) } else { None };
-            self.show(preview);
-            if edge.is_none() && tiled {
-                self.invalidate();
-            }
+            self.aim_at(preview, edge.is_some());
             return;
         }
-        let result = if moving { self.do_window_move(hwnd) } else { self.resize_dragged(w, hwnd, new) };
+        let result = if moving { self.do_window_move(hwnd, win::cursor(), true) } else { self.resize_dragged(w, hwnd, new) };
         match result.err().and_then(reason) {
             None => self.invalidate(),
             Some(reason) => {
@@ -999,10 +1131,13 @@ impl Service {
     }
 
     /// Where the window being dragged would land if it were let go now, with Shift held or not.
-    fn aim(&self, w: &World, hwnd: WindowId, edge: Option<Area>, shift: bool) -> Option<Preview> {
+    fn aim(&mut self, w: &World, hwnd: WindowId, edge: Option<Area>, shift: bool) -> Option<Preview> {
+        self.aim_beside = false;
         if let Some(area) = edge {
             let tiled = Some(area).filter(|&a| a != Area::Full).and_then(|a| self.backend.preview_snap(hwnd, a));
-            return tiled.or(Some(Preview { rect: area.of(self.display.work_area), others: Vec::new() }));
+            // A window that is not tiled yet: that part of the display, less the gap around a tile.
+            let (r, gap) = (area.of(self.display.work_area), if area == Area::Full { 0 } else { self.panel_spacing() });
+            return tiled.or(Some(Preview { rect: Rect::new(r.left + gap, r.top + gap, r.right - gap, r.bottom - gap), others: Vec::new() }));
         }
         let cursor = win::cursor();
         if !self.backend.has_window(hwnd) {
@@ -1013,7 +1148,28 @@ impl Service {
         if !self.delay_reposition || self.backend.over_free_space(hwnd, cursor) {
             return None;
         }
-        self.backend.preview_move(hwnd, cursor, !shift)
+        // At the edge of a window a drop could mean two things. Both are worked out; which is offered
+        // depends on how long the cursor has rested at that edge (see `offered`).
+        let previews = [true, false].map(|beside| {
+            self.backend.edge_drops = beside;
+            self.backend.preview_move(hwnd, cursor, !shift)
+        });
+        self.backend.edge_drops = true;
+        let [beside, plain] = previews;
+        let (preview, beside) = offered(beside, plain, &mut self.resting, self.split_delay, Instant::now());
+        self.aim_beside = beside;
+        preview
+    }
+
+    /// The cursor has rested at the edge of a window for as long as it takes, and no event says so:
+    /// the place beside that window is offered now. True if what is shown changed.
+    pub fn offer_split(&mut self, w: &World) -> bool {
+        self.awaits_split() && self.resting.is_some_and(|(_, since)| since.elapsed() >= self.split_delay) && self.review_drag(w, win::is_shift_down())
+    }
+
+    /// Whether that is still to come: until it has, something has to keep looking (the frame timer).
+    pub fn awaits_split(&self) -> bool {
+        self.interaction == Interaction::Moving && !self.aimed_beside && self.resting.is_some()
     }
 
     /// Shift went down or up in the middle of a drag, and a drop means something else now: shows
@@ -1024,6 +1180,8 @@ impl Service {
         let edge = self.edge_area();
         let preview = self.aim(w, hwnd, edge, shift);
         self.show(preview);
+        // Shift is meant: what it changes is shown at once, and dropped where the cursor is now.
+        (self.aimed_at, self.aimed_beside) = (self.preview.filter(|_| edge.is_none()).map(|_| win::cursor()), self.aim_beside);
         before != (self.preview, self.affected.clone())
     }
 
@@ -1039,10 +1197,10 @@ impl Service {
 
     /// A window that was not tiled was dropped on a tile with Shift held: it is tiled there, beside
     /// that tile or as a tab of it. Where there is nothing to join it stays as it was.
-    fn join(&mut self, w: &mut World, hwnd: WindowId) {
+    fn join(&mut self, w: &mut World, hwnd: WindowId, at: Point) {
         let was = (self.floating.remove(&hwnd), self.ignored.remove(&hwnd));
         self.ensure_desktop(w.vd.current);
-        match self.backend.join_window(hwnd, w.vd.current, w.position(hwnd), win::cursor()) {
+        match self.backend.join_window(hwnd, w.vd.current, w.position(hwnd), at) {
             Ok(node) => {
                 crate::info!("Tiling window {hwnd:08x} ({})", win::process_name(hwnd));
                 self.backend.set_focus_window(hwnd);
@@ -1238,6 +1396,36 @@ mod tests {
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
+    /// At the edge of a window the two trade places at first; the place beside it is offered once the
+    /// cursor has rested at that edge, and the wait starts over at another edge.
+    #[test]
+    fn a_split_is_offered_once_the_cursor_has_rested_at_the_edge() {
+        let preview = |left| Some(Preview { rect: Rect::new(left, 0, left + 100, 100), others: Vec::new() });
+        let (beside, other_edge, swap, delay, start) = (preview(0), preview(500), preview(900), Duration::from_millis(500), Instant::now());
+        let mut resting = None;
+        let mut at = |beside: &Option<Preview>, plain: &Option<Preview>, ms: u64| offered(beside.clone(), plain.clone(), &mut resting, delay, start + Duration::from_millis(ms)).1;
+        assert_eq!([false, false, true], [0, 499, 500].map(|ms| at(&beside, &swap, ms)));
+        // Another edge: from the beginning. The middle of a window: nothing to wait for, then or after.
+        assert_eq!([false, false, true], [600, 1099, 1100].map(|ms| at(&other_edge, &swap, ms)));
+        assert_eq!([false, false], [1200, 5000].map(|ms| at(&swap, &swap, ms)));
+        // Back at the first edge the wait is a new one; and where they cannot trade places, beside is offered at once.
+        assert_eq!([false, true], [5100, 5600].map(|ms| at(&beside, &swap, ms)));
+        assert!(at(&other_edge, &None, 5700));
+        // No wait at all, for those who set it so.
+        assert!(offered(beside.clone(), swap.clone(), &mut None, Duration::ZERO, start).1);
+    }
+
+    /// A drop preview is not given up for another the moment the cursor crosses the line between
+    /// two places: it holds until the cursor is clear of where it was taken up.
+    #[test]
+    fn a_drop_preview_holds_until_the_cursor_is_clear() {
+        let (a, b, from) = (Some(Rect::new(0, 0, 100, 100)), Some(Rect::new(100, 0, 200, 100)), Some(Point::new(100, 50)));
+        let at = |x| Point::new(x, 50);
+        assert_eq!([true, true, false, false], [at(101), at(87), at(86), at(120)].map(|cursor| holds(a, b, from, cursor, 14)));
+        // The same place again is no change. Free space, and a preview that was not taken up among the tiles, give way at once.
+        assert!(!holds(a, a, from, at(101), 14) && !holds(a, None, from, at(101), 14) && !holds(None, b, from, at(101), 14) && !holds(a, b, None, at(101), 14));
+    }
+
     #[test]
     fn resize_drag_stops_the_cursor_at_the_limit() {
         // Grabbed 3px inside the right edge; the window is now 150px wider, 50px more than the layout allows.
@@ -1294,7 +1482,7 @@ mod tests {
         // Any process whose name does not start with "tiler" (the test executable is tiler-<hash>).
         let others = "^(?:[^t]|t[^i]|ti[^l]|til[^e]|tile[^r]|t?$|ti$|til$|tile$)";
         // Not grouped: the three windows are one program's, and would share a tile.
-        let settings = Settings { process_ignore_list: vec![others.into()], animate_window_movement: false, layout_policy: Policy::Classic, group_similar_windows: false, ..Settings::default() };
+        let settings = Settings { process_ignore_list: vec![others.into()], animate_window_movement: false, layout: "Classic".into(), group_similar_windows: false, ..Settings::default() };
         let mut service = Service::new(&mut w, display.clone(), &settings);
         let desktop = w.vd.current;
         // Before anything is moved: nothing but our own windows may be in the tree.
@@ -1340,7 +1528,7 @@ mod tests {
         w.tick_animations();
         let halfway = win::rect(windows[0]).unwrap();
         assert!(home.left < halfway.left && halfway.left < away.left, "{halfway:?}");
-        std::thread::sleep(Duration::from_millis(170));
+        std::thread::sleep(Duration::from_millis(500));
         w.tick_animations();
         assert!(!w.is_animating() && win::rect(windows[0]) == Some(away));
         w.set_position(windows[0], home, false);
@@ -1372,6 +1560,22 @@ mod tests {
         service.floating.extend(w.windows.keys().filter(|h| !windows.contains(h)));
         service.float(&mut w).unwrap();
         service.update_layout(&mut w);
+        assert_eq!(2, tiles_len(&service, desktop));
+
+        // Split up into three columns, the two windows that are tiled have a third of the display
+        // each and the last third stays free. The key for the next way there is gives the focused
+        // window the wide middle of it.
+        service.apply_settings(&mut w, &Settings { segmentation: 1, ..settings.clone() });
+        service.update_layout(&mut w);
+        let (third, tree) = (display.work_area.width() / 3, service.backend.tree(desktop).unwrap());
+        assert!(tree.nodes(tree.root).into_iter().any(|node| tree.is_placeholder(node)), "a segment is free");
+        for hwnd in &windows[..2] {
+            assert!((visible_frame(*hwnd).width() - third).abs() < 40, "{:?} is not a third of {:?}", visible_frame(*hwnd), display.work_area);
+        }
+        assert_eq!("3 columns, wide center", service.next_segmentation(&mut w));
+        service.update_layout(&mut w);
+        let widest = windows[..2].iter().map(|hwnd| visible_frame(*hwnd).width()).max().unwrap();
+        assert!((widest - display.work_area.width() / 2).abs() < 40, "{widest} is not half of {:?}", display.work_area);
         assert_eq!(2, tiles_len(&service, desktop));
 
         // Stopping puts the remaining windows back where they were.

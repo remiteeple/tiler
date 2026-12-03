@@ -10,25 +10,38 @@ use crate::tree::WindowId;
 use crate::platform::{window as win, Desktops, Display, WinState, WindowEvent};
 use crate::workspace::{DesktopId, TilingError};
 
-/// After this long a window is as good as there (the curve never quite arrives by itself).
-const ANIMATION_SECONDS: f64 = 5.0 * crate::ui::GLIDE_SECONDS;
+/// After this long a window is there, however far it had to go (the curve never quite arrives by itself).
+const ANIMATION_SECONDS: f64 = 8.0 * crate::ui::GLIDE_SECONDS;
+/// A window that is where it was when it was last asked to move is still busy with that. It is asked
+/// again only once it has moved, or after this many frames: an application that is slow to resize gets
+/// fewer steps, never a queue of them to work off after everything else has arrived.
+const PATIENCE: u8 = 4;
 
 /// A window on its way to the position the cache already reports.
 struct Animation {
     from: Rect,
     to: Rect,
     start: Instant,
+    /// Where it was last asked to be, where it was at that moment (none: not asked yet), and for how
+    /// many frames it has been waited for since.
+    asked: Rect,
+    seen: Option<Rect>,
+    waited: u8,
 }
 
 impl Animation {
-    /// Where the window is `seconds` after it set off, on the curve everything else moves on. It takes
-    /// its new size with the first step (resizing another application's window every frame makes it
-    /// stutter) and its centre travels from there.
+    fn new(from: Rect, to: Rect) -> Self {
+        Animation { from, to, start: Instant::now(), asked: from, seen: None, waited: 0 }
+    }
+
+    /// Where the window is `seconds` after it set off, on the curve everything else moves on. Each edge
+    /// travels by itself: one that stays where it is does not move at all, neighbours keep the gap
+    /// between them, and a window that only moves keeps its size.
     fn at(&self, seconds: f64) -> Rect {
         let t = 1.0 - (-seconds / crate::ui::GLIDE_SECONDS).exp();
-        let (from, to, size) = (self.from.center(), self.to.center(), self.to.size());
-        let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * t).round() as i32;
-        Rect::offset_and_size(lerp(from.x, to.x) - size.x / 2, lerp(from.y, to.y) - size.y / 2, size.x, size.y)
+        // (Rounded the same way on either side of zero, or a window across the origin would change size.)
+        let lerp = |a: i32, b: i32| (a as f64 + (b - a) as f64 * t + 0.5).floor() as i32;
+        Rect::new(lerp(self.from.left, self.to.left), lerp(self.from.top, self.to.top), lerp(self.from.right, self.to.right), lerp(self.from.bottom, self.to.bottom))
     }
 }
 
@@ -237,7 +250,7 @@ impl World {
         }
         let from = animate.then(|| win::rect(hwnd)).flatten();
         match from {
-            Some(from) if from != target => _ = self.animations.insert(hwnd, Animation { from, to: target, start: Instant::now() }),
+            Some(from) if from != target => _ = self.animations.insert(hwnd, Animation::new(from, target)),
             _ => {
                 self.animations.remove(&hwnd);
                 if !win::set_position(hwnd, target) {
@@ -259,8 +272,15 @@ impl World {
     pub fn tick_animations(&mut self) {
         self.animations.retain(|&hwnd, animation| {
             let seconds = animation.start.elapsed().as_secs_f64();
-            win::set_position(hwnd, if seconds < ANIMATION_SECONDS { animation.at(seconds) } else { animation.to });
-            seconds < ANIMATION_SECONDS
+            let next = if seconds < ANIMATION_SECONDS { animation.at(seconds) } else { animation.to };
+            let (arrived, now) = (next == animation.to, win::rect(hwnd));
+            if !arrived && now == animation.seen && animation.waited < PATIENCE {
+                animation.waited += 1; // still busy with the step before
+            } else if next != animation.asked {
+                win::set_position(hwnd, next);
+                (animation.asked, animation.seen, animation.waited) = (next, now, 0);
+            }
+            !arrived
         });
     }
 
@@ -276,6 +296,23 @@ impl World {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A window on its way: an edge that stays where it is never moves, a window that only moves
+    /// keeps its size, nothing overshoots, and it arrives.
+    #[test]
+    fn every_edge_of_a_moving_window_glides_by_itself() {
+        let (from, grown, moved) = (Rect::new(0, 0, 640, 1000), Rect::new(0, 0, 960, 1000), Rect::new(-333, 77, 307, 1077));
+        let mut last = from.right;
+        for step in 0..=100 {
+            let seconds = step as f64 * ANIMATION_SECONDS / 100.0;
+            let at = Animation::new(from, grown).at(seconds);
+            assert!((at.left, at.top, at.bottom) == (0, 0, 1000) && (last..=960).contains(&at.right), "{at:?}");
+            last = at.right;
+            let at = Animation::new(from, moved).at(seconds);
+            assert!((at.width(), at.height()) == (640, 1000), "{at:?}");
+        }
+        assert_eq!(960, last);
+    }
 
     /// `cargo test -- --ignored --nocapture live` prints what the tiler sees. Moves nothing.
     #[test]

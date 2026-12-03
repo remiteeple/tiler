@@ -14,6 +14,7 @@ mod log;
 mod platform;
 #[cfg(test)]
 mod prop;
+mod segments;
 mod service;
 mod settings;
 mod theme;
