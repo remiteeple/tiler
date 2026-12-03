@@ -101,8 +101,8 @@ pub struct App {
     config: Option<ConfigWindow>,
     /// The activation hotkey was pressed and no command has arrived yet.
     command_pending: bool,
-    /// Alt-drag in progress: the window and where in it the cursor grabbed.
-    drag: Option<(WindowId, i32, i32)>,
+    /// Alt-drag in progress: the window, where in it the cursor grabbed, and where the window was then.
+    drag: Option<(WindowId, i32, i32, Rect)>,
     /// That drag began on a tab and lasts for as long as the button is down (no hook watches for it).
     drag_by_tab: bool,
     frame_timer: bool,
@@ -415,6 +415,14 @@ impl App {
                     self.world.events.push_back(Event::MoveSizeEnd(hwnd));
                 }
             }
+            // Esc: the window goes back to where it was grabbed, which says that nothing is dropped
+            // (see `Service::move_size_end`). The button comes up later, and ends nothing then.
+            HookEvent::DragCancel => {
+                if let Some((hwnd, _, _, from)) = self.drag.take() {
+                    self.world.set_position(hwnd, from, false);
+                    self.world.events.push_back(Event::MoveSizeEnd(hwnd));
+                }
+            }
         }
     }
 
@@ -501,7 +509,7 @@ impl App {
             win::force_activate(hwnd);
         }
         let position = self.world.position(hwnd);
-        (self.drag, self.drag_by_tab) = (Some((hwnd, pt.x - position.left, pt.y - position.top)), false);
+        (self.drag, self.drag_by_tab) = (Some((hwnd, pt.x - position.left, pt.y - position.top, position)), false);
         self.world.begin_move_size(hwnd);
     }
 
@@ -514,7 +522,7 @@ impl App {
         let scale = self.world.primary_display().map_or(1.0, |d| d.scaling);
         // Left of the middle, where no title bar has its buttons.
         let dx = (cursor.x - position.left).clamp(position.width() / 8, position.width() / 2);
-        (self.drag, self.drag_by_tab) = (Some((hwnd, dx, (14.0 * scale) as i32)), true);
+        (self.drag, self.drag_by_tab) = (Some((hwnd, dx, (14.0 * scale) as i32, position)), true);
         self.world.begin_move_size(hwnd);
     }
 
@@ -836,7 +844,7 @@ impl Handler for App {
                     // Let go: the window is dropped where it is.
                     self.drag = None;
                     self.world.events.push_back(Event::MoveSizeEnd(hwnd));
-                } else if let Some((hwnd, dx, dy)) = self.drag {
+                } else if let Some((hwnd, dx, dy, _)) = self.drag {
                     let (cursor, position) = (win::cursor(), self.world.position(hwnd));
                     let target = Rect::offset_and_size(cursor.x - dx, cursor.y - dy, position.width(), position.height());
                     if target != position {
@@ -844,11 +852,6 @@ impl Handler for App {
                     }
                 }
                 self.world.tick_animations();
-                // A window held at the edge of another for long enough is offered the place beside it
-                // now, not when the mouse next moves.
-                for service in &mut self.services {
-                    self.overlay_dirty |= service.offer_split(&self.world);
-                }
                 if self.outline_clock.is_running() {
                     self.step_outlines();
                 }
@@ -931,7 +934,6 @@ impl Handler for App {
             || self.world.is_animating()
             || self.outline_clock.is_running()
             || self.overlay.is_animating()
-            || self.services.iter().any(Service::awaits_split)
             || self.config.as_ref().is_some_and(|config| config.is_animating());
         if moving != self.frame_timer {
             self.frame_timer = moving;
