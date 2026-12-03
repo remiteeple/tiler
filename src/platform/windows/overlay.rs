@@ -22,7 +22,7 @@ use crate::geom::Rect;
 use crate::theme::{ink, Theme};
 use crate::tree::NodeId;
 use crate::ui::{approach, Clock};
-use crate::ui::{Bar, Button, Frame, ToastRow, UiEvent};
+use crate::ui::{Bar, Button, Frame, Shape, ToastRow, UiEvent, GRIP};
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
 pub(super) const OPAQUE: u32 = 0xFF00_0000;
@@ -437,6 +437,20 @@ fn paint_bar(shared: &Shared, hwnd: HWND, canvas: &mut Canvas) {
             content.left += icon_size + px(8.0);
         }
         canvas.text(font, &tab.title, content, color, DT_VCENTER | DT_END_ELLIPSIS);
+    }
+    // The end of the bar is kept free of tabs: there the panel is taken hold of as a whole, and a
+    // picture of it says how it holds its tiles: side by side, one above the other, or as a stack.
+    let (size, gap) = (px(10.0).min(height - px(4.0)).max(2), px(2.0).max(1));
+    let (x, y, half) = (canvas.width - (px(GRIP) + size) / 2, (height - size) / 2, (size - gap) / 2);
+    let parts = match bar.shape {
+        Shape::Row => [(0, 0, half, size), (size - half, 0, size, size)],
+        Shape::Column => [(0, 0, size, half), (0, size - half, size, size)],
+        Shape::Stack => [(gap, 0, size, size - gap), (0, gap, size - gap, size)],
+    };
+    for (i, (left, top, right, bottom)) in parts.into_iter().enumerate() {
+        // Of a stack, the one behind is fainter.
+        let alpha = if bar.shape == Shape::Stack && i == 0 { 0x50 } else { 0xA0 };
+        canvas.rounded(RECT { left: x + left, top: y + top, right: x + right, bottom: y + bottom }, px(1.0), 0, 0, alpha << 24 | theme.tab_text);
     }
     if theme.bar_border_width > 0 {
         canvas.rounded(whole, 0, px(theme.bar_border_width as f64).max(1), OPAQUE | theme.bar_border, 0);
@@ -1064,7 +1078,7 @@ mod tests {
         let tab = |node, title: &str, active| Tab { node, title: title.to_string(), window: None, active };
         let tabs = |count: u64| (1..=count).map(|n| tab(n, "A window title of ordinary length - Program", n == 2)).collect();
         for (name, width, count) in [("bar 600 wide, 3 tabs", 600, 3), ("bar 3400 wide, 12 tabs", 3400, 12)] {
-            overlay.set_bars(vec![Bar { panel: 7, rect: Rect::offset_and_size(20, 20, width, 28), scale: 1.0, tabs: tabs(count) }]);
+            overlay.set_bars(vec![Bar { panel: 7, shape: Shape::Row, rect: Rect::offset_and_size(20, 20, width, 28), scale: 1.0, tabs: tabs(count) }]);
             overlay.animate(false);
             time(&mut overlay, name, &mut |o, _| unsafe {
                 InvalidateRect(o.bars[0], null(), 0);
@@ -1312,7 +1326,7 @@ mod tests {
         let own = window::top_level_windows().into_iter().find(|&w| window::icon(w) != 0).unwrap_or(0); // any real window, for its icon
         let tab = |node, title: &str, active| Tab { node, title: title.to_string(), window: Some(own), active };
         let tabs = vec![tab(1, "Untitled - Notepad", false), tab(2, "[2] A very long window title that has to be cut off somewhere", true), tab(3, "Terminal", false)];
-        overlay.set_bars(vec![Bar { panel: 7, rect: Rect::offset_and_size(200, 200, 600, 28), scale: 1.0, tabs }]);
+        overlay.set_bars(vec![Bar { panel: 7, shape: Shape::Stack, rect: Rect::offset_and_size(200, 200, 628, 28), scale: 1.0, tabs }]);
         SHARED.with_borrow_mut(|s| s.hover = Some((overlay.bars[0] as isize, 0)));
         let frame = |rect, width, radius, fill| Frame { rect, color: 0x0064FF, width, radius, fill, opacity: if fill == 24 { 128 } else { 255 } };
         overlay.set_frames(vec![frame(Rect::offset_and_size(200, 236, 290, 200), 2, 10, 0), frame(Rect::offset_and_size(510, 236, 290, 200), 2, 8, 56), frame(Rect::offset_and_size(200, 446, 600, 60), 1, 8, 24)], 1.0);
@@ -1324,7 +1338,7 @@ mod tests {
         pump();
         unsafe { (DwmFlush(), DwmFlush()) };
         std::thread::sleep(std::time::Duration::from_millis(300));
-        screenshot(Rect::new(190, 190, 810, 516), "tiler-overlay.bmp");
+        screenshot(Rect::new(190, 190, 838, 516), "tiler-overlay.bmp");
         snapshot(overlay.bars[0], "tiler-bar.bmp");
         // The same bar in the terminal look, and the icon at the sizes it is used at.
         let bars = overlay.shown_bars.clone();
@@ -1337,7 +1351,7 @@ mod tests {
         pump();
         unsafe { (DwmFlush(), DwmFlush()) };
         std::thread::sleep(std::time::Duration::from_millis(300));
-        screenshot(Rect::new(190, 190, 810, 240), "tiler-bar-terminal.bmp");
+        screenshot(Rect::new(190, 190, 838, 240), "tiler-bar-terminal.bmp");
         snapshot(overlay.bars[0], "tiler-bar-terminal-own.bmp");
         snapshot(overlay.toast, "tiler-toast.bmp");
         if let Some(mut sheet) = Canvas::new(240, 150) {
