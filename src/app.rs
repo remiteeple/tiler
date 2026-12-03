@@ -460,7 +460,7 @@ impl App {
                 let rows = vec![
                     line(format!("tiler {}", env!("CARGO_PKG_VERSION"))),
                     line("a tiling window manager".into()),
-                    line("commercial license - see the LICENSE file".into()),
+                    line("open source under the MIT license - see the LICENSE file".into()),
                 ];
                 self.toast(rows, 4 * TOAST_MS);
             }

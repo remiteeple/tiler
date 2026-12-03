@@ -1,72 +1,21 @@
-Tiler Commercial License
+MIT License
 
-Copyright (c) 2026 Remi Teeple. All rights reserved.
+Copyright (c) 2026 Remi Teeple
 
-1. Definitions
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
 
-"Software" means Tiler, in source or binary form, together with its
-documentation and any updates the Licensor provides. "Licensor" means the
-copyright holder named above. "You" means the person or legal entity that
-has obtained a license to the Software from the Licensor.
-
-2. License
-
-Subject to payment of the applicable fee and to the terms of this license,
-the Licensor grants You a non-exclusive, non-transferable, non-sublicensable
-license to install and use the Software for Your own personal or internal
-business purposes, for the number of users You have paid for. Each of those
-users may use the Software on any number of devices, provided no one else
-uses it under that user's license.
-
-3. Restrictions
-
-Except with the Licensor's prior written permission, You may not:
-
-  (a) distribute, sell, rent, lease, lend, sublicense or otherwise make the
-      Software available to any third party;
-  (b) modify the Software or create derivative works of it;
-  (c) reverse engineer, decompile or disassemble the Software, except to the
-      extent that applicable law permits this despite this restriction;
-  (d) remove or alter any copyright or license notice in the Software;
-  (e) use the Software to develop a product that competes with it.
-
-4. Ownership
-
-The Software is licensed, not sold. The Licensor keeps all rights, title and
-interest in the Software, including all intellectual property rights. No
-rights are granted other than those this license states expressly.
-
-5. Updates and Support
-
-The Licensor has no obligation to provide updates, maintenance or support
-unless agreed otherwise in writing. Any update the Licensor does provide is
-covered by this license.
-
-6. Termination
-
-This license ends automatically if You breach any of its terms. When it
-ends, You must stop using the Software and destroy every copy You hold.
-Sections 3, 4, 7, 8 and 9 survive termination.
-
-7. No Warranty
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
 IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
-
-8. Limitation of Liability
-
-TO THE MAXIMUM EXTENT PERMITTED BY APPLICABLE LAW, THE LICENSOR SHALL NOT BE
-LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL, CONSEQUENTIAL OR PUNITIVE
-DAMAGES, OR FOR ANY LOSS OF PROFITS, DATA OR BUSINESS, ARISING OUT OF OR IN
-CONNECTION WITH THE SOFTWARE OR THIS LICENSE. THE LICENSOR'S TOTAL LIABILITY
-SHALL NOT EXCEED THE FEES YOU PAID FOR THE SOFTWARE IN THE TWELVE MONTHS
-BEFORE THE CLAIM AROSE.
-
-9. General
-
-This license is the entire agreement between You and the Licensor about the
-Software and replaces any earlier understanding. If any provision is held
-unenforceable, the rest remains in effect. This license is governed by the
-laws of the jurisdiction in which the Licensor resides, without regard to
-its conflict of law rules.
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
