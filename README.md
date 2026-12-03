@@ -17,6 +17,12 @@ by hand. It sits in the system tray and you control it with the keyboard or the 
 
 It's one small `.exe` with no installer and nothing running in the background but itself.
 
+<p align="center">
+  <img src="assets/tiling.gif" alt="Five windows open one after another and tiler arranges them: the first in the middle of a wide display, the others beside it" width="100%">
+</p>
+
+<p align="center"><sub>Recorded on a 3440 × 1440 display. The windows are stand-ins; everything else is tiler as it runs.</sub></p>
+
 ## What it does
 
 - Five layouts: Automatic, Classic, Columns, Spiral, and Main window and stack.
@@ -37,6 +43,10 @@ Press the hotkey (Shift + Win unless you change it), then a command key. A popup
 shows the commands you can use. You can change the hotkey and every command key on the keys page
 of the settings window.
 
+<p align="center">
+  <img src="assets/keyboard.gif" alt="The hotkey brings up the list of commands. Keys then move the focus, swap two windows, make tabs of two windows and widen a tile" width="100%">
+</p>
+
 Click the tray icon to open the settings. Right-click it for the menu. If you can't find the icon,
 run `tiler.exe` again and the settings open.
 
@@ -56,6 +66,10 @@ tiler [-v] [--action NAME]
 
 Drag a tiled window by its title bar, or a panel by its tab bar. An outline shows what will happen
 when you let go.
+
+<p align="center">
+  <img src="assets/dragging.gif" alt="A window dragged to the edge of another lands beside it. A second one, dropped with Shift held, becomes a tab of the window it is dropped on" width="100%">
+</p>
 
 | Drop it on | What happens |
 | --- | --- |
