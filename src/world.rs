@@ -166,6 +166,13 @@ impl World {
                 self.check_visibility(hwnd);
                 self.check_changes(hwnd, true);
             }
+            // Every window of both desktops reports this at each switch. What is known of them still
+            // holds: asked again, each would have to answer before anything is laid out, and one that
+            // is slow to (0.1 s for an editor that dozes in the background) holds up all of them.
+            WindowEvent::Cloaked(hwnd) => {
+                self.check_visibility(hwnd);
+                self.check_changes(hwnd, false);
+            }
             _ => {}
         }
     }

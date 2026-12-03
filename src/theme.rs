@@ -39,7 +39,7 @@ pub mod ink {
     /// Darkens a colour, a fifth of the way to black at a time, until it stands out on a light background.
     pub fn on_light(mut color: u32) -> u32 {
         while luma(color) > 150 {
-            color = [16, 8, 0].iter().fold(0, |out, shift| out | (color >> shift & 0xFF) * 4 / 5 << shift);
+            color = [16, 8, 0].iter().fold(0, |out, shift| out | ((color >> shift & 0xFF) * 4 / 5) << shift);
         }
         color
     }
@@ -232,6 +232,29 @@ pub fn path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A style sheet is the user's to write, typos and all: whatever is in it, applying it does not
+    /// fail, and leaves colours that are colours and lengths the overlay can draw. And any accent
+    /// colour is made one that can be read, on the dark background and on a light taskbar.
+    #[test]
+    fn any_style_sheet_and_any_accent_will_do() {
+        const WORDS: &[&str] = &["panel-bar", "window:focus", "panel-bar-tab", "{", "}", ":", ";", ",", "#", "fff", "1e", "rgb(", "rgba(1,2", ")", "border-radius", "border-width", "border-color", "background", "color", "-", "9999px", "0.5px", "nan", "inf", "/*", "*/", " ", "\n", "é"];
+        crate::prop::check(3000, |rng| {
+            let css: String = (0..rng.below(40)).map(|_| WORDS[rng.below(WORDS.len())]).collect();
+            let mut theme = Theme::new(Look::Terminal, 0x0064FF, true, true);
+            theme.apply_css(&css);
+            for length in [theme.bar_border_width, theme.bar_radius, theme.focus_border_width, theme.focus_radius.unwrap_or(0)] {
+                assert!((0..=64).contains(&length), "{length} from {css:?}");
+            }
+            for color in [theme.bar_background, theme.bar_border, theme.tab_text, theme.active_tab_background, theme.active_tab_text, theme.focus_border, theme.preview_border] {
+                assert!(color <= 0xFFFFFF, "{color:x} from {css:?}");
+            }
+            let accent = rng.below(0x100_0000) as u32;
+            let (light, dark) = (ink::legible(accent), ink::on_light(accent));
+            assert_eq!((light, dark), (ink::legible(light), ink::on_light(dark)), "{accent:06x}");
+            assert!(light <= 0xFFFFFF && dark <= 0xFFFFFF);
+        });
+    }
 
     #[test]
     fn css_overrides_defaults() {

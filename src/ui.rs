@@ -126,6 +126,28 @@ impl Glide {
 mod tests {
     use super::*;
 
+    /// From anywhere to anywhere, in frames of any length: what is animated gets nearer with every
+    /// step, never goes past, and arrives. And tabs, however many, are a pixel wide at least and
+    /// together no wider than their bar, if they can be.
+    #[test]
+    fn every_animation_arrives_and_never_overshoots() {
+        crate::prop::check(3000, |rng| {
+            let (mut value, goal) = (rng.range(-5000, 5000) as f64, rng.range(-5000, 5000) as f64);
+            for step in 0.. {
+                if value == goal {
+                    break;
+                }
+                let next = approach(value, goal, rng.range(1, 50) as f64 / 1000.0);
+                assert!((next - goal).abs() < (value - goal).abs() && (next - goal) * (value - goal) >= 0.0, "from {value} towards {goal}: {next}");
+                assert!(step < 2000, "{value} never reaches {goal}");
+                value = next;
+            }
+            let (bar, tabs) = (rng.range(1, 6000), rng.below(60));
+            let width = tab_width(bar, tabs, [1.0, 1.5, 2.0][rng.below(3)]);
+            assert!(width >= 1 && (width == 1 || width as usize * tabs <= bar as usize), "{tabs} tabs of {width} on a bar of {bar}");
+        });
+    }
+
     #[test]
     fn outlines_glide_and_can_be_retargeted() {
         let frame = |left| Frame { rect: Rect::new(left, 0, left + 100, 100), color: 0, width: 2, radius: 8, fill: 0, opacity: 255 };

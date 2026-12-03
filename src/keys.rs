@@ -1,7 +1,7 @@
 //! Key names, bindable actions and the state machine that turns raw key presses into actions.
 //! The platform installs the actual hooks and feeds `key_event` / `left_button_event`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -351,8 +351,9 @@ struct HookState {
     listening_until: Option<Instant>,
     /// Keys pressed since listening started.
     pattern: BTreeSet<Key>,
-    /// Swallowed keys that are still held down; their releases are swallowed too.
-    held: BTreeSet<Key>,
+    /// The keys that are down, and whether their press was swallowed. Its repeats and its release go
+    /// the way the press went: applications see a key come up exactly if they saw it go down.
+    down: BTreeMap<Key, bool>,
     events: Vec<HookEvent>,
     last_active: Option<Instant>,
     command_timeout: Duration,
@@ -400,20 +401,17 @@ impl HookState {
                 _ => {}
             }
         }
-        // Whatever else happens, a key whose press was swallowed has its release swallowed too, once:
-        // a stale entry would eat the release of a later, ordinary press and leave the key stuck down.
-        if !is_pressed {
-            handled |= self.held.remove(&key);
-        }
         if activated && !self.capturing {
             self.listening_until = Some(now + self.command_timeout);
             self.pattern.clear();
             self.events.push(HookEvent::Activated);
         } else if self.listening_until.is_some() {
             if is_pressed {
-                self.pattern.insert(key);
-                self.held.insert(key);
-                handled = true;
+                // A key going down, that is: one held since before the hotkey only repeats.
+                if !self.down.contains_key(&key) {
+                    self.pattern.insert(key);
+                    handled = true;
+                }
             } else if !self.pattern.is_empty() {
                 // The first release completes the command.
                 let keys = std::mem::take(&mut self.pattern);
@@ -422,24 +420,37 @@ impl HookState {
                 self.capturing = false;
             }
         }
-        handled
+        // Whatever was decided above, repeats and the release go the way the press went. Swallowing the
+        // release of a key that applications saw go down leaves it stuck down for them (Win, held a
+        // moment too long after Shift + Win, used to end up like that).
+        if is_pressed {
+            *self.down.entry(key).or_insert(handled)
+        } else {
+            self.down.remove(&key).unwrap_or(handled)
+        }
     }
 }
 
-static STATE: Mutex<HookState> = Mutex::new(HookState {
-    hotkeys: Vec::new(),
-    listening_until: None,
-    pattern: BTreeSet::new(),
-    held: BTreeSet::new(),
-    events: Vec::new(),
-    last_active: None,
-    command_timeout: COMMAND_TIMEOUT,
-    capturing: false,
-    drag_enabled: false,
-    dragging: false,
-    watch_shift: false,
-    shift_down: false,
-});
+impl HookState {
+    const fn new() -> Self {
+        HookState {
+            hotkeys: Vec::new(),
+            listening_until: None,
+            pattern: BTreeSet::new(),
+            down: BTreeMap::new(),
+            events: Vec::new(),
+            last_active: None,
+            command_timeout: COMMAND_TIMEOUT,
+            capturing: false,
+            drag_enabled: false,
+            dragging: false,
+            watch_shift: false,
+            shift_down: false,
+        }
+    }
+}
+
+static STATE: Mutex<HookState> = Mutex::new(HookState::new());
 
 fn state() -> std::sync::MutexGuard<'static, HookState> {
     STATE.lock().unwrap_or_else(|e| e.into_inner())
@@ -498,7 +509,7 @@ fn resync_state(state: &mut HookState, is_down: impl Fn(Key) -> bool) {
     for Hotkey { modifiers, pressed, .. } in &mut state.hotkeys {
         pressed.iter_mut().zip(modifiers.iter()).for_each(|(pressed, &modifier)| *pressed &= is_down(modifier));
     }
-    state.held.retain(|&key| is_down(key));
+    state.down.retain(|&key, _| is_down(key));
 }
 
 /// True once per idle period: the moment to re-install hooks the OS may have dropped silently.
@@ -519,19 +530,62 @@ mod tests {
     const LEFT: Key = 0x25;
 
     fn hook(hotkeys: Vec<Hotkey>) -> HookState {
-        HookState {
-            hotkeys,
-            listening_until: None,
-            pattern: BTreeSet::new(),
-            held: BTreeSet::new(),
-            events: Vec::new(),
-            last_active: None,
-            command_timeout: COMMAND_TIMEOUT,
-            capturing: false,
-            drag_enabled: true,
-            dragging: false,
-            watch_shift: false,
-            shift_down: false,
+        HookState { hotkeys, drag_enabled: true, ..HookState::new() }
+    }
+
+    /// Whatever is typed, with whatever hotkeys: a key that applications saw go down is one that is
+    /// still held. Were its release swallowed, it would stay down for them: a stuck Win key turns
+    /// every letter typed afterwards into a system shortcut.
+    #[test]
+    fn no_sequence_of_keys_leaves_one_stuck() {
+        const SPACE: Key = 0x20;
+        crate::prop::check(5000, |rng| {
+            let mut hotkeys = match rng.below(3) {
+                0 => shift_win(),
+                1 => vec![Hotkey::chord(vec![LCTRL], SPACE)],
+                _ => Vec::new(),
+            };
+            if rng.flip() {
+                hotkeys.extend([Hotkey::direct(vec![LALT], LEFT, Action::MoveFocus(Direction::Left)), Hotkey::caps_lock()]);
+            }
+            let mut state = hook(hotkeys);
+            let (mut held, mut seen_down, mut now) = (BTreeSet::new(), BTreeSet::new(), Instant::now());
+            for step in 0..60 {
+                match rng.below(30) {
+                    0 => now += COMMAND_TIMEOUT + Duration::from_millis(1),
+                    // The settings window asks for the next combination, as `capture_keys` does.
+                    1 => (state.capturing, state.listening_until) = (true, Some(now + Duration::from_secs(3600))),
+                    _ => {}
+                }
+                let key = [LSHIFT, RSHIFT, LWIN, LCTRL, LALT, V, LEFT, SPACE, CAPS_LOCK][rng.below(9)];
+                // A key that is down repeats or comes up; one that is up goes down.
+                let pressed = !held.contains(&key) || rng.below(3) == 0;
+                if pressed { held.insert(key) } else { held.remove(&key) };
+                if !state.on_key(key, pressed, now) {
+                    if pressed { seen_down.insert(key) } else { seen_down.remove(&key) };
+                }
+                assert!(seen_down.is_subset(&held), "step {step}: {} is stuck down", keys_label(&seen_down.difference(&held).copied().collect()));
+            }
+        });
+    }
+
+    /// Checked for every key code and every action, which is all there are: a key's name is read
+    /// back as that key, folding the sides of a modifier twice changes nothing more, and no two
+    /// actions share a name or the keys they are bound to out of the box.
+    #[test]
+    fn every_key_and_action_is_told_apart() {
+        for key in 0..=255 {
+            assert_eq!(Some(key), parse_key(&key_name(key)), "{}", key_name(key));
+            assert_eq!(normalize(key), normalize(normalize(key)));
+        }
+        let all = Action::all();
+        for (i, a) in all.iter().enumerate() {
+            assert_eq!(Some(a.action), Action::parse(&a.name));
+            for b in &all[i + 1..] {
+                assert!(a.action != b.action && !a.name.eq_ignore_ascii_case(&b.name), "{} and {}", a.name, b.name);
+                let keys = |info: &ActionInfo| info.default_keys.iter().map(|&key| normalize(key)).collect::<BTreeSet<Key>>();
+                assert_ne!(keys(a), keys(b), "{} and {} are bound to the same keys", a.name, b.name);
+            }
         }
     }
 
@@ -550,12 +604,12 @@ mod tests {
         let activate = [(LSHIFT, true), (LWIN, true), (LWIN, false), (LSHIFT, false)];
         feed(&mut state, &activate);
         feed(&mut state, &activate); // again while the first command is still pending
-        assert!(state.held.is_empty(), "{:?}", state.held);
+        assert!(state.down.is_empty(), "{:?}", state.down);
         // Lost releases (lock screen) are forgotten once the keys are seen to be up.
         feed(&mut state, &[(LSHIFT, true)]);
-        state.held.insert(LWIN);
+        state.down.insert(LWIN, true);
         resync_state(&mut state, |_| false);
-        assert!(state.held.is_empty() && state.hotkeys.iter().all(|h| h.pressed.iter().all(|&p| !p)));
+        assert!(state.down.is_empty() && state.hotkeys.iter().all(|h| h.pressed.iter().all(|&p| !p)));
     }
 
     #[test]
