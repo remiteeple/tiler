@@ -12,6 +12,8 @@ mod keys;
 mod layout;
 mod log;
 mod platform;
+#[cfg(test)]
+mod prop;
 mod service;
 mod settings;
 mod theme;
@@ -29,21 +31,33 @@ fn main() {
         if !has("--version") {
             println!("\nUSAGE: tiler [-v] [--action NAME]\n\n    -v               log debug messages to tiler.log, next to settings.json\n    --action NAME    run an action in the running instance\n\nACTIONS:");
             keys::Action::all().iter().for_each(|a| println!("    {:<28}{}", a.name, a.label));
+            println!("    {:<28}Open the settings window", "Settings");
         }
         return;
     }
     if let Some(action) = args.iter().position(|a| a == "--action").and_then(|i| args.get(i + 1)) {
-        platform::send_action(action);
+        if !platform::send_action(action) {
+            platform::attach_console();
+            eprintln!("\ntiler isn't running, so it can't run {action}");
+            std::process::exit(1);
+        }
         return;
     }
     if platform::is_already_running() {
-        return platform::message_box("Tiler is already running.");
+        // Started again by someone looking for it: show the settings, like a click on the tray icon.
+        if !platform::send_action("Settings") {
+            platform::message_box("Tiler is already running.");
+        }
+        return;
     }
-    // An empty file named "administrator-mode" next to the settings requests elevation.
-    if settings::path().with_file_name("administrator-mode").exists() && platform::elevate() {
+    if settings::administrator_mode().exists() && platform::elevate() {
         return;
     }
     log::init(has("-v"));
     info!("tiler {} starting", env!("CARGO_PKG_VERSION"));
     platform::run(app::App::new);
+    if app::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
+        // Through the shell, which starts us without administrator rights whether or not we have them now.
+        platform::open_path(&std::env::current_exe().unwrap_or_default());
+    }
 }

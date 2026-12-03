@@ -401,6 +401,9 @@ fn strip_comments(text: &str) -> String {
                 if previous == '*' && c == '/' {
                     break;
                 }
+                if c == '\n' {
+                    out.push(c); // an error is reported by its line
+                }
                 previous = c;
             }
         } else if c == '}' || c == ']' {
@@ -421,6 +424,11 @@ pub fn path() -> PathBuf {
     crate::platform::config_dir().join("settings.json")
 }
 
+/// An empty file whose presence makes tiler restart as administrator when it starts.
+pub fn administrator_mode() -> PathBuf {
+    path().with_file_name("administrator-mode")
+}
+
 /// What a fresh install writes: the defaults, with panels collapsing automatically.
 pub fn default_json() -> String {
     Settings { auto_collapse_panels: true, ..Settings::default() }.to_json(Map::new())
@@ -437,6 +445,68 @@ mod tests {
         assert_eq!(Settings { auto_collapse_panels: true, ..Settings::default() }, parsed);
         // Shift+Win in either order
         assert_eq!(2, parsed.hotkeys().len());
+    }
+
+    /// Any settings come back from the file as they were written, and a file we wrote has nothing
+    /// in it for the cleaning to take.
+    #[test]
+    fn any_settings_survive_being_saved() {
+        // Text that looks like what a file is cleaned of: comments, trailing commas, quotes.
+        fn text(rng: &mut crate::prop::Rng) -> String {
+            (0..rng.below(12)).map(|_| ['a', '/', '*', '"', '\\', ',', '}', ']', ' ', '\n', 'é'][rng.below(11)]).collect()
+        }
+        crate::prop::check(300, |rng| {
+            let mut s = Settings::default();
+            FLAGS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.flip());
+            NUMBERS.iter().for_each(|&(_, _, field, min, max)| *field(&mut s) = rng.range(min, max));
+            COLORS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.below(0x100_0000) as u32);
+            s.layout_policy = POLICIES[rng.below(POLICIES.len())].0;
+            s.group_mode = GROUPINGS[rng.below(GROUPINGS.len())].0;
+            s.panel_theme = LOOKS[rng.below(LOOKS.len())].0;
+            s.outline_corners = CORNERS[rng.below(CORNERS.len())].0;
+            s.process_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
+            s.class_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
+            s.activation_hotkey = [None, Some(BTreeSet::from([LCTRL, 0x20])), Some(BTreeSet::from([LALT, LSHIFT, LWIN]))][rng.below(3)].clone();
+            for (_, binding) in &mut s.keybindings {
+                *binding = (rng.below(4) > 0).then(|| Keybinding { keys: (0..rng.range(1, 3)).map(|_| rng.range(1, 254) as Key).collect(), is_direct_mode: rng.flip() });
+            }
+            let json = s.to_json(Map::new());
+            assert_eq!(json, strip_comments(&json));
+            assert_eq!(s, Settings::parse(&json).unwrap());
+        });
+    }
+
+    /// Checked for every one there is: a hotkey that can activate (each choice of modifiers, alone
+    /// or with any other key) is read back as it was written.
+    #[test]
+    fn every_activation_hotkey_is_read_back() {
+        for choice in 1..16 {
+            let modifiers = [LCTRL, LALT, LSHIFT, LWIN].into_iter().enumerate().filter(|(i, _)| choice >> i & 1 == 1).map(|(_, key)| key);
+            for other in (0..=255).filter(|&key| !keys::is_modifier(key)).map(Some).chain([None]) {
+                let keys: BTreeSet<Key> = modifiers.clone().chain(other).collect();
+                if is_activation(&keys) {
+                    assert_eq!(Some(Some(keys.clone())), parse_activation(&keys_text(&keys)), "{}", keys_text(&keys));
+                }
+            }
+        }
+    }
+
+    /// Cleaning a file of comments and trailing commas keeps every line where it was (errors are
+    /// reported by line), and nothing a file can hold makes reading it fail any other way than with an error.
+    #[test]
+    fn any_file_can_be_cleaned_and_read() {
+        crate::prop::check(3000, |rng| {
+            let text: String = (0..rng.below(60)).map(|_| ['a', '/', '*', '"', '\\', ',', '}', ']', '{', '[', ' ', '\n', ':', '1'][rng.below(14)]).collect();
+            let cleaned = strip_comments(&text);
+            assert_eq!(text.matches('\n').count(), cleaned.matches('\n').count(), "{text:?} became {cleaned:?}");
+            let _ = Settings::parse(&text);
+        });
+    }
+
+    #[test]
+    fn errors_are_on_the_line_the_file_has_them() {
+        let text = "{\n// one\n/* two\nthree */\n\"WindowPadding\": oops\n}";
+        assert_eq!(5, Settings::parse(text).unwrap_err().line());
     }
 
     #[test]

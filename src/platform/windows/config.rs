@@ -74,9 +74,11 @@ const APPEARANCE: &[&str] = &["# theme", "Look", "AnimateWindowMovement", "# col
 /// The keys page starts with these; the keybindings follow, by `SECTIONS`.
 const ACTIVATION: &[&str] = &["# activation", "Activation", "ActivateOnCapsLock"];
 
+type Allowed = fn(&Settings) -> bool;
+
 /// Settings that only matter while another allows it. They are listed under that one, indented, and
 /// greyed out while it rules them out.
-const DEPENDS: &[(&str, fn(&Settings) -> bool)] = &[
+const DEPENDS: &[(&str, Allowed)] = &[
     ("ModifierMoveWindowAutoFocus", |s| s.modifier_move_window),
     ("AutoSplitCount", |s| s.layout_policy == Policy::Classic),
     ("Grouping", |s| s.group_similar_windows),

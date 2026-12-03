@@ -393,8 +393,8 @@ impl Tree {
     /// Swaps two attached nodes; each takes over the other's slot (and its size).
     pub fn swap(&mut self, a: NodeId, b: NodeId) {
         let (Some(pa), Some(pb)) = (self.parent(a), self.parent(b)) else { return };
-        // A node cannot trade places with a panel it is inside of.
-        if self.ancestors(a).contains(&b) || self.ancestors(b).contains(&a) {
+        // A node cannot trade places with a panel it is inside of, nor a panel with a tab: stacks hold windows only.
+        if self.ancestors(a).contains(&b) || self.ancestors(b).contains(&a) || self.is_panel(a) && self.is_stack(pb) || self.is_panel(b) && self.is_stack(pa) {
             return;
         }
         let (ia, ib) = (self.index_of(pa, a), self.index_of(pb, b));
@@ -519,7 +519,8 @@ impl Tree {
         }
         let n = self.node(id);
         let spacing = n.spacing;
-        let windows = children.iter().filter(|&&c| self.is_window(c)).count() as i32;
+        // As `arrange` has it: a window keeps half the spacing to itself on every side.
+        let around = |child: NodeId| if self.is_window(child) { spacing } else { 0 };
         let content_min = match &n.kind {
             Kind::Placeholder => return,
             Kind::Window(hwnd) => {
@@ -529,23 +530,21 @@ impl Tree {
             Kind::Split { orientation, .. } => {
                 let (mut width, mut height) = (0, 0);
                 for &child in &children {
-                    let c = self.min_size(child);
+                    let (c, extra) = (self.min_size(child), around(child));
                     if *orientation == Orientation::Horizontal {
-                        width += c.x;
-                        height = height.max(c.y);
+                        width += c.x + extra;
+                        height = height.max(c.y + extra);
                     } else {
-                        height += c.y;
-                        width = width.max(c.x);
+                        height += c.y + extra;
+                        width = width.max(c.x + extra);
                     }
                 }
-                let gaps = (windows + 1) * spacing / 2;
-                Point::new(width + gaps, height + gaps)
+                Point::new(width, height)
             }
             Kind::Stack => {
                 let (mut width, mut height) = (0, 0);
                 for &child in &children {
-                    let c = self.min_size(child);
-                    let extra = if self.is_window(child) { spacing } else { 0 };
+                    let (c, extra) = (self.min_size(child), around(child));
                     width = width.max(c.x + extra);
                     height = height.max(c.y + extra);
                 }
@@ -618,6 +617,69 @@ impl Tree {
             self.arrange_node(child, if is_window { child_rect.pad(half) } else { child_rect })?;
         }
         Ok(())
+    }
+}
+
+/// What every tree is relied on to be, spelled out for the property tests. Both panic with what is wrong.
+#[cfg(test)]
+impl Tree {
+    /// Holds whatever was done to the tree: it is a tree (one parent each, no node twice), a split
+    /// panel has a size for every child, a stack holds no panels, a window is in it once, and no
+    /// nested panel is left without anything in it.
+    pub fn check_structure(&self) {
+        assert!(self.node(self.root).parent.is_none() && self.is_split(self.root), "the root is not a top-level split panel");
+        let (mut seen, mut windows, mut pending) = (std::collections::HashSet::new(), std::collections::HashSet::new(), vec![self.root]);
+        while let Some(id) = pending.pop() {
+            assert!(seen.insert(id), "node {id} is in the tree twice");
+            let node = self.node(id);
+            for &child in &node.children {
+                assert_eq!(Some(id), self.node(child).parent, "child {child} of {id} names another parent");
+            }
+            match &node.kind {
+                Kind::Split { flex, .. } => assert_eq!(node.children.len(), flex.items().len(), "panel {id} lacks a size for a child"),
+                Kind::Stack => assert!(!node.children.iter().any(|&c| self.is_panel(c)), "stack {id} holds a panel"),
+                Kind::Window(hwnd) => assert!(node.children.is_empty() && windows.insert(*hwnd), "window {hwnd} is in the tree twice"),
+                Kind::Placeholder => assert!(node.children.is_empty(), "free slot {id} has children"),
+            }
+            assert!(id == self.root || !self.is_panel(id) || node.children.iter().any(|&c| !self.is_placeholder(c)), "panel {id} holds nothing");
+            pending.extend(&node.children);
+        }
+    }
+
+    /// Holds once `arrange` has succeeded: the children of a split panel fill it side by side, in
+    /// order, with nothing between them; every window is inside the work area and no smaller than it
+    /// can be; and windows overlap only as tabs of one stack. A pixel of rounding is allowed.
+    pub fn check_geometry(&self, min_size: &dyn Fn(WindowId) -> Option<Point>) {
+        let inside = |inner: Rect, outer: Rect| inner.left >= outer.left - 1 && inner.top >= outer.top - 1 && inner.right <= outer.right + 1 && inner.bottom <= outer.bottom + 1;
+        for id in self.nodes(self.root) {
+            let node = self.node(id);
+            if let (Kind::Split { orientation, flex }, false) = (&node.kind, node.children.is_empty()) {
+                assert!((flex.used_width() - flex.container_width()).abs() < 0.5, "panel {id} uses {} of {}", flex.used_width(), flex.container_width());
+                let along = |r: RectF| if *orientation == Orientation::Horizontal { (r.left, r.right) } else { (r.top, r.bottom) };
+                // A window keeps half the spacing to itself on every side; its slot is that much larger.
+                let slot = |c: NodeId| {
+                    let (start, end) = along(self.node(c).rect);
+                    let (own, around) = (self.node(c).padding, if self.is_window(c) { (node.spacing / 2) as f64 } else { 0.0 });
+                    let (before, after) = if *orientation == Orientation::Horizontal { (own.left, own.right) } else { (own.top, own.bottom) };
+                    if self.is_window(c) { (start - around, end + around) } else { (start - before as f64, end + after as f64) }
+                };
+                for pair in node.children.windows(2) {
+                    assert!((slot(pair[0]).1 - slot(pair[1]).0).abs() < 0.5, "children {pair:?} of panel {id} do not meet: {:?} {:?}", slot(pair[0]), slot(pair[1]));
+                }
+            }
+        }
+        let windows = self.windows(self.root);
+        for (i, &a) in windows.iter().enumerate() {
+            let (r, min) = (self.computed_rect(a), self.hwnd(a).and_then(min_size).unwrap_or_default());
+            assert!(inside(r, self.work_area), "window {a} at {r:?} is outside {:?}", self.work_area);
+            assert!(r.width() >= min.x - 1 && r.height() >= min.y - 1, "window {a} at {r:?} is smaller than {min:?}");
+            for &b in &windows[i + 1..] {
+                let o = self.computed_rect(b);
+                let overlap = r.left.max(o.left) < r.right.min(o.right) - 1 && r.top.max(o.top) < r.bottom.min(o.bottom) - 1;
+                let tabs = self.ancestors(a).into_iter().find(|&x| self.is_stack(x)).is_some_and(|stack| self.ancestors(b).contains(&stack));
+                assert!(!overlap || tabs, "windows {a} at {r:?} and {b} at {o:?} overlap");
+            }
+        }
     }
 }
 

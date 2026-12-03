@@ -2,6 +2,7 @@
 //! overlay together. Portable; everything OS-specific sits behind `crate::platform`.
 
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::geom::{Point, Rect};
@@ -32,6 +33,7 @@ const MENU_THEMES: usize = 5;
 const MENU_RETILE: usize = 6;
 const MENU_LOG: usize = 7;
 const MENU_ABOUT: usize = 8;
+const MENU_ADMIN: usize = 9;
 const MENU_PULL_UP: usize = 10;
 const MENU_HORIZONTAL: usize = 11;
 const MENU_VERTICAL: usize = 12;
@@ -41,12 +43,15 @@ const MENU_CLOSE: usize = 15;
 const MENU_IGNORE_PROCESS: usize = 16;
 const MENU_IGNORE_CLASS: usize = 17;
 
+/// The exit under way is a restart: `main` starts tiler again once this instance is gone.
+pub static RESTART: AtomicBool = AtomicBool::new(false);
+
 fn modified(path: std::path::PathBuf) -> Option<SystemTime> {
     std::fs::metadata(path).and_then(|m| m.modified()).ok()
 }
 
-/// Reads settings.json, creating it with the defaults on first run. `None` if it cannot be parsed.
-fn load_settings() -> Option<Settings> {
+/// Reads settings.json, creating it with the defaults on first run. Fails with the line that cannot be parsed.
+fn load_settings() -> Result<Settings, usize> {
     let path = settings::path();
     if !path.exists() {
         if let Some(dir) = path.parent() {
@@ -55,9 +60,12 @@ fn load_settings() -> Option<Settings> {
         let _ = std::fs::write(&path, settings::default_json());
     }
     match std::fs::read_to_string(&path) {
-        Ok(text) => Settings::parse(&text).ok(),
+        Ok(text) => Settings::parse(&text).map_err(|error| {
+            crate::info!("settings.json: {error}");
+            error.line()
+        }),
         // Unreadable (e.g. no profile): run on defaults.
-        Err(_) => Some(Settings::default()),
+        Err(_) => Ok(Settings::default()),
     }
 }
 
@@ -137,8 +145,8 @@ impl App {
             let hotkey = app.settings.activation_hotkey.as_ref().map_or("the tray icon".to_string(), keys::keys_label);
             app.toast(headline(format!("Tiler is running. Press {hotkey}, then a command key.")), 2 * TOAST_MS);
         }
-        if loaded.is_none() {
-            app.fail("settings.json has an error, so tiler is using the defaults until it's fixed");
+        if let Err(line) = loaded {
+            app.fail(&format!("settings.json has an error near line {line}, so tiler is using the defaults until it's fixed"));
         }
         app
     }
@@ -348,7 +356,7 @@ impl App {
         }
         self.settings_modified = changed;
         match load_settings() {
-            Some(settings) if settings != self.settings => {
+            Ok(settings) if settings != self.settings => {
                 crate::info!("settings.json changed");
                 if let Some(config) = &mut self.config {
                     config.reload(&settings);
@@ -356,8 +364,8 @@ impl App {
                 self.settings = settings;
                 self.apply_settings();
             }
-            Some(_) => {}
-            None => self.fail("settings.json has an error, so tiler is keeping your previous settings"),
+            Ok(_) => {}
+            Err(line) => self.fail(&format!("settings.json has an error near line {line}, so tiler is keeping your previous settings")),
         }
     }
 
@@ -413,10 +421,12 @@ impl App {
     /// Returns false to exit.
     fn tray_menu(&mut self) -> bool {
         let active = self.services.first().is_some_and(|s| s.active);
-        let items: [MenuItem; 10] = [
+        let admin = settings::administrator_mode();
+        let items: [MenuItem; 11] = [
             Some((MENU_SETTINGS, "Settings...", false)),
             Some((MENU_TOGGLE, "Tiling on", active)),
             Some((MENU_RETILE, "Re-tile now", false)),
+            Some((MENU_ADMIN, "Run as administrator", admin.exists())),
             None,
             Some((MENU_SETTINGS_FILE, "Open settings.json", false)),
             Some((MENU_THEMES, "Open themes folder", false)),
@@ -445,6 +455,15 @@ impl App {
                     line("commercial license - see the LICENSE file".into()),
                 ];
                 self.toast(rows, 4 * TOAST_MS);
+            }
+            MENU_ADMIN => {
+                // The file is the setting, and `main` reads it when tiler starts: start again.
+                let changed = if admin.exists() { std::fs::remove_file(&admin) } else { std::fs::write(&admin, "") };
+                if changed.is_ok() {
+                    RESTART.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                self.fail("Couldn't change administrator mode");
             }
             MENU_EXIT => return false,
             _ => {}
@@ -840,6 +859,8 @@ impl Handler for App {
             Msg::TrayMenu => return self.tray_menu(),
             Msg::Action(name) => match Action::parse(name.trim()) {
                 Some(action) => self.execute(action),
+                // No key is bound to it: it is what starting tiler a second time asks for.
+                None if name.trim().eq_ignore_ascii_case("Settings") => self.open_settings(),
                 None => self.fail(&format!("Unknown action: {}", name.trim())),
             },
             Msg::Ui(event) => self.on_ui(event),
