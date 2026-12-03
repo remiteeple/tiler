@@ -208,8 +208,9 @@ pub fn key_label(key: Key) -> String {
         RCTRL => "Right Ctrl",
         LALT => "Alt",
         RALT => "Right Alt",
-        LWIN => "Win",
-        RWIN => "Right Win",
+        // Every system has its own name for this one.
+        LWIN => crate::platform::SUPER_KEY,
+        RWIN => return format!("Right {}", crate::platform::SUPER_KEY),
         0x1B => "Esc",
         0xBA => ";",
         0xBB => "=",
@@ -674,7 +675,7 @@ mod tests {
         assert_eq!("Switch to desktop 9", Action::SwitchToDesktop(8).label());
         assert_eq!("Ctrl + Left", keys_label(&BTreeSet::from([LEFT, LCTRL])));
         assert_eq!("Shift + 1", keys_label(&BTreeSet::from([0x31, RSHIFT - 1])));
-        assert_eq!("Ctrl + Alt + Shift + Win + Space", keys_label(&BTreeSet::from([0x20, LWIN, LSHIFT, LALT, LCTRL])));
+        assert_eq!(format!("Ctrl + Alt + Shift + {} + Space", crate::platform::SUPER_KEY), keys_label(&BTreeSet::from([0x20, LWIN, LSHIFT, LALT, LCTRL])));
         assert_eq!("]", key_label(0xDD));
         assert_eq!(Some(Action::MoveToDesktop(8)), Action::parse("movetodesktop9"));
         assert_eq!(70, Action::all().len());

@@ -160,14 +160,14 @@ fn section(action: Action) -> usize {
 const HELP: &[(&str, &str)] = &[
     ("Activation", "Press this, then a command key. Enter changes it, Del turns it off. Needs a modifier key."),
     ("ActivateOnCapsLock", "Tapping Caps Lock also starts a command."),
-    ("Autostart", "Start tiler automatically when you sign in to Windows."),
+    ("Autostart", "Start tiler automatically when you sign in."),
     ("MultiMonitorSupport", "Turn this off to tile only your main display."),
     ("ModifierMoveWindow", "Hold Alt and drag anywhere in a window to move it."),
     ("ModifierMoveWindowAutoFocus", "Also focus the window when you move it this way."),
     ("ShowContextHints", "After you press the hotkey, a popup lists the commands you can use."),
     ("ShowStartupWindow", "Shows a reminder of the hotkey each time tiler starts."),
     ("SoundOnFailure", "Plays a beep when a command can't be done."),
-    ("NotifyVirtualDesktopServiceIncompatibility", "Some Windows versions don't let tiler switch virtual desktops."),
+    ("NotifyVirtualDesktopServiceIncompatibility", "Some versions of the system don't let tiler switch virtual desktops."),
     ("AutoSplitCount", "Classic layout only. Once a panel has this many windows, the next one splits a window."),
     ("AllocateNewPanelSpace", "New panels start with an empty slot for the next window you open."),
     ("AutoCollapsePanels", "When a panel is down to one window, that window replaces the panel."),
@@ -178,7 +178,7 @@ const HELP: &[(&str, &str)] = &[
     ("GroupSimilarWindows", "New windows open next to other windows from the same app."),
     ("Grouping", "Put them side by side in one panel, or as tabs in one tile."),
     ("WindowPadding", "How much space to leave between windows."),
-    ("Theme", "Terminal looks like this window, Windows uses Mica and system colors. The rest are yours."),
+    ("Theme", "Terminal looks like this window, System like the system itself. The rest are yours."),
     ("ThemeText", "Everything this theme sets, as text you can change."),
     ("ThemeFile", "Where this theme is kept. Click to show it in the file browser."),
     ("NewTheme", "Makes a theme of your own that starts as a copy of this one."),
@@ -211,7 +211,7 @@ const HELP: &[(&str, &str)] = &[
     ("PanelHeight", "Height of the tab strip above a panel. Set it to 0 to hide the tabs."),
     ("OutlineCorners", "Match the window copies each window's corners. A theme's border-radius overrides this."),
     ("SystemAccentColor", "It gets lightened where it would be too dark to read."),
-    ("OverrideAccentColor", "Uses your color instead of the Windows accent color."),
+    ("OverrideAccentColor", "Uses your color instead of the system accent color."),
     ("CustomAccentColor", "Click to pick a color."),
 ];
 
@@ -1122,7 +1122,7 @@ impl ConfigWindow {
             Field::Heading(title) => ("", title.to_string(), Value::None),
             Field::Flag(i) => (FLAGS[i].0, lower(FLAGS[i].1), Value::Toggle(*FLAGS[i].2(&mut draft))),
             Field::Number(i) => (NUMBERS[i].0, lower(NUMBERS[i].1), Value::Choice(NUMBERS[i].2(&mut draft).to_string())),
-            Field::Autostart => ("Autostart", "start tiler with windows".into(), Value::Toggle(self.autostart)),
+            Field::Autostart => ("Autostart", "start tiler when you sign in".into(), Value::Toggle(self.autostart)),
             Field::Activation => {
                 let text = draft.activation_hotkey.as_ref().map_or(String::new(), |keys| lower(&keys::keys_label(keys)));
                 ("Activation", "activation hotkey".into(), Value::Keys { text, direct: false })
@@ -1993,7 +1993,7 @@ impl ConfigWindow {
                 if settings::is_activation(&keys) {
                     self.draft.activation_hotkey = Some(keys);
                 } else {
-                    note = Some("not changed. use ctrl, alt, shift or win, plus at most one other key".to_string());
+                    note = Some(format!("not changed. use ctrl, alt, shift or {}, plus at most one other key", super::SUPER_KEY.to_lowercase()));
                 }
             }
             _ => return ConfigOutcome::Nothing,

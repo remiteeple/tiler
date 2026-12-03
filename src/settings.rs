@@ -97,7 +97,7 @@ pub const FLAGS: &[(&str, &str, Flag)] = &[
     ("ShowFocusDuringAction", "Outline it while waiting for a command", |s| &mut s.show_focus_during_action),
     ("ShowAffectedWindows", "Show where other windows will move", |s| &mut s.show_affected_windows),
     ("ShowTiles", "Show all tiles while dragging", |s| &mut s.show_tiles),
-    ("SystemAccentColor", "Use the Windows accent color", |s| &mut s.system_accent_color),
+    ("SystemAccentColor", "Use the system accent color", |s| &mut s.system_accent_color),
     ("OverrideAccentColor", "Use a custom accent color", |s| &mut s.override_accent_color),
     ("OverrideOutlineColor", "Use a custom outline color", |s| &mut s.override_outline_color),
     ("GroupSimilarWindows", "Group windows of the same app", |s| &mut s.group_similar_windows),
@@ -200,7 +200,7 @@ fn parse_activation(text: &str) -> Option<Option<BTreeSet<Key>>> {
         "Ctrl" => Some(LCTRL),
         "Alt" => Some(LALT),
         "Shift" => Some(LSHIFT),
-        "Win" => Some(LWIN),
+        "Win" | "Super" => Some(LWIN),
         _ => keys::parse_key(name).map(keys::normalize),
     };
     let keys: BTreeSet<Key> = text.split(['_', '+']).map(|name| key(name.trim())).collect::<Option<_>>()?;
@@ -247,6 +247,8 @@ impl Settings {
         }
         if let Some(name) = get("PanelTheme").and_then(Value::as_str).filter(|name| theme::is_name(name)) {
             // The themes that are built in go by their names however those are written.
+            // (The system look was called after one system once.)
+            let name = if name.eq_ignore_ascii_case("Windows") { "System" } else { name };
             s.theme = LOOKS.iter().find(|look| look.1.eq_ignore_ascii_case(name)).map_or(name, |look| look.1).to_string();
         }
         for (name, _, field) in COLORS {
@@ -552,7 +554,7 @@ mod tests {
             COLORS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.below(0x100_0000) as u32);
             s.layout = ["Auto", "Spiral", "MasterStack", "my layout"][rng.below(4)].to_string();
             s.group_mode = GROUPINGS[rng.below(GROUPINGS.len())].0;
-            s.theme = ["Terminal", "Windows", "my theme", "night-2"][rng.below(4)].to_string();
+            s.theme = ["Terminal", "System", "my theme", "night-2"][rng.below(4)].to_string();
             s.outline_corners = CORNERS[rng.below(CORNERS.len())].0;
             s.process_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
             s.class_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
@@ -618,7 +620,9 @@ mod tests {
         assert_eq!(12, s.window_padding);
         assert_eq!("Auto", s.layout);
         assert_eq!("MasterStack", Settings::parse(r#"{"layoutPolicy": "masterstack"}"#).unwrap().layout);
-        assert_eq!((Look::Terminal, Look::Windows), (s.look(), Settings::parse(r#"{"PanelTheme": "windows"}"#).unwrap().look()));
+        assert_eq!((Look::Terminal, Look::System), (s.look(), Settings::parse(r#"{"PanelTheme": "system"}"#).unwrap().look()));
+        // The name the system look had at first is still read.
+        assert_eq!("System", Settings::parse(r#"{"PanelTheme": "windows"}"#).unwrap().theme);
         // A theme of the user's is kept by name; what could not be a file name is not taken for one.
         let named = |name: &str| Settings::parse(&format!(r#"{{"PanelTheme": "{name}"}}"#)).unwrap().theme;
         assert_eq!(("my theme".to_string(), "Terminal".to_string()), (named("my theme"), named("../../secrets")));

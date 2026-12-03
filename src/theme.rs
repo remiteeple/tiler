@@ -64,8 +64,9 @@ pub mod ink {
 pub enum Look {
     /// Like the settings window: dark, monospace, the warm accent.
     Terminal,
-    /// Native Windows 11: Mica, the system font, accent colour, light or dark mode and text size.
-    Windows,
+    /// As the system itself looks: its backdrop, its font, its accent colour, light or dark mode
+    /// and text size.
+    System,
 }
 
 /// The corners of the outline around the focused window.
@@ -81,7 +82,7 @@ pub enum Corners {
 pub const CORNERS: &[(Corners, &str, &str)] = &[(Corners::Window, "Window", "Match the window"), (Corners::Square, "Square", "Square"), (Corners::Round, "Round", "Rounded")];
 
 /// Every look with its settings.json name and its label.
-pub const LOOKS: &[(Look, &str, &str)] = &[(Look::Terminal, "Terminal", "Terminal"), (Look::Windows, "Windows", "Windows 11")];
+pub const LOOKS: &[(Look, &str, &str)] = &[(Look::Terminal, "Terminal", "Terminal"), (Look::System, "System", "System")];
 
 /// Colours are 0xRRGGBB; lengths are unscaled pixels.
 #[derive(Clone, Debug, PartialEq)]
@@ -114,7 +115,7 @@ pub struct Theme {
 /// The accent colour the settings ask for; `system` is the system's, if it tells.
 pub fn accent_of(settings: &Settings, system: Option<u32>) -> u32 {
     // The custom colour if one is set, else the system's (the Windows look always asks for it), else our own.
-    let system = system.filter(|_| settings.system_accent_color || settings.look() == Look::Windows);
+    let system = system.filter(|_| settings.system_accent_color || settings.look() == Look::System);
     if settings.override_accent_color { settings.custom_accent_color } else { system.unwrap_or(ink::ACCENT) }
 }
 
@@ -177,7 +178,7 @@ impl Theme {
             (theme.focus_border, theme.preview_border) = (settings.outline_color, settings.outline_color);
         }
         // The Windows look follows the system's text size.
-        theme.font_size = Some((settings.panel_font_size as f64 * if look == Look::Windows { text_scale } else { 1.0 }).round() as i32);
+        theme.font_size = Some((settings.panel_font_size as f64 * if look == Look::System { text_scale } else { 1.0 }).round() as i32);
         theme
     }
 
@@ -322,6 +323,15 @@ pub fn path(name: &str) -> PathBuf {
     dir().join(format!("{name}.css"))
 }
 
+/// The system look was called after one system once: a style sheet that was written for it under
+/// that name is its style sheet, and not a theme of the user's own.
+pub fn keep_old_sheet() {
+    let (old, new) = (path("Windows"), path("System"));
+    if old.exists() && !new.exists() {
+        let _ = std::fs::rename(old, new);
+    }
+}
+
 /// Every theme there is to choose from: the ones built in, then those with a style sheet of their own.
 pub fn names() -> Vec<String> {
     let built_in = |name: &str| LOOKS.iter().any(|look| look.1.eq_ignore_ascii_case(name));
@@ -363,7 +373,7 @@ mod tests {
     #[test]
     fn any_theme_survives_being_written_as_a_style_sheet() {
         fn any(rng: &mut crate::prop::Rng, base: Option<&Theme>) -> Theme {
-            let mut theme = Theme::new([Look::Terminal, Look::Windows][rng.below(2)], 0, rng.flip(), rng.flip());
+            let mut theme = Theme::new([Look::Terminal, Look::System][rng.below(2)], 0, rng.flip(), rng.flip());
             for color in [&mut theme.bar_background, &mut theme.bar_border, &mut theme.tab_text, &mut theme.active_tab_background, &mut theme.active_tab_text, &mut theme.focus_border, &mut theme.preview_border] {
                 *color = rng.below(0x100_0000) as u32;
             }
@@ -402,7 +412,7 @@ mod tests {
         assert!(navy & 0xFF > navy >> 16 && navy >> 8 & 0xFF >= 0x60, "{navy:06X}");
         let terminal = Theme::new(Look::Terminal, ink::ACCENT, false, true);
         assert!(terminal.mono && !terminal.bar_backdrop && terminal.bar_background == ink::BG && terminal.focus_border == ink::ACCENT);
-        let mut theme = Theme::new(Look::Windows, 0x0064FF, true, true);
+        let mut theme = Theme::new(Look::System, 0x0064FF, true, true);
         assert!(theme.bar_backdrop && theme.bar_background == 0x202020);
         theme.apply_css(
             "/* the README example */

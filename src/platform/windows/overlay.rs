@@ -1046,7 +1046,7 @@ mod tests {
     fn perf_drawing() {
         unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mut overlay = Overlay::new();
-        overlay.set_theme(Theme::new(crate::theme::Look::Windows, 0x0064FF, true, true), 12, true);
+        overlay.set_theme(Theme::new(crate::theme::Look::System, 0x0064FF, true, true), 12, true);
         let frame = |rect, fill, opacity| Frame { rect, color: 0x0064FF, width: 2, radius: 8, fill, opacity };
         fn time(overlay: &mut Overlay, name: &str, step: &mut dyn FnMut(&mut Overlay, i32)) {
             step(overlay, 0);
@@ -1305,7 +1305,7 @@ mod tests {
     fn live_overlay_and_settings_window() {
         unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mut overlay = Overlay::new();
-        let theme = Theme::new(crate::theme::Look::Windows, 0x0064FF, true, true);
+        let theme = Theme::new(crate::theme::Look::System, 0x0064FF, true, true);
         
         overlay.set_theme(theme, 12, true);
 

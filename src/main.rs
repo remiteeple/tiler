@@ -56,6 +56,7 @@ fn main() {
     }
     log::init(has("-v"));
     info!("tiler {} starting", env!("CARGO_PKG_VERSION"));
+    theme::keep_old_sheet();
     platform::run(app::App::new);
     if app::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
         // Through the shell, which starts us without administrator rights whether or not we have them now.

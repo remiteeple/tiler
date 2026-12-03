@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 400" role="img" aria-labelledby="t">
-  <title id="t">tiler: a tiling window manager for Windows</title>
+  <title id="t">tiler: a tiling window manager</title>
   <!-- The application's own colours (src/theme.rs, ink) and its icon (overlay.rs, logo): a rounded square on a 16-unit grid, tiled in three by gaps that make a T, the tiles rounded where they meet the gaps. -->
   <rect x="0.5" y="0.5" width="1279" height="399" rx="18" fill="#0A0A0A" stroke="#262626"/>
 
@@ -7,7 +7,7 @@
 
   <g font-family="'Cascadia Mono','Cascadia Code',Consolas,ui-monospace,SFMono-Regular,Menlo,monospace">
     <text x="268" y="212" font-size="108" font-weight="700" letter-spacing="-3" fill="#E4E4E4">tiler</text>
-    <text x="272" y="258" font-size="25" fill="#8C8C8C">a tiling window manager for windows</text>
+    <text x="272" y="258" font-size="25" fill="#8C8C8C">a tiling window manager</text>
 
     <g font-size="17" text-anchor="middle">
       <rect x="272.5" y="290.5" width="84" height="36" rx="7" fill="#131313" stroke="#262626"/>
