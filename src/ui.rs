@@ -59,7 +59,7 @@ pub struct Glide {
 /// How fast things settle: every animation in the application covers about two thirds of what is left
 /// in this many seconds. Windows, outlines, bars, toasts and the settings window all use this one curve,
 /// which starts at once and can be re-aimed at any moment.
-pub const GLIDE_SECONDS: f64 = 0.04;
+pub const GLIDE_SECONDS: f64 = 0.06;
 
 /// A step of `seconds` from `value` towards `goal`, arriving once within half a unit (so opacities are
 /// counted from 0 to 255, like pixels).
@@ -155,7 +155,7 @@ mod tests {
         assert_eq!(0, glide.frame().opacity);
         assert!(!glide.step(0.004) && (1..255).contains(&glide.frame().opacity), "fading in");
         glide.target = frame(1000);
-        assert!(!glide.step(0.04));
+        assert!(!glide.step(GLIDE_SECONDS));
         assert!((550..750).contains(&glide.frame().rect.left), "{:?}", glide.frame().rect); // about two thirds
         glide.target = frame(500); // changed its mind half-way: no restart, it just heads there
         assert!((0..200).any(|_| glide.step(0.004)));
@@ -199,6 +199,6 @@ pub enum UiEvent {
 pub enum ConfigOutcome {
     Nothing,
     /// Something changed; these are the new settings (already written to disk).
-    Saved { settings: Settings, close: bool },
+    Saved { settings: Box<Settings>, close: bool },
     Close,
 }

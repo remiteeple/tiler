@@ -1,4 +1,5 @@
-//! Colours of the overlay, optionally overridden by %APPDATA%\\tiler\\themes\\custom.css.
+//! Themes: the colours, lengths and font of the overlay. Two are built in; each theme may have a
+//! style sheet of its own, %APPDATA%\\tiler\\themes\\<name>.css, which the settings window writes.
 //!
 //! A CSS theme engine for the GDI overlay: the usual selectors, but
 //! only the properties that have a GDI equivalent.
@@ -8,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
+
+use crate::settings::Settings;
 
 /// The application's own colours (settings window, toasts, icon, the terminal look of the bars):
 /// near-black, greys, and one warm accent. 0xRRGGBB.
@@ -102,6 +105,17 @@ pub struct Theme {
     pub focus_radius: Option<i32>,
     /// Where a dragged window would land.
     pub preview_border: u32,
+    /// The font of the tab titles; `None` is the look's own.
+    pub font: Option<String>,
+    /// Its size in unscaled pixels; `None` leaves it to the settings.
+    pub font_size: Option<i32>,
+}
+
+/// The accent colour the settings ask for; `system` is the system's, if it tells.
+pub fn accent_of(settings: &Settings, system: Option<u32>) -> u32 {
+    // The custom colour if one is set, else the system's (the Windows look always asks for it), else our own.
+    let system = system.filter(|_| settings.system_accent_color || settings.look() == Look::Windows);
+    if settings.override_accent_color { settings.custom_accent_color } else { system.unwrap_or(ink::ACCENT) }
 }
 
 impl Theme {
@@ -123,6 +137,8 @@ impl Theme {
                 focus_border_width: 2,
                 focus_radius: None,
                 preview_border: accent,
+                font: None,
+                font_size: None,
             };
         }
         Theme {
@@ -140,7 +156,67 @@ impl Theme {
             focus_border_width: 2,
             focus_radius: None,
             preview_border: accent,
+            font: None,
+            font_size: None,
         }
+    }
+
+    /// The theme the settings describe, before its style sheet is applied: the look that is its
+    /// base, with the accent (see `accent_of`), the outline and the text size chosen there.
+    pub fn from_settings(settings: &Settings, accent: u32, dark: bool, rounded: bool, text_scale: f64) -> Theme {
+        let look = settings.look();
+        // The terminal look is dark whatever the system is: there the accent has to be legible.
+        let mut theme = Theme::new(look, if look == Look::Terminal { ink::legible(accent) } else { accent }, dark, rounded);
+        theme.focus_border_width = settings.outline_width;
+        theme.focus_radius = match settings.outline_corners {
+            Corners::Window => None,
+            Corners::Square => Some(0),
+            Corners::Round => Some(8),
+        };
+        if settings.override_outline_color {
+            (theme.focus_border, theme.preview_border) = (settings.outline_color, settings.outline_color);
+        }
+        // The Windows look follows the system's text size.
+        theme.font_size = Some((settings.panel_font_size as f64 * if look == Look::Windows { text_scale } else { 1.0 }).round() as i32);
+        theme
+    }
+
+    /// Everything a style sheet can set, as (selector, property, value); no value where the theme
+    /// leaves the matter to the system.
+    fn declarations(&self) -> Vec<(&'static str, &'static str, Option<String>)> {
+        let (color, pixels) = (|c: u32| Some(format!("#{c:06x}")), |v: i32| Some(format!("{v}px")));
+        vec![
+            // On the system backdrop the bar has no colour of its own.
+            ("panel-bar", "background", color(self.bar_background).filter(|_| !self.bar_backdrop)),
+            ("panel-bar", "border-color", color(self.bar_border)),
+            ("panel-bar", "border-width", pixels(self.bar_border_width)),
+            ("panel-bar", "border-radius", pixels(self.bar_radius)),
+            ("panel-bar", "font-family", self.font.as_ref().map(|font| format!("\"{font}\""))),
+            ("panel-bar", "font-size", self.font_size.and_then(pixels)),
+            ("panel-bar-tab", "color", color(self.tab_text)),
+            ("panel-bar-handle", "background-color", color(self.active_tab_background)),
+            ("panel-bar-handle", "color", color(self.active_tab_text)),
+            ("window:focus", "border-color", color(self.focus_border)),
+            ("window:focus", "border-width", pixels(self.focus_border_width)),
+            ("window:focus", "border-radius", self.focus_radius.and_then(pixels)),
+            ("window.preview", "border-color", color(self.preview_border)),
+        ]
+    }
+
+    /// The theme as a style sheet: all of it, or only what it changes about `base`. Applied to that
+    /// base (or, all of it, to any theme) it gives this theme again.
+    pub fn to_css(&self, base: Option<&Theme>) -> String {
+        let theirs = base.map(Theme::declarations);
+        let (mut css, mut open) = (String::new(), "");
+        for (i, (selector, property, value)) in self.declarations().into_iter().enumerate() {
+            let Some(value) = value.filter(|value| theirs.as_ref().is_none_or(|theirs| theirs[i].2.as_ref() != Some(value))) else { continue };
+            if selector != open {
+                css += &format!("{}{selector} {{\n", if open.is_empty() { "" } else { "}\n\n" });
+                open = selector;
+            }
+            css += &format!("    {property}: {value};\n");
+        }
+        css + if open.is_empty() { "" } else { "}\n" }
     }
 
     /// Applies the rules of a style sheet. Unknown selectors and properties are ignored.
@@ -186,6 +262,12 @@ impl Theme {
         if (selector, property) == ("window:focus", "border-radius") {
             self.focus_radius = length.or(self.focus_radius);
         }
+        match (selector, property) {
+            // The first of the families listed, without its quotes.
+            ("panel-bar", "font-family") => self.font = value.split(',').next().map(|font| font.trim().trim_matches(['"', '\'']).to_string()).filter(|font| !font.is_empty()).or(self.font.take()),
+            ("panel-bar", "font-size") => self.font_size = length.map(|size| size.max(6)).or(self.font_size),
+            _ => {}
+        }
     }
 }
 
@@ -225,8 +307,28 @@ fn parse_length(value: &str) -> Option<i32> {
     Some(if number > 0.0 { number.round().clamp(1.0, 64.0) as i32 } else { 0 })
 }
 
-pub fn path() -> PathBuf {
-    crate::settings::path().with_file_name("themes").join("custom.css")
+/// Where the style sheets of the themes are, one file each.
+pub fn dir() -> PathBuf {
+    crate::settings::path().with_file_name("themes")
+}
+
+/// What a theme can be called: letters, digits, spaces, dashes and underscores, so that its name is a file name and nothing else.
+pub fn is_name(name: &str) -> bool {
+    !name.trim().is_empty() && name.len() <= 64 && name.chars().all(|c| c.is_ascii_alphanumeric() || " -_".contains(c))
+}
+
+/// The style sheet of a theme: what was changed about a theme that is built in, or all of one that was made.
+pub fn path(name: &str) -> PathBuf {
+    dir().join(format!("{name}.css"))
+}
+
+/// Every theme there is to choose from: the ones built in, then those with a style sheet of their own.
+pub fn names() -> Vec<String> {
+    let built_in = |name: &str| LOOKS.iter().any(|look| look.1.eq_ignore_ascii_case(name));
+    let files = std::fs::read_dir(dir()).into_iter().flatten().flatten().map(|entry| entry.path());
+    let mut own: Vec<String> = files.filter(|path| path.extension().is_some_and(|e| e.eq_ignore_ascii_case("css"))).filter_map(|path| Some(path.file_stem()?.to_str()?.to_string())).filter(|name| is_name(name) && !built_in(name)).collect();
+    own.sort_by_key(|name| name.to_lowercase());
+    LOOKS.iter().map(|look| look.1.to_string()).chain(own).collect()
 }
 
 #[cfg(test)]
@@ -253,6 +355,39 @@ mod tests {
             let (light, dark) = (ink::legible(accent), ink::on_light(accent));
             assert_eq!((light, dark), (ink::legible(light), ink::on_light(dark)), "{accent:06x}");
             assert!(light <= 0xFFFFFF && dark <= 0xFFFFFF);
+        });
+    }
+
+    /// Any theme can be written down and read back: all of it onto any theme, or what it changes
+    /// about a base onto that base. The settings window stores themes this way.
+    #[test]
+    fn any_theme_survives_being_written_as_a_style_sheet() {
+        fn any(rng: &mut crate::prop::Rng, base: Option<&Theme>) -> Theme {
+            let mut theme = Theme::new([Look::Terminal, Look::Windows][rng.below(2)], 0, rng.flip(), rng.flip());
+            for color in [&mut theme.bar_background, &mut theme.bar_border, &mut theme.tab_text, &mut theme.active_tab_background, &mut theme.active_tab_text, &mut theme.focus_border, &mut theme.preview_border] {
+                *color = rng.below(0x100_0000) as u32;
+            }
+            (theme.bar_border_width, theme.bar_radius, theme.focus_border_width) = (rng.range(0, 64), rng.range(0, 64), rng.range(0, 64));
+            // What a base settles, a style sheet can change but not take back: it has no word for "none".
+            let settled = |by: fn(&Theme) -> bool| base.is_some_and(by);
+            theme.focus_radius = (rng.flip() || settled(|b| b.focus_radius.is_some())).then(|| rng.range(0, 64));
+            theme.font_size = (rng.flip() || settled(|b| b.font_size.is_some())).then(|| rng.range(6, 64));
+            theme.font = (rng.flip() || settled(|b| b.font.is_some())).then(|| ["Consolas", "Segoe UI Variable Text", "Comic Sans MS"][rng.below(3)].to_string());
+            // The drawing of the tabs and the backdrop belong to the look; only a colour ends the backdrop.
+            (theme.mono, theme.bar_backdrop) = base.map_or((theme.mono, theme.bar_backdrop), |b| (b.mono, b.bar_backdrop && rng.flip()));
+            theme
+        }
+        crate::prop::check(2000, |rng| {
+            let base = any(rng, None);
+            let theme = any(rng, Some(&base));
+            for sheet in [theme.to_css(None), theme.to_css(Some(&base))] {
+                let mut read = base.clone();
+                read.apply_css(&sheet);
+                // Behind the backdrop the colour of the bar is not seen, and so not written.
+                read.bar_background = if theme.bar_backdrop { theme.bar_background } else { read.bar_background };
+                assert_eq!(theme, read, "from {base:?} by way of\n{sheet}");
+            }
+            assert_eq!("", base.to_css(Some(&base)));
         });
     }
 
@@ -297,10 +432,15 @@ mod tests {
             focus_border_width: 1,
             focus_radius: None,
             preview_border: 0xFF8000,
+            font: None,
+            font_size: None,
         };
         assert_eq!(expected, theme);
         // Until a style sheet says otherwise, the outline has the corners of its window.
         theme.apply_css("window:focus { border-radius: 3px }");
         assert_eq!(Some(3), theme.focus_radius);
+        // The font of the tabs: the first family named, and its size.
+        theme.apply_css("panel-bar { font-family: 'Fira Code', monospace; font-size: 14px }");
+        assert_eq!((Some("Fira Code"), Some(14)), (theme.font.as_deref(), theme.font_size));
     }
 }

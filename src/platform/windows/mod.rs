@@ -14,7 +14,7 @@ use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::*;
@@ -202,21 +202,15 @@ pub fn set_timer(timer: Timer, interval: Option<u32>) {
     }
 }
 
-/// Aero Snap fights with tiling, so it is off while we run. 0 = untouched, 1 = was off, 2 = was on.
-static SNAP_BEFORE: AtomicU8 = AtomicU8::new(0);
-
+/// Aero Snap fights with tiling, so it is off while we run: for this session only, never in the
+/// user's profile. The profile therefore still says what the user wants, and that is what is put
+/// back at the end, also after an earlier run that ended without the chance to (it was killed).
 fn disable_snap() {
-    let mut enabled = 0u32;
-    unsafe {
-        if SystemParametersInfoW(SPI_GETWINARRANGING, 0, &mut enabled as *mut _ as *mut _, 0) != 0 {
-            SNAP_BEFORE.store(1 + (enabled != 0) as u8, Ordering::Relaxed);
-            SystemParametersInfoW(SPI_SETWINARRANGING, 0, null_mut(), SPIF_SENDCHANGE);
-        }
-    }
+    unsafe { SystemParametersInfoW(SPI_SETWINARRANGING, 0, null_mut(), SPIF_SENDCHANGE) };
 }
 
 fn restore_snap() {
-    if SNAP_BEFORE.swap(0, Ordering::Relaxed) == 2 {
+    if window::wants_snap() {
         unsafe { SystemParametersInfoW(SPI_SETWINARRANGING, 1, null_mut(), SPIF_SENDCHANGE) };
     }
 }
@@ -327,6 +321,18 @@ pub fn config_dir() -> PathBuf {
 /// Opens a file or folder with whatever the user has associated with it.
 pub fn open_path(path: &Path) {
     let _ = std::process::Command::new("explorer").arg(path).spawn();
+}
+
+/// Shows a file in the file browser, selected; where there is no such file yet, the folder it would be in.
+pub fn reveal(path: &Path) {
+    use std::os::windows::process::CommandExt;
+    if path.exists() {
+        // Explorer wants the path in quotes of its own, right after the comma.
+        let _ = std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", path.display())).spawn();
+    } else if let Some(folder) = path.parent() {
+        let _ = std::fs::create_dir_all(folder);
+        open_path(folder);
+    }
 }
 
 pub fn message_box(text: &str) {

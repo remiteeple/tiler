@@ -106,6 +106,8 @@ pub enum Action {
     SwitchToDisplay(usize),
     MoveToPreviousDisplay,
     MoveToDisplay(usize),
+    /// The next way to split the display up into fixed places (see `segments`).
+    NextSegmentation,
 }
 
 /// An action with its settings.json name, a readable label and its default (activation-mode) keys.
@@ -182,6 +184,7 @@ impl Action {
             for i in 0..9 {
                 add(MoveToDisplay(i), &format!("MoveToDisplay{}", i + 1), &["LeftShift", &format!("F{}", i + 1)]);
             }
+            add(NextSegmentation, "NextSegmentation", &["G"]);
             out
         });
         &ALL
@@ -674,7 +677,7 @@ mod tests {
         assert_eq!("Ctrl + Alt + Shift + Win + Space", keys_label(&BTreeSet::from([0x20, LWIN, LSHIFT, LALT, LCTRL])));
         assert_eq!("]", key_label(0xDD));
         assert_eq!(Some(Action::MoveToDesktop(8)), Action::parse("movetodesktop9"));
-        assert_eq!(69, Action::all().len());
+        assert_eq!(70, Action::all().len());
     }
 
     #[test]

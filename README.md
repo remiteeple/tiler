@@ -25,13 +25,17 @@ It's one small `.exe` with no installer and nothing running in the background bu
 
 ## What it does
 
-- Five layouts: Automatic, Classic, Columns, Spiral, and Main window and stack.
+- Five layouts: Automatic, Classic, Columns, Spiral, and Main window and stack. Each is a short
+  list of rules you can read and change, and you can write your own.
+- Segments: split a display up into fixed places (three columns, a wide middle one, a grid) that
+  windows are put into, with empty ones left as desktop.
 - Tabs: stack several windows in one tile and switch between them on a tab bar.
 - Each virtual desktop gets its own layout, and every display is tiled.
 - Alt + drag moves a window from anywhere inside it.
 - Games and 3D apps are left floating unless you tile them yourself.
 - A settings window for the common options, and `settings.json` for the rest.
-- Themes: restyle the tab bars and outlines with CSS.
+- Themes: make your own on the appearance page of the settings, or write them as CSS.
+- Your whole setup as one code: export it on one PC, import it on another.
 
 ## Using it
 
@@ -73,14 +77,94 @@ when you let go.
 
 | Drop it on | What happens |
 | --- | --- |
-| The edge of a window | It goes beside that window, on that side |
-| The middle of a window | The two swap places |
+| A window | The two swap places |
+| The edge of a window, held there for half a second | It goes beside that window, on that side |
 | A tab stack or a tab bar | It joins the tabs |
 | A window, holding Shift | The two become tabs |
-| Empty space | It stops being tiled and floats |
+| Empty space | It moves into that space |
 | A screen edge | It takes that half or quarter of the screen. The top edge maximises it |
 
-A floating window moves freely. To tile it, hold Shift and drop it on a tile.
+How long to hold at an edge is the `SplitDelay` setting (milliseconds, on the layout page of the
+settings); 0 means no wait.
+
+To float a window, press the hotkey and then F. A floating window moves freely; to tile it again,
+hold Shift and drop it on a tile.
+
+## Layouts
+
+A layout decides where a new window goes. It is a short list of rules, written as XML, and the first
+rule that applies decides. On the layout page of the settings, **edit** opens the rules of the layout
+in use, to read or to change, and **new** starts a layout of your own from them. **apply** puts what
+you typed into effect; if it can't be read, the reason is shown with its line and nothing changes.
+The path of the file is shown under the editor: click it to see the file in Explorer.
+
+```xml
+<layout>
+  <!-- A main window with 70% of the width, the others stacked beside it. -->
+  <place when="tiles below 2" new="tile" main="70%"/>
+  <place into="last"/>
+</layout>
+```
+
+| Written | Meaning |
+| --- | --- |
+| `<layout main="row">` | Tiles side by side at the top level; `column` stacks them. Without it the shape of the display decides |
+| `<place when="..." ... />` | Where the window goes if `when` holds, or always without one |
+| `<use layout="Columns" when="..."/>` | Follow the rules of another layout |
+| `new="tile"` | A tile of its own at the top level |
+| `into="TILE"` | Into that tile, across the top level: `focused`, `first`, `last`, `emptiest` or `emptiest-side` |
+| `beside="focused"` | Into the panel the focused window is in |
+| `split="focused"` | Half of that window (also `last`, `newest`). `along` says which way: `longer`, `main`, `cross`, `other`, `row` or `column` |
+| `main="auto"`, `main="60%"` | The first tile is given this share of the display |
+
+`when` compares two values with `is`, `below`, `above`, `at-least` or `at-most`, and joins several
+tests with `and`. A value is a number or one of these:
+
+| Value | Meaning |
+| --- | --- |
+| `tiles`, `windows` | Tiles at the top level; windows tiled on this desktop |
+| `siblings` | Tiles in the panel of the focused window |
+| `rows of TILE` | Windows in that tile |
+| `columns`, `rows` | How many tiles fit comfortably along and across the display |
+| `split-count` | The "windows per panel" setting |
+| `width`, `height` | The display, in pixels at 100% scaling |
+| `aspect`, `portrait` | Width to height in percent (16:9 is 177); 1 on an upright display, else 0 |
+
+Two things hold whatever the rules say: free space is filled first, and a window that opens while a
+tab is focused becomes a tab beside it.
+
+## Segments
+
+A layout makes tiles as windows come, and they always fill the display. A segmentation is the other
+way round: the display is split up into fixed places first, and windows are put into them. A place
+with no window in it shows the desktop, and stays where it is when its window closes.
+
+Set one up on the **segmentation** page of the settings:
+
+| Setting | What it does |
+| --- | --- |
+| columns | How many, side by side. On an upright display they are stacked instead. |
+| rows in a column | How many places each column has. |
+| wider column | None, left, center or right. The wider column takes the first window and stays whole. |
+| its share of the width | How much the wider column takes; the others share the rest. |
+
+The page draws the result, with a number in each place for the order windows go in: the wider
+column first (or the middle one), then the place below the focused window, then the nearest.
+
+You are not held to it. Once every place is taken the layout decides where the next window goes,
+and what it adds goes away again when that window closes. Drag a window onto a free place to move
+it there, resize and rearrange as always, and **Refresh workspace** puts everything back in its
+places. You can keep several segmentations: **Shift + Win**, then **G**, switches the current
+desktop to the next one (and, after the last, to none), so one desktop can be three columns while
+another is a main window and a side column. The one chosen in the settings is what every desktop
+starts with.
+
+## Sharing your setup
+
+The **sharing** page of the settings has both ends of it. **copy** puts a code on the clipboard that
+holds your settings, the theme you made and the layout you wrote. Copy a code someone gave you and
+the page finds it: import all of it, or only one page of it (only the layout, only the keys, and so
+on). Importing replaces what you have, so it takes a second click.
 
 ## Files
 
@@ -89,7 +173,8 @@ Everything is kept in `%APPDATA%\tiler`:
 | File | What it's for |
 | --- | --- |
 | `settings.json` | Settings and key bindings. You can add comments, but they're removed when tiler saves the file. |
-| `themes\custom.css` | Optional theme for the tab bars and outlines. |
+| `themes\<name>.css` | One file per theme: a theme you made, or what you changed about a built-in one. Edit them on the appearance page of the settings, or by hand; rename a theme by renaming its file. |
+| `layouts\<name>.xml` | One file per layout: one you wrote, or what you changed about a built-in one. Edit them on the layout page of the settings, or by hand. |
 | `tiler.log` | The log. It's cleared each time tiler starts. |
 | `administrator-mode` | An empty file that's there while **Run as administrator** is ticked in the tray menu. |
 

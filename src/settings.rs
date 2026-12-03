@@ -6,8 +6,9 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 
 use crate::keys::{self, Action, Hotkey, Key, LALT, LCTRL, LSHIFT, LWIN};
-use crate::layout::{Grouping, Policy, GROUPINGS, POLICIES};
-use crate::theme::{Corners, Look, CORNERS, LOOKS};
+use crate::layout::{Grouping, GROUPINGS, LAYOUTS};
+use crate::segments::{Segments, Wide, WIDE};
+use crate::theme::{self, Corners, Look, CORNERS, LOOKS};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Keybinding {
@@ -27,10 +28,13 @@ pub struct Settings {
     pub auto_collapse_panels: bool,
     pub auto_split_count: i32,
     /// How new windows are placed.
-    pub layout_policy: Policy,
-    /// The preset look of panel bars and outlines.
-    pub panel_theme: Look,
+    pub layout: String,
+    /// The theme of panel bars and outlines: one that is built in (see `look`) or one of the user's, by name.
+    pub theme: String,
     pub delay_reposition: bool,
+    /// How long (milliseconds) a dragged window is held at the edge of another before it is offered
+    /// a place beside it. Until then the edge is as good as the middle: the two would trade places.
+    pub split_delay: i32,
     pub auto_float_new_windows: bool,
     /// Games and programs that render in 3D start untiled.
     pub float_games: bool,
@@ -66,6 +70,10 @@ pub struct Settings {
     pub show_context_hints: bool,
     pub multi_monitor_support: bool,
     pub sound_on_failure: bool,
+    /// The ways there are to split a display up into fixed places, and the one in use: 0 for none
+    /// (tiles are made as windows come), else counted from 1.
+    pub segmentations: Vec<Segments>,
+    pub segmentation: i32,
 }
 
 type Flag = fn(&mut Settings) -> &mut bool;
@@ -104,16 +112,19 @@ pub const COLORS: &[(&str, &str, Color)] = &[
     ("OutlineColor", "Custom outline color", |s| &mut s.outline_color),
 ];
 
-/// The numeric settings: JSON name, label, field, minimum, maximum.
-pub const NUMBERS: &[(&str, &str, Number, i32, i32)] = &[
-    ("WindowPadding", "Gap between windows (px)", |s| &mut s.window_padding, 0, 200),
-    ("PanelHeight", "Tab bar height (px)", |s| &mut s.panel_height, 0, 200),
-    ("PanelFontSize", "Tab bar font size", |s| &mut s.panel_font_size, 6, 72),
-    ("OutlineWidth", "Outline thickness (px)", |s| &mut s.outline_width, 1, 16),
-    ("AutoSplitCount", "Windows per panel (classic layout)", |s| &mut s.auto_split_count, 1, 100),
+/// The numeric settings: JSON name, label, field, minimum, maximum, and the step the settings window changes them by.
+pub const NUMBERS: &[(&str, &str, Number, i32, i32, i32)] = &[
+    ("WindowPadding", "Gap between windows (px)", |s| &mut s.window_padding, 0, 200, 1),
+    ("PanelHeight", "Tab bar height (px)", |s| &mut s.panel_height, 0, 200, 1),
+    ("PanelFontSize", "Tab bar font size", |s| &mut s.panel_font_size, 6, 72, 1),
+    ("OutlineWidth", "Outline thickness (px)", |s| &mut s.outline_width, 1, 16, 1),
+    ("AutoSplitCount", "Windows per panel (classic layout)", |s| &mut s.auto_split_count, 1, 100, 1),
+    ("SplitDelay", "Hold at an edge to go beside (ms)", |s| &mut s.split_delay, 0, 3000, 50),
 ];
 
 const ACTIVATION_DISABLED: &str = "None_None";
+/// More ways to split a display up than anyone goes through with a key.
+pub const MOST_SEGMENTATIONS: usize = 12;
 
 impl Default for Settings {
     fn default() -> Self {
@@ -125,9 +136,10 @@ impl Default for Settings {
             allocate_new_panel_space: true,
             auto_collapse_panels: false,
             auto_split_count: 2,
-            layout_policy: Policy::Auto,
-            panel_theme: Look::Terminal,
+            layout: LAYOUTS[0].0.to_string(),
+            theme: LOOKS[0].1.to_string(),
             delay_reposition: true,
+            split_delay: 500,
             auto_float_new_windows: false,
             float_games: true,
             animate_window_movement: true,
@@ -155,6 +167,8 @@ impl Default for Settings {
             show_context_hints: true,
             multi_monitor_support: true,
             sound_on_failure: true,
+            segmentations: vec![Segments::new(3, 1, Wide::None, 50), Segments::new(3, 1, Wide::Center, 50), Segments::new(2, 1, Wide::Left, 60), Segments::new(3, 2, Wide::None, 50)],
+            segmentation: 0,
         }
     }
 }
@@ -206,7 +220,7 @@ impl Settings {
                 *field(&mut s) = v;
             }
         }
-        for &(name, _, field, min, max) in NUMBERS {
+        for &(name, _, field, min, max, _) in NUMBERS {
             if let Some(v) = get(name).and_then(Value::as_i64) {
                 *field(&mut s) = v.clamp(min as i64, max as i64) as i32;
             }
@@ -218,10 +232,8 @@ impl Settings {
         };
         strings("ProcessIgnoreList", &mut s.process_ignore_list);
         strings("ClassIgnoreList", &mut s.class_ignore_list);
-        if let Some(name) = get("LayoutPolicy").and_then(Value::as_str) {
-            if let Some(&(policy, ..)) = POLICIES.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(name)) {
-                s.layout_policy = policy;
-            }
+        if let Some(name) = get("LayoutPolicy").and_then(Value::as_str).filter(|name| theme::is_name(name)) {
+            s.layout = LAYOUTS.iter().find(|layout| layout.0.eq_ignore_ascii_case(name)).map_or(name, |layout| layout.0).to_string();
         }
         if let Some(name) = get("GroupSimilarMode").and_then(Value::as_str) {
             if let Some(&(mode, ..)) = GROUPINGS.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(name)) {
@@ -233,10 +245,9 @@ impl Settings {
                 s.outline_corners = corners;
             }
         }
-        if let Some(name) = get("PanelTheme").and_then(Value::as_str) {
-            if let Some(&(look, ..)) = LOOKS.iter().find(|(_, n, _)| n.eq_ignore_ascii_case(name)) {
-                s.panel_theme = look;
-            }
+        if let Some(name) = get("PanelTheme").and_then(Value::as_str).filter(|name| theme::is_name(name)) {
+            // The themes that are built in go by their names however those are written.
+            s.theme = LOOKS.iter().find(|look| look.1.eq_ignore_ascii_case(name)).map_or(name, |look| look.1).to_string();
         }
         for (name, _, field) in COLORS {
             if let Some(color) = get(name).and_then(Value::as_str).and_then(parse_color) {
@@ -247,6 +258,14 @@ impl Settings {
         if let Some(hotkey) = get("ActivationHotkey").and_then(Value::as_str).and_then(parse_activation) {
             s.activation_hotkey = hotkey;
         }
+        if let Some(list) = get("Segmentations").and_then(Value::as_array) {
+            let number = |of: &Value, name: &str, usual: i32| of.get(name).and_then(Value::as_i64).map_or(usual, |n| n.clamp(0, 100) as i32);
+            // (However the middle is spelled.)
+            let wide = |of: &Value| of.get("Wide").and_then(Value::as_str).and_then(|name| WIDE.iter().find(|wide| wide.1.eq_ignore_ascii_case(if name.eq_ignore_ascii_case("centre") { "center" } else { name }))).map_or(Wide::None, |wide| wide.0);
+            s.segmentations = list.iter().filter(|of| of.is_object()).take(MOST_SEGMENTATIONS).map(|of| Segments::new(number(of, "Columns", 3), number(of, "Rows", 1), wide(of), number(of, "Share", 50))).collect();
+        }
+        let in_use = get("Segmentation").and_then(Value::as_i64).unwrap_or(s.segmentation as i64);
+        s.segmentation = in_use.clamp(0, s.segmentations.len() as i64) as i32;
         if let Some(bindings) = get("Keybindings").and_then(Value::as_object) {
             for (name, value) in bindings {
                 let Some(action) = Action::parse(name) else { continue }; // probably from a newer version
@@ -275,13 +294,16 @@ impl Settings {
             set(name, Value::from(*field(&mut copy)));
         }
         set("ActivationHotkey", Value::from(self.activation_hotkey.as_ref().map_or(ACTIVATION_DISABLED.to_string(), keys_text)));
-        set("LayoutPolicy", Value::from(POLICIES.iter().find(|p| p.0 == self.layout_policy).map_or("Auto", |p| p.1)));
+        set("LayoutPolicy", Value::from(self.layout.clone()));
         set("GroupSimilarMode", Value::from(GROUPINGS.iter().find(|g| g.0 == self.group_mode).map_or("Panel", |g| g.1)));
-        set("PanelTheme", Value::from(LOOKS.iter().find(|l| l.0 == self.panel_theme).map_or("Terminal", |l| l.1)));
+        set("PanelTheme", Value::from(self.theme.clone()));
         set("OutlineCorners", Value::from(CORNERS.iter().find(|c| c.0 == self.outline_corners).map_or("Window", |c| c.1)));
         for (name, _, field) in COLORS {
             set(name, Value::from(format!("#{:06X}FF", *field(&mut copy))));
         }
+        set("Segmentation", Value::from(self.segmentation));
+        let segments = |s: &Segments| serde_json::json!({ "Columns": s.columns, "Rows": s.rows, "Wide": WIDE.iter().find(|wide| wide.0 == s.wide).map_or("None", |wide| wide.1), "Share": s.share });
+        set("Segmentations", Value::from(self.segmentations.iter().map(segments).collect::<Vec<Value>>()));
         set("ProcessIgnoreList", Value::from(self.process_ignore_list.clone()));
         set("ClassIgnoreList", Value::from(self.class_ignore_list.clone()));
         let bindings: Map<String, Value> = (self.keybindings.iter().zip(Action::all()))
@@ -304,6 +326,41 @@ impl Settings {
             std::fs::copy(path(), path().with_extension("json.bak"))?;
         }
         std::fs::write(path(), self.to_json(existing.unwrap_or_default()))
+    }
+
+    /// A code that holds these settings, for another tiler to import: what differs from the defaults
+    /// and, where they are the user's own, the style sheet of the theme and the rules of the layout.
+    pub fn export(&self, theme: Option<&str>, layout: Option<&str>) -> String {
+        let read = |settings: &Settings| serde_json::from_str::<Map<String, Value>>(&settings.to_json(Map::new())).unwrap_or_default();
+        let (mut mine, usual) = (read(self), read(&Settings::default()));
+        // The keybindings one by one, everything else whole.
+        if let (Some(Value::Object(keys)), Some(Value::Object(usual))) = (mine.get_mut("Keybindings"), usual.get("Keybindings")) {
+            keys.retain(|action, keys| usual.get(action) != Some(keys));
+        }
+        mine.retain(|name, value| usual.get(name) != Some(value) && value.as_object().is_none_or(|object| !object.is_empty()));
+        for (name, text) in [("ThemeSheet", theme), ("LayoutRules", layout)] {
+            mine.extend(text.map(|text| (name.to_string(), Value::from(text))));
+        }
+        format!("{CODE}{}", base64(serde_json::to_string(&mine).unwrap_or_default().as_bytes()))
+    }
+
+    /// The settings a code holds, with the style sheet and the rules that came with them. None for
+    /// what is not such a code: it comes from somewhere else, and is read as carefully as a file.
+    pub fn import(code: &str) -> Option<(Settings, Option<String>, Option<String>)> {
+        let json = String::from_utf8(unbase64(code.trim().strip_prefix(CODE).filter(|code| code.len() < 200_000)?)?).ok()?;
+        let all: Map<String, Value> = serde_json::from_str(&json).ok()?;
+        let text = |name: &str| all.get(name).and_then(Value::as_str).map(String::from);
+        Some((Settings::parse(&json).ok()?, text("ThemeSheet"), text("LayoutRules")))
+    }
+
+    /// How displays are split up into fixed places, if they are.
+    pub fn segments(&self) -> Option<Segments> {
+        self.segmentations.get((self.segmentation as usize).wrapping_sub(1)).copied()
+    }
+
+    /// The look the theme starts from: its own if it is built in, the terminal look for a theme of the user's.
+    pub fn look(&self) -> Look {
+        LOOKS.iter().find(|look| look.1 == self.theme).map_or(Look::Terminal, |look| look.0)
     }
 
     /// The hotkeys the keyboard hook has to watch for.
@@ -340,6 +397,32 @@ impl Settings {
             .find(|(_, b)| b.as_ref().is_some_and(|b| b.keys.iter().map(|&k| keys::normalize(k)).collect::<BTreeSet<_>>() == pressed))
             .map(|(a, _)| *a)
     }
+}
+
+/// What a code for sharing settings begins with.
+const CODE: &str = "tiler1-";
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// Bytes as text that survives being pasted anywhere: base64 in the URL alphabet, without padding.
+fn base64(bytes: &[u8]) -> String {
+    let mut text = String::new();
+    for chunk in bytes.chunks(3) {
+        let bits = chunk.iter().enumerate().fold(0u32, |bits, (i, &byte)| bits | (byte as u32) << (16 - 8 * i));
+        (0..=chunk.len()).for_each(|i| text.push(BASE64[(bits >> (18 - 6 * i) & 63) as usize] as char));
+    }
+    text
+}
+
+fn unbase64(text: &str) -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    for chunk in text.as_bytes().chunks(4).filter(|chunk| chunk.len() > 1) {
+        let mut bits = 0u32;
+        for (i, character) in chunk.iter().enumerate() {
+            bits |= (BASE64.iter().position(|b| b == character)? as u32) << (18 - 6 * i);
+        }
+        bytes.extend((0..chunk.len() - 1).map(|i| (bits >> (16 - 8 * i)) as u8));
+    }
+    Some(bytes)
 }
 
 /// "#RRGGBB" or "#RRGGBBAA" (alpha ignored) to 0xRRGGBB.
@@ -458,21 +541,26 @@ mod tests {
         crate::prop::check(300, |rng| {
             let mut s = Settings::default();
             FLAGS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.flip());
-            NUMBERS.iter().for_each(|&(_, _, field, min, max)| *field(&mut s) = rng.range(min, max));
+            NUMBERS.iter().for_each(|&(_, _, field, min, max, _)| *field(&mut s) = rng.range(min, max));
             COLORS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.below(0x100_0000) as u32);
-            s.layout_policy = POLICIES[rng.below(POLICIES.len())].0;
+            s.layout = ["Auto", "Spiral", "MasterStack", "my layout"][rng.below(4)].to_string();
             s.group_mode = GROUPINGS[rng.below(GROUPINGS.len())].0;
-            s.panel_theme = LOOKS[rng.below(LOOKS.len())].0;
+            s.theme = ["Terminal", "Windows", "my theme", "night-2"][rng.below(4)].to_string();
             s.outline_corners = CORNERS[rng.below(CORNERS.len())].0;
             s.process_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
             s.class_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
             s.activation_hotkey = [None, Some(BTreeSet::from([LCTRL, 0x20])), Some(BTreeSet::from([LALT, LSHIFT, LWIN]))][rng.below(3)].clone();
+            s.segmentations = (0..rng.below(5)).map(|_| Segments::new(rng.range(1, 6), rng.range(1, 4), WIDE[rng.below(4)].0, rng.range(20, 80))).collect();
+            s.segmentation = rng.range(0, s.segmentations.len() as i32);
             for (_, binding) in &mut s.keybindings {
                 *binding = (rng.below(4) > 0).then(|| Keybinding { keys: (0..rng.range(1, 3)).map(|_| rng.range(1, 254) as Key).collect(), is_direct_mode: rng.flip() });
             }
             let json = s.to_json(Map::new());
             assert_eq!(json, strip_comments(&json));
             assert_eq!(s, Settings::parse(&json).unwrap());
+            // And they come out of a code as they went in, with what was sent along.
+            let (sheet, rules) = (rng.flip().then(|| text(rng)), rng.flip().then(|| text(rng)));
+            assert_eq!(Some((s.clone(), sheet.clone(), rules.clone())), Settings::import(&s.export(sheet.as_deref(), rules.as_deref())));
         });
     }
 
@@ -521,9 +609,12 @@ mod tests {
         }"#;
         let s = Settings::parse(text).unwrap();
         assert_eq!(12, s.window_padding);
-        assert_eq!(Policy::Auto, s.layout_policy);
-        assert_eq!(Policy::MasterStack, Settings::parse(r#"{"layoutPolicy": "masterstack"}"#).unwrap().layout_policy);
-        assert_eq!((Look::Terminal, Look::Windows), (s.panel_theme, Settings::parse(r#"{"PanelTheme": "windows"}"#).unwrap().panel_theme));
+        assert_eq!("Auto", s.layout);
+        assert_eq!("MasterStack", Settings::parse(r#"{"layoutPolicy": "masterstack"}"#).unwrap().layout);
+        assert_eq!((Look::Terminal, Look::Windows), (s.look(), Settings::parse(r#"{"PanelTheme": "windows"}"#).unwrap().look()));
+        // A theme of the user's is kept by name; what could not be a file name is not taken for one.
+        let named = |name: &str| Settings::parse(&format!(r#"{{"PanelTheme": "{name}"}}"#)).unwrap().theme;
+        assert_eq!(("my theme".to_string(), "Terminal".to_string()), (named("my theme"), named("../../secrets")));
         assert_eq!((Corners::Window, Corners::Square), (s.outline_corners, Settings::parse(r#"{"OutlineCorners": "square"}"#).unwrap().outline_corners));
         assert_eq!(vec!["a//b", "c\"/*d"], s.process_ignore_list);
         assert_eq!(Some(BTreeSet::from([LCTRL, LALT, LWIN])), s.activation_hotkey);
@@ -541,6 +632,14 @@ mod tests {
         assert_eq!(custom, Settings::parse(&custom.to_json(Map::new())).unwrap());
         // A modifier alone, or two other keys, would get in the way of typing.
         assert!(!is_activation(&BTreeSet::from([LSHIFT])) && !is_activation(&BTreeSet::from([LCTRL, 0x41, 0x42])));
+    }
+
+    #[test]
+    fn segmentations_are_read_whatever_they_hold() {
+        let s = Settings::parse(r#"{ "Segmentation": 9, "Segmentations": [{ "Columns": 99, "Wide": "centre" }, 7, { "Rows": 3, "Wide": "Right", "Share": 5 }] }"#).unwrap();
+        assert_eq!(vec![Segments::new(6, 1, Wide::Center, 50), Segments::new(3, 3, Wide::Right, 20)], s.segmentations);
+        assert_eq!((2, Some(s.segmentations[1])), (s.segmentation, s.segments()));
+        assert_eq!(None, Settings::default().segments());
     }
 
     #[test]
