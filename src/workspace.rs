@@ -107,13 +107,6 @@ impl TilingWorkspace {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn unregister_desktop(&mut self, desktop: DesktopId) -> Result<(), Error> {
-        let index = self.states.iter().position(|(d, _)| *d == desktop).ok_or(Error::Argument)?;
-        self.states.remove(index);
-        Ok(())
-    }
-
     fn state(&self, desktop: DesktopId) -> Option<&DesktopState> {
         self.states.iter().find(|(d, _)| *d == desktop).map(|(_, s)| s)
     }
@@ -470,7 +463,8 @@ impl TilingWorkspace {
         let auto_collapse = self.auto_collapse;
         let tree = self.tree_of(node).ok_or(Error::Argument)?;
         let is_only_child = prepare_wrap(tree, node)?;
-        if !is_only_child && tree.nodes(node).iter().any(|&x| !tree.is_window(x)) {
+        // Also as the only child of its panel: that panel would become the stack, with a panel in it.
+        if tree.nodes(node).iter().any(|&x| !tree.is_window(x)) {
             return Err(TilingError::NestingInStackPanel.into());
         }
         Ok(wrap(tree, node, Kind::Stack, is_only_child, auto_collapse)?)
@@ -495,6 +489,9 @@ impl TilingWorkspace {
         };
         if old_parent == anchor_parent {
             return Err(Error::Argument);
+        }
+        if tree.is_stack(anchor_parent) && !tree.is_window(node) {
+            return Err(TilingError::NestingInStackPanel.into());
         }
         tree.detach(old_parent, node);
         tree.cleanup(old_parent, auto_collapse);
@@ -1061,14 +1058,135 @@ mod tests {
         ws.tree(DESKTOP).unwrap().computed_rect(node).center()
     }
 
+    /// Minimum sizes for the property test: none, small, medium or large, by the window's number.
+    fn sized(hwnd: WindowId) -> Option<Point> {
+        [None, Some(Point::new(161, 243)), Some(Point::new(400, 300)), Some(Point::new(940, 500))][(hwnd % 4) as usize]
+    }
+
+    /// The tree as text: what is in what, in which order. An operation that "changes nothing" leaves this alone.
+    fn shape(tree: &Tree, node: NodeId) -> String {
+        let inner = tree.children(node).iter().map(|&c| shape(tree, c)).collect::<Vec<_>>().join(" ");
+        match &tree.node(node).kind {
+            Kind::Window(hwnd) => hwnd.to_string(),
+            Kind::Placeholder => "_".into(),
+            Kind::Stack => format!("S[{inner}]"),
+            Kind::Split { orientation, .. } => format!("{}[{inner}]", if *orientation == Orientation::Horizontal { 'H' } else { 'V' }),
+        }
+    }
+
+    /// Whatever the user does, in whatever order, on whatever display: the tree stays a tree
+    /// (`Tree::check_structure`), and once it is laid out the way the service lays it out, the tiles
+    /// fill the work area without overlapping and no window is smaller than it can be
+    /// (`Tree::check_geometry`). Operations that promise to change nothing when they fail do not, a
+    /// resize never makes a layout impossible, and `move_before` puts the node before its anchor.
+    #[test]
+    fn any_sequence_of_operations_leaves_a_sound_layout() {
+        crate::prop::check(1000, |rng| {
+            let mut area = Rect::offset_and_size(rng.range(-3000, 3000), rng.range(-2000, 2000), rng.range(1000, 5120), rng.range(700, 2880));
+            let mut ws = TilingWorkspace::new(sized);
+            let policy = [Policy::Auto, Policy::Classic, Policy::Columns, Policy::Spiral, Policy::MasterStack][rng.below(5)];
+            let scale = [1.0, 1.25, 1.5, 2.0][rng.below(4)];
+            ws.layout = Hints::for_display(policy, area, scale);
+            (ws.auto_collapse, ws.drop_zones, ws.scale) = (rng.flip(), rng.flip(), scale);
+            ws.register_desktop(DESKTOP, area, ws.layout.orientation).unwrap();
+            let (spacing, padding) = (rng.range(0, 24), Rect::new(0, rng.range(0, 40), 0, 0));
+            for step in 0..40 {
+                let tree = ws.tree(DESKTOP).unwrap();
+                // What can be picked up: windows and nested panels, never the free slots.
+                let nodes: Vec<NodeId> = tree.nodes(tree.root).into_iter().skip(1).filter(|&n| !tree.is_placeholder(n)).collect();
+                let windows: Vec<WindowId> = nodes.iter().filter_map(|&n| tree.hwnd(n)).collect();
+                let (node, other, hwnd) = (rng.pick(&nodes), rng.pick(&nodes), rng.pick(&windows));
+                let pt = Point::new(rng.range(area.left - 40, area.right + 40), rng.range(area.top - 40, area.bottom + 40));
+                let (before, operation) = (shape(tree, tree.root), rng.below(21));
+                let fresh = step as WindowId + 1;
+                let result: Result<(), Error> = match (operation, node, hwnd) {
+                    (0..=3, ..) => ws.register_window(fresh, Some(DESKTOP), POSITION, rng.range(1, 4) as usize).map(|n| ws.set_focus(n)),
+                    (4, _, Some(hwnd)) => ws.unregister_window(hwnd, rng.flip()),
+                    (5, Some(node), _) => {
+                        ws.set_focus(node);
+                        Ok(())
+                    }
+                    (6 | 7, Some(node), _) => ws.move_node(node, pt, rng.flip()),
+                    (8, ..) => ws.join_window(fresh, DESKTOP, POSITION, pt).map(|_| ()),
+                    (9, Some(node), _) => ws.wrap_in_split_panel(node, rng.flip()),
+                    (10, Some(node), _) => ws.wrap_in_stack_panel(node),
+                    (11, Some(node), _) => {
+                        let anchor = other.unwrap_or(node);
+                        let result = ws.move_before(node, anchor);
+                        let tree = ws.tree(DESKTOP).unwrap();
+                        if result.is_ok() {
+                            let panel = tree.parent(node).unwrap();
+                            assert_eq!((Some(panel), tree.index_of(panel, node) + 1), (tree.parent(anchor), tree.index_of(panel, anchor)), "step {step}: not before its anchor");
+                        }
+                        result
+                    }
+                    (12, Some(node), _) => ws.move_after(node, other.unwrap_or(node)),
+                    (13, Some(node), _) => ws.pull_up(node),
+                    (14, _, Some(hwnd)) => ws.snap_window(hwnd, [Area::Full, Area::Left, Area::Right, Area::Middle, Area::TopLeft, Area::TopRight, Area::BottomLeft, Area::BottomRight][rng.below(8)]),
+                    (15, ..) => {
+                        ws.fill_free_space(DESKTOP);
+                        Ok(())
+                    }
+                    (16, Some(node), _) => ws.reorder(node, rng.below(4)),
+                    (17, _, Some(hwnd)) => {
+                        let old = ws.tree(DESKTOP).unwrap().computed_rect(ws.find_window(hwnd).unwrap().1);
+                        let new = Rect::new(old.left + rng.range(-300, 300) * rng.below(2) as i32, old.top + rng.range(-300, 300) * rng.below(2) as i32, old.right + rng.range(-300, 300) * rng.below(2) as i32, old.bottom + rng.range(-300, 300) * rng.below(2) as i32);
+                        ws.resize_window(hwnd, new, old).map(|_| ())
+                    }
+                    (18, _, Some(hwnd)) => ws.register_window_with(fresh, ws.find_window(hwnd).unwrap().1, rng.flip(), POSITION).map(|_| ()),
+                    (19, ..) => {
+                        // The taskbar moved, or the resolution changed.
+                        area = Rect::offset_and_size(area.left, area.top, rng.range(1000, 5120), rng.range(700, 2880));
+                        ws.tree_mut(DESKTOP).unwrap().work_area = area;
+                        Ok(())
+                    }
+                    (20, ..) => {
+                        ws.settle_near(DESKTOP, &|hwnd| Rect::offset_and_size(hwnd as i32 * 211 % 1500, hwnd as i32 * 97 % 800, 600, 400), &|a, b| a % 3 == b % 3);
+                        Ok(())
+                    }
+                    _ => Ok(()),
+                };
+                let fitted = |ws: &mut TilingWorkspace| {
+                    let tree = ws.tree_mut(DESKTOP).unwrap();
+                    tree.measure(&sized);
+                    tree.arrange().is_ok()
+                };
+                if matches!(operation, 8 | 14 | 18) && result.is_err() {
+                    let tree = ws.tree(DESKTOP).unwrap();
+                    assert_eq!(before, shape(tree, tree.root), "step {step}: operation {operation} failed, and changed the tree");
+                }
+                // What the service does after every change: style the panels, lay them out, and take the
+                // newest window out of the tiling until the rest fits.
+                let tree = ws.tree_mut(DESKTOP).unwrap();
+                for n in tree.nodes(tree.root) {
+                    if tree.is_panel(n) {
+                        let panel = tree.node_mut(n);
+                        (panel.spacing, panel.padding) = (spacing, padding);
+                    }
+                }
+                tree.check_structure();
+                let mut fits = fitted(&mut ws);
+                assert!(fits || operation != 17, "step {step}: a resize left a layout that cannot be");
+                while !fits {
+                    let tree = ws.tree(DESKTOP).unwrap();
+                    let newest = tree.windows(tree.root).into_iter().max().and_then(|n| tree.hwnd(n)).expect("an empty tree fits");
+                    ws.unregister_window(newest, true).unwrap();
+                    fits = fitted(&mut ws);
+                }
+                let tree = ws.tree_mut(DESKTOP).unwrap();
+                tree.gc();
+                tree.check_structure();
+                tree.check_geometry(&sized);
+            }
+        });
+    }
+
     #[test]
     fn desktops() {
         let mut ws = workspace();
         assert_eq!(Err(Error::Argument), ws.register_desktop(DESKTOP, WORK_AREA, Orientation::Horizontal));
         assert!(ws.tree(DESKTOP).is_some());
         assert!(ws.tree(2).is_none());
-        ws.unregister_desktop(DESKTOP).unwrap();
-        assert_eq!(Err(Error::Argument), ws.unregister_desktop(DESKTOP));
     }
 
     #[test]

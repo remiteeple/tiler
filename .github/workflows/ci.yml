@@ -1,0 +1,49 @@
+name: CI
+
+# Every push and pull request is tested and built. A tag like v0.2.0 also publishes that build as a
+# GitHub release: see "Releasing" in the README.
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Use the current stable Rust
+        run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - name: The tag is the version in Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) { throw "The tag $env:GITHUB_REF_NAME is not version $version of Cargo.toml" }
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tiler
+          path: target/release/tiler.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: tiler
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum tiler.exe > tiler.exe.sha256
+          gh release create "$GITHUB_REF_NAME" tiler.exe tiler.exe.sha256 --repo "$GITHUB_REPOSITORY" --title "tiler $GITHUB_REF_NAME" --generate-notes --verify-tag
