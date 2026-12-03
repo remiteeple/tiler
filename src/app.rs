@@ -7,10 +7,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use crate::geom::{Point, Rect};
 use crate::keys::{self, Action, HookEvent, Key};
+use crate::layout;
 use crate::platform::{self, window as win, ConfigWindow, Display, Handler, Msg, Overlay, Timer, WinState, WindowEvent};
 use crate::service::Service;
 use crate::settings::{self, Settings};
-use crate::theme::{self, ink, Corners, Look, Theme};
+use crate::theme::{self, ink, Theme};
 use crate::tree::{Direction, NodeId, Orientation, WindowId};
 use crate::ui::{Button, Clock, ConfigOutcome, Frame, Glide, MenuItem, ToastRow, UiEvent};
 use crate::workspace::{DesktopId, TilingError};
@@ -79,6 +80,7 @@ pub struct App {
     settings: Settings,
     settings_modified: Option<SystemTime>,
     theme_modified: Option<SystemTime>,
+    layout_modified: Option<SystemTime>,
     prev_desktop: Option<DesktopId>,
     prev_display: Option<String>,
     current_display: Option<String>,
@@ -117,7 +119,8 @@ impl App {
             services: Vec::new(),
             settings: loaded.clone().unwrap_or_default(),
             settings_modified: modified(settings::path()),
-            theme_modified: modified(theme::path()),
+            theme_modified: None,
+            layout_modified: None,
             prev_desktop: None,
             prev_display: None,
             current_display: None,
@@ -140,7 +143,7 @@ impl App {
         app.apply_settings();
         app.stay_alert();
         if app.settings.notify_virtual_desktop_service_incompatibility && !app.world.vd.can_switch() {
-            app.toast(headline("Tiler can't switch virtual desktops on this version of Windows"), 2 * TOAST_MS);
+            app.toast(headline("Tiler can't switch virtual desktops on this version of the system"), 2 * TOAST_MS);
         } else if app.settings.show_startup_window {
             let hotkey = app.settings.activation_hotkey.as_ref().map_or("the tray icon".to_string(), keys::keys_label);
             app.toast(headline(format!("Tiler is running. Press {hotkey}, then a command key.")), 2 * TOAST_MS);
@@ -167,6 +170,7 @@ impl App {
         for service in &mut self.services {
             service.apply_settings(&mut self.world, &self.settings);
         }
+        self.layout_modified = modified(layout::path(&self.settings.layout));
         self.sync_displays();
         self.reload_theme();
     }
@@ -174,11 +178,7 @@ impl App {
     /// Rebuilds the theme from the system colours and custom.css.
     fn reload_theme(&mut self) {
         // The Windows look follows the system: accent, light or dark, and the size of text.
-        let (look, dark) = (self.settings.panel_theme, win::is_dark_mode());
-        let text_scale = if look == Look::Windows { win::text_scale() } else { 1.0 };
-        // The custom colour if one is set, else the system's (the Windows look always asks for it), else our own.
-        let system = (self.settings.system_accent_color || look == Look::Windows).then(win::accent_color).flatten();
-        let accent = if self.settings.override_accent_color { self.settings.custom_accent_color } else { system.unwrap_or(ink::ACCENT) };
+        let (dark, accent) = (win::is_dark_mode(), theme::accent_of(&self.settings, win::accent_color()));
         // Settings window, toasts and the terminal look are dark whatever the system is: there it has to be legible.
         ink::set_accent(accent);
         // The icon is drawn in the accent colour, to stand out on the taskbar as that is now.
@@ -187,20 +187,13 @@ impl App {
             self.icon_look = icon_look;
             platform::refresh_icon();
         }
-        let font_size = (self.settings.panel_font_size as f64 * text_scale).round() as i32;
-        let mut theme = Theme::new(look, if look == Look::Terminal { ink::accent() } else { accent }, dark, win::has_rounded_corners());
-        theme.focus_border_width = self.settings.outline_width;
-        theme.focus_radius = match self.settings.outline_corners {
-            Corners::Window => None,
-            Corners::Square => Some(0),
-            Corners::Round => Some(8),
-        };
-        if self.settings.override_outline_color {
-            (theme.focus_border, theme.preview_border) = (self.settings.outline_color, self.settings.outline_color);
-        }
-        if let Ok(css) = std::fs::read_to_string(theme::path()) {
+        let mut theme = Theme::from_settings(&self.settings, accent, dark, win::has_rounded_corners(), win::text_scale());
+        let sheet = theme::path(&self.settings.theme);
+        self.theme_modified = modified(sheet.clone());
+        if let Ok(css) = std::fs::read_to_string(sheet) {
             theme.apply_css(&css);
         }
+        let font_size = theme.font_size.unwrap_or(self.settings.panel_font_size);
         // Only when something changed: the overlay starts over with a new theme.
         if self.theme.as_ref() != Some(&theme) || self.theme_font != font_size {
             self.overlay.set_theme(theme.clone(), font_size, dark);
@@ -263,12 +256,13 @@ impl App {
             cards.extend(self.services.iter().flat_map(|s| s.tiles(w)).map(|r| Frame { opacity: 96, ..card(r, 1, 0) }));
         }
         if self.settings.show_affected_windows {
-            cards.extend(self.services.iter().flat_map(|s| s.affected().to_vec()).map(|r| Frame { opacity: 160, ..card(r, 1, 20) }));
+            cards.extend(self.services.iter().flat_map(|s| s.affected().to_vec()).map(|r| Frame { rect: r, opacity: 160, ..card(r, 1, 20) }));
         }
         let highlight = self.services.iter().find_map(|s| {
             let rect = s.highlight(w, force)?;
             if s.preview.is_some() {
-                return Some(card(rect, width, 64));
+                // Edge to edge where the window will be: an outline that is a little off looks like a mistake.
+                return Some(Frame { rect, ..card(rect, width, 64) });
             }
             // It runs outside the window, so its corners are wider by its thickness; square ones stay square.
             let radius = theme.focus_radius.or(w.focused.map(win::corner_radius)).filter(|&r| r > 0).map_or(0, |r| r + width);
@@ -373,11 +367,17 @@ impl App {
     fn tick(&mut self) {
         self.world.refresh();
         self.reload_settings();
-        let css = modified(theme::path());
-        if css != self.theme_modified {
-            self.theme_modified = css;
+        if modified(theme::path(&self.settings.theme)) != self.theme_modified {
             self.reload_theme();
         }
+        // The rules of the layout were edited outside the settings window.
+        let rules = modified(layout::path(&self.settings.layout));
+        if rules != self.layout_modified {
+            self.layout_modified = rules;
+            self.services.iter_mut().for_each(Service::reload_layout);
+        }
+        // A drop preview that has stayed put for a moment shows more (see `Service::affected`), and no event says when.
+        self.overlay_dirty |= self.services.iter().any(|s| s.preview.is_some());
         for service in &mut self.services {
             if service.discover_windows(&mut self.world) {
                 service.refresh(&mut self.world);
@@ -441,8 +441,8 @@ impl App {
             MENU_SETTINGS => self.open_settings(),
             MENU_SETTINGS_FILE => platform::open_path(&settings::path()),
             MENU_THEMES => {
-                // custom.css in this folder restyles the overlay
-                let folder = theme::path().parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                // one style sheet for each theme
+                let folder = theme::dir();
                 let _ = std::fs::create_dir_all(&folder);
                 platform::open_path(&folder);
             }
@@ -573,7 +573,7 @@ impl App {
                 if close {
                     self.config = None;
                 }
-                self.settings = settings;
+                self.settings = *settings;
                 self.settings_modified = modified(settings::path());
                 self.apply_settings();
             }
@@ -684,6 +684,11 @@ impl App {
             IncreaseHeight => service.resize(w, Orientation::Vertical, RESIZE_DISPLAY_PERCENTAGE),
             DecreaseHeight => service.resize(w, Orientation::Vertical, -RESIZE_DISPLAY_PERCENTAGE),
             ShowDesktop => service.toggle_desktop(w),
+            NextSegmentation => {
+                let split = service.next_segmentation(w);
+                self.toast(headline(split), TOAST_MS);
+                Ok(())
+            }
             MoveFocus(direction) => self.move_focus(active, direction),
             RefreshWorkspace => {
                 self.services.iter_mut().for_each(|service| service.retile(&mut self.world));
@@ -839,6 +844,11 @@ impl Handler for App {
                     }
                 }
                 self.world.tick_animations();
+                // A window held at the edge of another for long enough is offered the place beside it
+                // now, not when the mouse next moves.
+                for service in &mut self.services {
+                    self.overlay_dirty |= service.offer_split(&self.world);
+                }
                 if self.outline_clock.is_running() {
                     self.step_outlines();
                 }
@@ -921,6 +931,7 @@ impl Handler for App {
             || self.world.is_animating()
             || self.outline_clock.is_running()
             || self.overlay.is_animating()
+            || self.services.iter().any(Service::awaits_split)
             || self.config.as_ref().is_some_and(|config| config.is_animating());
         if moving != self.frame_timer {
             self.frame_timer = moving;

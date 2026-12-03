@@ -237,7 +237,11 @@ pub fn refresh_icon() {}
 pub fn config_dir() -> PathBuf {
     PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").or(std::env::var_os("HOME")).unwrap_or_default()).join("tiler")
 }
+/// What this system calls the key that the core knows as the super key.
+pub const SUPER_KEY: &str = "Super";
 pub fn open_path(path: &Path) {}
+/// Shows a file in the file browser, selected, or the folder it would be in.
+pub fn reveal(path: &Path) {}
 pub fn message_box(text: &str) {
     eprintln!("{text}");
 }

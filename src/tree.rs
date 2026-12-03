@@ -65,11 +65,13 @@ pub struct Tree {
     nodes: HashMap<NodeId, Node>,
     pub root: NodeId,
     pub work_area: Rect,
+    /// How the display is split up into fixed places, if it is (see `segments`).
+    pub segments: Option<crate::segments::Segments>,
 }
 
 impl Tree {
     pub fn new(orientation: Orientation, work_area: Rect) -> Self {
-        let mut tree = Tree { nodes: HashMap::new(), root: 0, work_area };
+        let mut tree = Tree { nodes: HashMap::new(), root: 0, work_area, segments: None };
         tree.root = tree.new_node(Kind::split(orientation));
         tree
     }
@@ -77,14 +79,19 @@ impl Tree {
     /// Creates a detached node.
     pub fn new_node(&mut self, kind: Kind) -> NodeId {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        // A panel has the gaps and the strip for its bar that the top-level panel was given, as every
+        // panel has: what is tried out on a copy of the tree (the preview of a drop) is then laid out
+        // exactly as the drop will be.
+        let style = self.nodes.get(&self.root).filter(|_| matches!(kind, Kind::Split { .. } | Kind::Stack));
+        let (spacing, padding) = style.map_or((0, Rect::default()), |root| (root.spacing, root.padding));
         self.nodes.insert(
             id,
             Node {
                 kind,
                 parent: None,
                 children: Vec::new(),
-                padding: Rect::default(),
-                spacing: 0,
+                padding,
+                spacing,
                 transient: false,
                 content_min: Point::default(),
                 content_max: MAX_SIZE,
@@ -261,9 +268,36 @@ impl Tree {
         self.node_mut(node).parent = None;
     }
 
+    /// Whether what leaves `panel` leaves its place behind, as free space: the display is split up
+    /// into segments, and the panel holds no more than its segments. (More, and something was added
+    /// to them: that gives way again.)
+    pub fn keeps_slots(&self, panel: NodeId) -> bool {
+        let Some(segments) = self.segments else { return false };
+        // The top level holds the columns, and a column holds its rows (one row is no panel at
+        // all). Which column a panel is cannot be told once they have traded places: as many
+        // rows as the one with the most, then.
+        let most = match self.parent(panel) {
+            None => segments.columns().len(),
+            Some(root) if root == self.root => segments.columns().iter().map(|column| column.rows().len()).max().filter(|&rows| rows > 1).unwrap_or(0),
+            _ => 0,
+        };
+        !self.node(panel).transient && self.is_split(panel) && self.children(panel).len() <= most
+    }
+
+    /// Takes `node` out of its panel, for good or to go elsewhere. The place of a segment stays.
+    pub fn vacate(&mut self, node: NodeId) {
+        let Some(parent) = self.parent(node) else { return };
+        if self.keeps_slots(parent) {
+            let free = self.new_node(Kind::Placeholder);
+            self.replace(node, free);
+        } else {
+            self.detach(parent, node);
+        }
+    }
+
     pub fn remove(&mut self, node: NodeId, cleanup: bool, collapse: bool) {
         let Some(old_parent) = self.parent(node) else { return };
-        self.detach(old_parent, node);
+        self.vacate(node);
         if cleanup {
             self.cleanup(old_parent, collapse);
         }
@@ -280,7 +314,7 @@ impl Tree {
     /// a transient panel is kept for it, so that it can return to exactly where it was.
     pub fn set_aside(&mut self, node: NodeId, collapse: bool) {
         let Some(parent) = self.parent(node) else { return };
-        self.detach(parent, node);
+        self.vacate(node);
         self.prune(parent);
         if collapse {
             self.collapse_if_single(parent);
@@ -288,6 +322,9 @@ impl Tree {
     }
 
     fn prune(&mut self, panel: NodeId) {
+        if self.keeps_slots(panel) && !self.children(panel).is_empty() {
+            return; // segments are there whether or not anything is in them
+        }
         // Free slots outlive the windows around them, but not the last of them.
         if self.children(panel).iter().all(|&c| self.is_placeholder(c)) {
             self.remove_placeholders(panel);
@@ -298,7 +335,8 @@ impl Tree {
     fn remove_if_empty(&mut self, panel: NodeId) {
         if let (true, Some(parent)) = (self.children(panel).is_empty(), self.parent(panel)) {
             self.detach(parent, panel);
-            if self.children(parent).len() <= 1 {
+            // What is left may be one child, or nothing but free slots, which do not outlive the rest.
+            if self.children(parent).len() <= 1 || self.children(parent).iter().all(|&c| self.is_placeholder(c)) {
                 self.cleanup(parent, false);
             }
         }
@@ -360,6 +398,11 @@ impl Tree {
         if self.can_resize_in(self.root, orientation) {
             return;
         }
+        // Segments are split up along the top level: turned the other way they are no more, and
+        // what was free of them is given up.
+        if self.segments.take().is_some() {
+            self.give_up_free_space(false);
+        }
         let (root, children) = (self.root, self.children(self.root).to_vec());
         let Kind::Split { orientation: old, .. } = self.node(root).kind else { return };
         children.iter().for_each(|&child| self.detach(root, child));
@@ -372,6 +415,16 @@ impl Tree {
             root
         };
         children.into_iter().for_each(|child| self.attach(holder, child));
+    }
+
+    /// Gives up all free space: the tiles fill the area again.
+    pub fn give_up_free_space(&mut self, collapse: bool) {
+        for slot in self.nodes(self.root).into_iter().filter(|&node| self.is_placeholder(node)).collect::<Vec<_>>() {
+            if let Some(parent) = self.parent(slot) {
+                self.detach(parent, slot);
+                self.cleanup(parent, collapse);
+            }
+        }
     }
 
     pub fn remove_placeholders(&mut self, panel: NodeId) {
@@ -641,7 +694,9 @@ impl Tree {
                 Kind::Window(hwnd) => assert!(node.children.is_empty() && windows.insert(*hwnd), "window {hwnd} is in the tree twice"),
                 Kind::Placeholder => assert!(node.children.is_empty(), "free slot {id} has children"),
             }
-            assert!(id == self.root || !self.is_panel(id) || node.children.iter().any(|&c| !self.is_placeholder(c)), "panel {id} holds nothing");
+            // (Segments are there before their windows.)
+            let segments = self.keeps_slots(id) && !node.children.is_empty();
+            assert!(id == self.root || !self.is_panel(id) || segments || node.children.iter().any(|&c| !self.is_placeholder(c)), "panel {id} holds nothing");
             pending.extend(&node.children);
         }
     }
