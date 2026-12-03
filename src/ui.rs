@@ -4,10 +4,21 @@ use crate::geom::Rect;
 use crate::settings::Settings;
 use crate::tree::{NodeId, WindowId};
 
-/// A strip above a nested panel, with a tab per child.
+/// How a panel holds its tiles: side by side, one above the other, or all in one place as tabs.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Shape {
+    Row,
+    Column,
+    Stack,
+}
+
+/// A strip above a nested panel. It stands for the panel, and each of its tabs for a child: the
+/// bar is what the whole panel is dragged by and dropped on, a tab is what one child is.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bar {
     pub panel: NodeId,
+    /// Drawn at the end of the bar (see `GRIP`).
+    pub shape: Shape,
     pub rect: Rect,
     /// DPI scale of the display the bar is on.
     pub scale: f64,
@@ -20,13 +31,18 @@ pub struct Tab {
     pub title: String,
     /// The window whose icon to show (the first one, for a panel).
     pub window: Option<WindowId>,
-    /// On the path to the focused window.
+    /// On the path to the focused window; in a stack, the tab that shows, focused or not.
     pub active: bool,
 }
 
-/// How wide the tabs of a bar are: they share it equally, up to a comfortable width, like browser tabs.
+/// How much of the end of a bar (pixels, before scaling) is kept free of tabs: however many there
+/// are, there is somewhere to take hold of the panel as a whole.
+pub const GRIP: f64 = 28.0;
+
+/// How wide the tabs of a bar are: they share it equally (less the `GRIP`), up to a comfortable
+/// width, like browser tabs.
 pub fn tab_width(bar_width: i32, tabs: usize, scale: f64) -> i32 {
-    (bar_width / tabs.max(1) as i32).min((240.0 * scale) as i32).max(1)
+    ((bar_width - (GRIP * scale) as i32) / tabs.max(1) as i32).min((240.0 * scale) as i32).max(1)
 }
 
 /// A rounded rectangle on screen (`rect` is its outer edge): focus highlight, drop preview or an empty slot.

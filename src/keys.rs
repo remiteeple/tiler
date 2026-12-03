@@ -10,6 +10,7 @@ use crate::tree::Direction;
 /// A virtual-key code.
 pub type Key = u32;
 
+const ESCAPE: Key = 0x1B;
 pub const LSHIFT: Key = 0xA0;
 pub const RSHIFT: Key = 0xA1;
 pub const LCTRL: Key = 0xA2;
@@ -261,6 +262,8 @@ pub enum HookEvent {
     /// Alt + left button went down at this screen position / the button changed state again.
     DragStart(i32, i32),
     DragEnd,
+    /// Esc was pressed while that button was down: the drag is called off.
+    DragCancel,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -395,7 +398,11 @@ impl HookState {
         if self.listening_until.is_some_and(|deadline| now > deadline) {
             (self.listening_until, self.capturing) = (None, false);
         }
-        let (mut handled, mut activated) = (false, false);
+        // Esc calls an Alt-drag off, and is the tiler's own while one lasts.
+        let (mut handled, mut activated) = (self.dragging && key == ESCAPE && is_pressed, false);
+        if handled {
+            self.events.push(HookEvent::DragCancel);
+        }
         for hotkey in &mut self.hotkeys {
             let (h, fired) = hotkey.on_key(key, is_pressed);
             handled |= h;
@@ -600,7 +607,13 @@ mod tests {
         assert!(state.on_left_button(true, true, 1, 2));
         assert!(state.on_left_button(false, false, 5, 6));
         assert!(!state.on_left_button(false, false, 5, 6));
-        assert_eq!(vec![HookEvent::DragStart(1, 2), HookEvent::DragEnd], state.events);    }
+        assert_eq!(vec![HookEvent::DragStart(1, 2), HookEvent::DragEnd], state.events);
+        // Esc calls a drag off and reaches nobody else; with nothing dragged it is any key.
+        assert_eq!(vec![false, false], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
+        state.on_left_button(true, true, 1, 2);
+        assert_eq!(vec![true, true], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
+        assert_eq!(Some(&HookEvent::DragCancel), state.events.last());
+    }
 
     #[test]
     fn activating_twice_leaves_no_key_stuck() {
