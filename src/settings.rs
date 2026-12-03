@@ -32,9 +32,6 @@ pub struct Settings {
     /// The theme of panel bars and outlines: one that is built in (see `look`) or one of the user's, by name.
     pub theme: String,
     pub delay_reposition: bool,
-    /// How long (milliseconds) a dragged window is held at the edge of another before it is offered
-    /// a place beside it. Until then the edge is as good as the middle: the two would trade places.
-    pub split_delay: i32,
     pub auto_float_new_windows: bool,
     /// Games and programs that render in 3D start untiled.
     pub float_games: bool,
@@ -119,7 +116,6 @@ pub const NUMBERS: &[(&str, &str, Number, i32, i32, i32)] = &[
     ("PanelFontSize", "Tab bar font size", |s| &mut s.panel_font_size, 6, 72, 1),
     ("OutlineWidth", "Outline thickness (px)", |s| &mut s.outline_width, 1, 16, 1),
     ("AutoSplitCount", "Windows per panel (classic layout)", |s| &mut s.auto_split_count, 1, 100, 1),
-    ("SplitDelay", "Hold at an edge to go beside (ms)", |s| &mut s.split_delay, 0, 3000, 50),
 ];
 
 const ACTIVATION_DISABLED: &str = "None_None";
@@ -139,7 +135,6 @@ impl Default for Settings {
             layout: LAYOUTS[0].0.to_string(),
             theme: LOOKS[0].1.to_string(),
             delay_reposition: true,
-            split_delay: 500,
             auto_float_new_windows: false,
             float_games: true,
             animate_window_movement: true,

@@ -79,13 +79,10 @@ pub struct TilingWorkspace {
     pub auto_collapse: bool,
     /// Where on a window something is dropped decides how the two are tiled (see `drop_on_window`).
     pub drop_zones: bool,
-    /// Whether a drop near the edge of a window puts what is dropped beside that window. Off, an
-    /// edge is taken for the middle; the service turns it off until the cursor has rested at the edge.
-    pub edge_drops: bool,
     /// How new windows are placed: what the display suggests, and the rules of the layout.
     pub layout: Hints,
     pub rules: Rules,
-    /// The scaling of the display, which the width of tabs depends on.
+    /// The scaling of the display, which how far the edge of a window reaches depends on.
     pub scale: f64,
     /// How a desktop is split up into fixed places when its first window comes, if it is.
     pub segments: Option<Segments>,
@@ -95,7 +92,7 @@ impl TilingWorkspace {
     /// `min_size` reports a window's minimum tracking size, if it declares one.
     pub fn new(min_size: fn(WindowId) -> Option<Point>) -> Self {
         let (layout, rules) = (Hints::for_display(Rect::default(), 1.0), Rules::built_in("Classic"));
-        Self { states: Vec::new(), original_positions: HashMap::new(), min_size, auto_collapse: false, drop_zones: false, edge_drops: true, layout, rules, scale: 1.0, segments: None }
+        Self { states: Vec::new(), original_positions: HashMap::new(), min_size, auto_collapse: false, drop_zones: false, layout, rules, scale: 1.0, segments: None }
     }
 
     pub fn trees_mut(&mut self) -> impl Iterator<Item = &mut Tree> {
@@ -363,7 +360,7 @@ impl TilingWorkspace {
 
     /// Drops `node` at `pt`: beside what is there, in its place, or as a tab of it (see `move_node`).
     pub fn move_node(&mut self, node: NodeId, pt: Point, plain: bool) -> Result<(), Error> {
-        let (auto_collapse, zones, min_size) = (self.auto_collapse, self.drop_zones.then_some((self.scale, self.edge_drops)), self.min_size);
+        let (auto_collapse, zones, min_size) = (self.auto_collapse, self.drop_zones.then_some(self.scale), self.min_size);
         let tree = self.tree_of(node).ok_or(Error::Argument)?;
         move_node(tree, node, pt, plain, zones, auto_collapse, min_size)
     }
@@ -376,7 +373,7 @@ impl TilingWorkspace {
     pub fn preview_move_node(&self, node: NodeId, pt: Point, plain: bool) -> Option<Preview> {
         let before = self.states.iter().map(|(_, s)| &s.tree).find(|t| t.contains(node))?;
         let mut tree = before.clone();
-        match move_node(&mut tree, node, pt, plain, self.drop_zones.then_some((self.scale, self.edge_drops)), self.auto_collapse, self.min_size) {
+        match move_node(&mut tree, node, pt, plain, self.drop_zones.then_some(self.scale), self.auto_collapse, self.min_size) {
             // A panel held over its own windows goes nowhere, and that is what there is to show.
             Ok(()) | Err(Error::Tiling(TilingError::CausesRecursiveNesting)) => {}
             Err(_) => return None,
@@ -645,36 +642,10 @@ fn trade_places(tree: &mut Tree, nodes: &[NodeId], at: &dyn Fn(WindowId) -> Rect
     }
 }
 
-/// Drops `node` on the strip above `panel`, where its tabs are: it joins the panel at the tab the
-/// cursor is over (or after the last of them), the way a tab is dropped on a tab bar. That is also
-/// how a tab that was pulled off its bar goes back on.
-fn drop_on_strip(tree: &mut Tree, node: NodeId, panel: NodeId, pt: Point, scale: f64, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
-    // On a copy, so that a drop that does not fit changes nothing.
-    let mut test = tree.clone();
-    let parent = test.parent(node).ok_or(Error::Argument)?;
-    let (r, inset) = (test.computed_rect(panel), test.node(panel).spacing / 2);
-    let tabs: Vec<NodeId> = test.children(panel).iter().copied().filter(|&c| !test.is_placeholder(c) && c != node).collect();
-    let width = crate::ui::tab_width(r.width() - 2 * inset, tabs.len() + 1, scale);
-    let place = (((pt.x - r.left - inset).max(0) / width) as usize).min(tabs.len());
-    // (Within its own panel it only changes places.)
-    if parent == panel { test.detach(parent, node) } else { test.vacate(node) }
-    let index = tabs.get(place).map_or(test.children(panel).len(), |&tab| test.index_of(panel, tab));
-    test.attach_at(panel, index, node);
-    if parent != panel && test.is_attached(parent) {
-        test.cleanup(parent, auto_collapse);
-    }
-    test.consume_slots(panel);
-    test.measure(&min_size);
-    test.arrange().map_err(|_| TilingError::TargetCannotFit)?;
-    *tree = test;
-    Ok(())
-}
-
-/// `zones`: where on its target something is dropped decides how the two are tiled; with it come
-/// the scaling of the display, which the width of tabs depends on, and whether the edge of a window
-/// counts as one (see `TilingWorkspace::edge_drops`). `plain`: no modifier key is held.
-/// Shift makes tabs of what is dropped and what it is dropped on; without zones, it swaps the two.
-fn move_node(tree: &mut Tree, node: NodeId, pt: Point, plain: bool, zones: Option<(f64, bool)>, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
+/// `zones`: where on its target something is dropped decides how the two are tiled; with it comes
+/// the scaling of the display, which the reach of an edge depends on. `plain`: no modifier key is
+/// held. Shift makes tabs of what is dropped and what it is dropped on; without zones, it swaps the two.
+fn move_node(tree: &mut Tree, node: NodeId, pt: Point, plain: bool, zones: Option<f64>, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
     let parent = tree.parent(node).ok_or(Error::Argument)?;
     if !tree.is_attached(node) {
         return Err(Error::Argument);
@@ -685,10 +656,9 @@ fn move_node(tree: &mut Tree, node: NodeId, pt: Point, plain: bool, zones: Optio
     if target_path.contains(&node) {
         return Err(TilingError::CausesRecursiveNesting.into());
     }
-    if zones.is_some() && tree.is_window(target) {
-        // Where an edge does not count (see `TilingWorkspace::edge_drops`), the drop is on the middle.
-        let at = if zones.is_some_and(|(_, edges)| edges) { pt } else { tree.computed_rect(target).center() };
-        return drop_on_window(tree, node, target, at, !plain, auto_collapse, min_size);
+    if let Some(scale) = zones.filter(|_| tree.is_window(target)) {
+        let edge = edge_at(tree.computed_rect(target), pt, scale);
+        return drop_on_window(tree, node, target, edge, !plain, auto_collapse, min_size);
     }
     // A stack holds windows only, and is one tile: a panel that cannot go into it trades places with it.
     if let Some(stack) = target_path.iter().copied().find(|&x| tree.is_stack(x)).filter(|_| !tree.is_window(node)) {
@@ -703,9 +673,9 @@ fn move_node(tree: &mut Tree, node: NodeId, pt: Point, plain: bool, zones: Optio
         tree.detach(parent, node);
         tree.replace(target, node);
         tree.cleanup(parent, auto_collapse);
-    } else if let Some((scale, _)) = zones.filter(|_| tree.is_panel(target)) {
-        return drop_on_strip(tree, node, target, pt, scale, auto_collapse, min_size);
-    } else if !plain {
+    } else if zones.is_some() && tree.is_panel(target) || !plain {
+        // The bar of a panel stands for all of it, dropped on as well as dragged: the two trade places.
+        // (What is in that panel stays put, and so does a tab, whose place no panel can take: see `Tree::swap`.)
         return trade_places_of(tree, node, target, min_size);
     } else if parent != target_parent {
         // Moved over a node that is NOT a sibling
@@ -760,7 +730,7 @@ fn join(tree: &mut Tree, hwnd: WindowId, pt: Point, scale: f64, auto_collapse: b
     test.measure_node(node, &min_size);
     test.attach(root, node);
     drop_target(&test, node, pt).ok_or(Error::NoPlacement)?;
-    move_node(&mut test, node, pt, false, Some((scale, true)), auto_collapse, min_size)?;
+    move_node(&mut test, node, pt, false, Some(scale), auto_collapse, min_size)?;
     test.measure(&min_size);
     test.arrange().map_err(|_| TilingError::TargetCannotFit)?;
     *tree = test;
@@ -887,24 +857,33 @@ fn resize_axis(tree: &mut Tree, node: NodeId, new: Rect, old: Rect, orientation:
     sign * (delta - tree.resize_by(panel, child, delta as f64, direction).round() as i32)
 }
 
-/// How close to an edge of a window (as a fraction of its size) a drop still means "beside it".
-const DROP_EDGE: f64 = 0.3;
+/// How close to an edge of a window a drop still means "beside it": a quarter of the way across,
+/// and no further than `DROP_EDGE_MOST` pixels (before scaling). The middle of a large tile is then
+/// most of it: the two trade places unless the drop is plainly at an edge.
+const DROP_EDGE: f64 = 0.25;
+const DROP_EDGE_MOST: f64 = 120.0;
+/// The top of a window, this high (pixels, before scaling), is its title bar and counts as its
+/// middle, not as its top edge: a window carried by its own title bar along a row of tiles is on
+/// their title bars all the way, and is not asking to go above each of them.
+const TITLE_BAR: f64 = 40.0;
 
-/// The edge of `r` nearest to `pt`: how far it is (as a fraction of the size), the split a drop
-/// there asks for, and whether that is after (1) or before (0) what is there.
-fn nearest_edge(r: Rect, pt: Point) -> (f64, Orientation, usize) {
+/// The edge of `r` that `pt` is at, if it is at one: the split a drop there asks for, and whether
+/// that is after (1) or before (0) what is there.
+fn edge_at(r: Rect, pt: Point, scale: f64) -> Option<(Orientation, usize)> {
     use Orientation::{Horizontal, Vertical};
-    let (fx, fy) = ((pt.x - r.left) as f64 / r.width().max(1) as f64, (pt.y - r.top) as f64 / r.height().max(1) as f64);
-    let edges = [(fx, Horizontal, 0), (1.0 - fx, Horizontal, 1), (fy, Vertical, 0), (1.0 - fy, Vertical, 1)];
-    edges.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).unwrap_or(edges[0])
+    let (x, y, width, height) = ((pt.x - r.left) as f64, (pt.y - r.top) as f64, r.width().max(1) as f64, r.height().max(1) as f64);
+    let reach = |length: f64| (length * DROP_EDGE).min(DROP_EDGE_MOST * scale);
+    // How far into the reach of each edge the point is: 1 where that ends.
+    let top = if (0.0..(TITLE_BAR * scale).min(reach(height) / 2.0)).contains(&y) { f64::INFINITY } else { y / reach(height) };
+    let edges = [(x / reach(width), Horizontal, 0), ((width - x) / reach(width), Horizontal, 1), (top, Vertical, 0), ((height - y) / reach(height), Vertical, 1)];
+    edges.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).filter(|edge| edge.0 <= 1.0).map(|(_, orientation, after)| (orientation, after))
 }
 
-/// Drops `node` on the window `target`. Near an edge it becomes the neighbour on that side (splitting
-/// the tile when its panel runs the other way). In the middle the two trade places, unless they are to
-/// be tabs: a window dropped on a stack joins it, and with `tabs` (Shift) a stack is made for the two.
-fn drop_on_window(tree: &mut Tree, node: NodeId, target: NodeId, pt: Point, tabs: bool, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
+/// Drops `node` on the window `target`. At an `edge` of it (see `edge_at`) it becomes the neighbour on that side
+/// (splitting the tile when its panel runs the other way). In the middle the two trade places, unless they
+/// are to be tabs: a window dropped on a stack joins it, and with `tabs` (Shift) a stack is made for the two.
+fn drop_on_window(tree: &mut Tree, node: NodeId, target: NodeId, edge: Option<(Orientation, usize)>, tabs: bool, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
     use Orientation::Vertical;
-    let (distance, orientation, after) = nearest_edge(tree.computed_rect(target), pt);
 
     // On a copy, so that a drop that does not fit changes nothing.
     let mut test = tree.clone();
@@ -914,7 +893,7 @@ fn drop_on_window(tree: &mut Tree, node: NodeId, target: NodeId, pt: Point, tabs
     let anchor = stack.unwrap_or(target);
     // Whether the panel that takes `node` in gains something: the slots it kept free are then used up.
     let mut added = true;
-    if distance <= DROP_EDGE {
+    if let Some((orientation, after)) = edge {
         let beside = test.parent(anchor).ok_or(Error::Argument)?;
         if parent == beside && test.can_resize_in(beside, orientation) && test.index_of(beside, node) + 1 == test.index_of(beside, anchor) + 2 * after {
             return Ok(()); // already there
@@ -964,7 +943,7 @@ fn reorder(tree: &mut Tree, node: NodeId, index: usize) -> Option<()> {
     Some(())
 }
 
-/// What a node dropped at `pt` lands on: another window, free space, or the title strip of a panel.
+/// What a node dropped at `pt` lands on: another window, free space, or the strip a panel has its bar on.
 /// Free space is somewhere to put a window, at the top level too: what is dropped there is tiled
 /// there, not let go.
 fn drop_target(tree: &Tree, node: NodeId, pt: Point) -> Option<NodeId> {
@@ -1339,17 +1318,22 @@ mod tests {
             let r = ws.tree(DESKTOP).unwrap().computed_rect(node);
             Point::new(r.left + (r.width() as f64 * fx) as i32, r.top + (r.height() as f64 * fy) as i32)
         };
-        // While an edge does not count (the cursor has not rested there yet), it is the middle: the two would trade places.
-        let (edge, middle) = (at(&ws, n[2], 0.9, 0.5), at(&ws, n[2], 0.5, 0.5));
-        assert_ne!(ws.preview_move(1, edge, true), ws.preview_move(1, middle, true));
-        ws.edge_drops = false;
-        assert_eq!(ws.preview_move(1, edge, true), ws.preview_move(1, middle, true));
-        ws.edge_drops = true;
+        // An edge reaches a quarter of the way across and no further than 120px: beyond that is the
+        // middle, where the two trade places. So is the title bar, for all that it is at the top.
+        let r = ws.tree(DESKTOP).unwrap().computed_rect(n[2]);
+        let (middle, mid_y) = (ws.preview_move(1, r.center(), true), r.center().y);
+        assert_ne!(middle, ws.preview_move(1, Point::new(r.right - 119, mid_y), true));
+        assert_eq!(middle, ws.preview_move(1, Point::new(r.right - 121, mid_y), true));
+        assert_eq!(middle, ws.preview_move(1, Point::new(r.center().x, r.top + 15), true));
+        assert_ne!(middle, ws.preview_move(1, Point::new(r.center().x, r.top + 60), true));
+        // On a display scaled to 150% an edge reaches half as far again.
+        let near = Point::new(r.right - 150, mid_y);
+        assert_eq!((None, Some((Orientation::Horizontal, 1))), (edge_at(r, near, 1.0), edge_at(r, near, 1.5)));
         // Right edge of the last window: goes there.
         ws.move_window(1, at(&ws, n[2], 0.9, 0.5), true).unwrap();
         assert_eq!(vec![n[1], n[2], n[0]], order(&ws));
         // Bottom centre: tiled vertically, below.
-        ws.move_window(1, at(&ws, n[1], 0.5, 0.9), true).unwrap();
+        ws.move_window(1, at(&ws, n[1], 0.5, 0.97), true).unwrap();
         let tree = ws.tree(DESKTOP).unwrap();
         let split = tree.parent(n[0]).unwrap();
         assert!(tree.can_resize_in(split, Orientation::Vertical));
@@ -1358,7 +1342,7 @@ mod tests {
         assert_eq!(tree.computed_rect(n[1]).bottom, tree.computed_rect(n[0]).top);
         // Dropping it there again changes nothing.
         let before = tree.computed_rect(n[0]);
-        ws.move_window(1, at(&ws, n[1], 0.5, 0.9), true).unwrap();
+        ws.move_window(1, at(&ws, n[1], 0.5, 0.97), true).unwrap();
         assert_eq!(before, ws.tree(DESKTOP).unwrap().computed_rect(n[0]));
         // Middle: the two trade places.
         ws.move_window(1, at(&ws, n[2], 0.5, 0.5), true).unwrap();
@@ -1653,25 +1637,33 @@ mod tests {
     }
 
     #[test]
-    fn a_window_dropped_on_a_tab_bar_becomes_a_tab_there() {
+    fn what_is_dropped_on_a_bar_trades_places_with_the_whole_panel() {
         let (mut ws, n) = with_windows(3);
         ws.drop_zones = true;
         ws.wrap_in_stack_panel(n[0]).unwrap();
         let stack = ws.tree(DESKTOP).unwrap().parent(n[0]).unwrap();
         ws.tree_of(stack).unwrap().node_mut(stack).padding = Rect::new(0, 30, 0, 0);
         layout(&mut ws);
-        let strip = |ws: &TilingWorkspace, x: i32| {
+        let bar = |ws: &TilingWorkspace| {
             let r = ws.tree(DESKTOP).unwrap().computed_rect(stack);
-            Point::new(r.left + x, r.top - 15)
+            Point::new(r.left + 10, r.top - 15)
         };
-        // Beyond the tabs that are there: the last tab. Tabs are 240px wide at most.
-        ws.move_node(n[1], strip(&ws, 500), true).unwrap();
-        assert_eq!([n[0], n[1]], ws.tree(DESKTOP).unwrap().children(stack));
-        // On the first tab: before it. And a tab of the panel itself is put back where it is dropped.
-        ws.move_node(n[2], strip(&ws, 10), true).unwrap();
-        assert_eq!([n[2], n[0], n[1]], ws.tree(DESKTOP).unwrap().children(stack));
-        ws.move_node(n[2], strip(&ws, 600), true).unwrap();
-        assert_eq!([n[0], n[1], n[2]], ws.tree(DESKTOP).unwrap().children(stack));
+        // On the window of the stack: one more tab of it.
+        ws.move_node(n[1], center(&ws, n[0]), true).unwrap();
+        assert_eq!((&[n[0], n[1]][..], vec![stack, n[2]]), (ws.tree(DESKTOP).unwrap().children(stack), order(&ws)));
+        layout(&mut ws);
+        // On its bar, wherever on it: the window and the stack trade places, and the stack is as it was.
+        let shown = ws.preview_move_node(n[2], bar(&ws), true).unwrap().rect;
+        ws.move_node(n[2], bar(&ws), true).unwrap();
+        assert_eq!((&[n[0], n[1]][..], vec![n[2], stack]), (ws.tree(DESKTOP).unwrap().children(stack), order(&ws)));
+        layout(&mut ws);
+        assert_eq!(shown, ws.tree(DESKTOP).unwrap().computed_rect(n[2]));
+        // A tab of the stack let go on its own bar is put back: there is nothing for it to trade with.
+        ws.move_node(n[1], bar(&ws), true).unwrap();
+        assert_eq!((&[n[0], n[1]][..], vec![n[2], stack]), (ws.tree(DESKTOP).unwrap().children(stack), order(&ws)));
+        // And the other way round, as it always was: the stack on the window.
+        ws.move_node(stack, center(&ws, n[2]), true).unwrap();
+        assert_eq!(vec![stack, n[2]], order(&ws));
     }
 
     /// `cargo test --release -- --ignored perf --nocapture`: what a drag asks of the layout, per mouse move.

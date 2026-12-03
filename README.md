@@ -70,7 +70,8 @@ tiler [-v] [--action NAME]
 ## Dragging windows
 
 Drag a tiled window by its title bar, or a panel by its tab bar. An outline shows what will happen
-when you let go.
+when you let go, and where the cursor is decides it: nothing waits on a timer. Esc puts the window
+back.
 
 <p align="center">
   <img src="assets/dragging.gif" alt="A window dragged to the edge of another lands beside it. A second one, dropped with Shift held, becomes a tab of the window it is dropped on" width="100%">
@@ -78,15 +79,22 @@ when you let go.
 
 | Drop it on | What happens |
 | --- | --- |
-| A window | The two swap places |
-| The edge of a window, held there for half a second | It goes beside that window, on that side |
-| A tab stack or a tab bar | It joins the tabs |
+| A window, or its title bar | The two swap places |
+| The edge of a window | It goes beside that window, on that side |
+| A stack of tabs | It joins the tabs |
 | A window, holding Shift | The two become tabs |
+| The bar of a panel | It swaps places with the whole panel |
 | Empty space | It moves into that space |
-| A screen edge | It takes that half or quarter of the screen. The top edge maximises it |
+| A screen edge, with the cursor pushed against it | It takes that half or quarter of the screen. The top edge maximises it |
 
-How long to hold at an edge is the `SplitDelay` setting (milliseconds, on the layout page of the
-settings); 0 means no wait.
+Windows that are grouped (side by side, one above the other, or as a stack of tabs) are a panel,
+and a panel has a bar. The bar is the whole panel and each tab is one of its windows, whether you
+drag them or drop on them:
+
+- Drag the bar by its free end, where the small picture of the panel is, to move the whole panel.
+- Drag a tab along the bar to reorder it, or off the bar to take its window out.
+- Click a tab to focus its window, middle-click to close it, right-click for more.
+- In a stack, the marked tab is the window that shows.
 
 To float a window, press the hotkey and then F. A floating window moves freely; to tile it again,
 hold Shift and drop it on a tile.

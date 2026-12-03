@@ -88,7 +88,7 @@ const EDITOR_BOTTOM: i32 = FOOT - ROW - 2;
 
 /// What is on each page: headings ("# ...") and under them the settings, by JSON name where there is one.
 const GENERAL: &[&str] = &["# startup", "Autostart", "ShowStartupWindow", "NotifyVirtualDesktopServiceIncompatibility", "# commands", "ShowContextHints", "SoundOnFailure", "# mouse", "ModifierMoveWindow", "ModifierMoveWindowAutoFocus", "# displays", "MultiMonitorSupport"];
-const LAYOUT: &[&str] = &["# new windows", "Policy", "Rules", "LayoutFile", "NewLayout", "ResetLayout", "AutoSplitCount", "AutoFloatNewWindows", "FloatGames", "GroupSimilarWindows", "Grouping", "# tiles", "AllocateNewPanelSpace", "AutoCollapsePanels", "WindowPadding", "# dragging", "DelayReposition", "SplitDelay", "ShowAffectedWindows", "ShowTiles"];
+const LAYOUT: &[&str] = &["# new windows", "Policy", "Rules", "LayoutFile", "NewLayout", "ResetLayout", "AutoSplitCount", "AutoFloatNewWindows", "FloatGames", "GroupSimilarWindows", "Grouping", "# tiles", "AllocateNewPanelSpace", "AutoCollapsePanels", "WindowPadding", "# dragging", "DelayReposition", "ShowAffectedWindows", "ShowTiles"];
 /// The theme and what it is made of are here too: one page for how things look.
 const APPEARANCE: &[&str] = &[
     "# theme", "Theme", "ThemeText", "ThemeFile", "NewTheme", "ResetTheme",
@@ -117,7 +117,6 @@ const DEPENDS: &[(&str, Allowed)] = &[
     ("ModifierMoveWindowAutoFocus", |s| s.modifier_move_window),
     ("AutoSplitCount", |s| s.layout == "Classic" || layout::built_in(&s.layout).is_none()),
     ("Grouping", |s| s.group_similar_windows),
-    ("SplitDelay", |s| s.delay_reposition),
     ("CustomAccentColor", |s| s.override_accent_color),
 ];
 
@@ -171,8 +170,7 @@ const HELP: &[(&str, &str)] = &[
     ("AutoSplitCount", "Classic layout only. Once a panel has this many windows, the next one splits a window."),
     ("AllocateNewPanelSpace", "New panels start with an empty slot for the next window you open."),
     ("AutoCollapsePanels", "When a panel is down to one window, that window replaces the panel."),
-    ("DelayReposition", "On a window: they swap. Held at its edge: goes beside. Shift: tabs, or tiles a floating window."),
-    ("SplitDelay", "How long to hold a window at another's edge before it goes beside it. 0: at once."),
+    ("DelayReposition", "Window: swap. Edge: beside. Bar: swap with the panel. Shift: tabs, or tiles a floating window."),
     ("AutoFloatNewWindows", "New windows float until you tile them: drag to a screen edge or press the float key."),
     ("FloatGames", "Games open floating, like dialogs. Press the float key if you want one tiled."),
     ("GroupSimilarWindows", "New windows open next to other windows from the same app."),
