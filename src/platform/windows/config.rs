@@ -20,7 +20,7 @@ use super::window::{self, wide};
 use super::{post, Msg};
 use crate::keys::{self, Action, Key};
 use crate::layout::{self, GROUPINGS, LAYOUTS};
-use crate::segments::{Segments, Wide, WIDE};
+use crate::segments::{Place, Segments, Wide, MOST_COLUMNS, MOST_ROWS};
 use crate::settings::{self, Keybinding, Settings, COLORS, FLAGS, NUMBERS};
 // The greys of the palette read the same as COLORREFs, which is how the edit controls take them.
 use crate::theme::ink::{accent, BG, DIM, HOVER, MUTED, PANEL, RULE, TEXT};
@@ -48,6 +48,8 @@ pub(super) const EV_EDIT: usize = 13;
 const EV_FILE: usize = 14;
 /// The window came to the front: what is on the clipboard may be something else by now.
 const EV_LOOK: usize = 15;
+/// The picture of the segments was used: a place was chosen in it, or the segments were given another shape there.
+pub(super) const EV_SEGMENTS: usize = 16;
 
 const ID_SEARCH: usize = 1;
 const ID_PROCESSES: usize = 2;
@@ -96,7 +98,12 @@ const APPEARANCE: &[&str] = &[
     "# motion", "AnimateWindowMovement",
 ];
 /// What a new way of splitting the display up starts as, where there is none to be like.
-const SEGMENTS_USUAL: Segments = Segments { columns: 3, rows: 1, wide: Wide::None, share: 50 };
+fn usual_segments() -> Segments {
+    Segments::grid(3, 1, Wide::None, 50)
+}
+
+/// What the picture of the segments takes of the segmentation page, above its rows.
+const PICTURE: i32 = 196;
 /// Settings the rows of the theme stand in for: they belong to the appearance page when a code is imported page by page.
 const BEHIND_THE_THEME: &[&str] = &["PanelFontSize", "OutlineWidth", "OverrideOutlineColor", "OutlineColor"];
 /// The keys page starts with these; the keybindings follow, by `SECTIONS`.
@@ -181,12 +188,15 @@ const HELP: &[(&str, &str)] = &[
     ("NewLayout", "Makes a layout of your own that starts as a copy of this one."),
     ("ResetLayout", "Puts a built-in layout back as it came, or deletes one of yours. It asks first."),
     ("Segmentation", "Fixed places that are there before their windows and stay, empty, when a window goes."),
-    ("SegmentColumns", "Side by side across the display. On an upright display they are stacked instead."),
-    ("SegmentRows", "How many places each column has. The wider column stays whole."),
-    ("SegmentWide", "One column can be wider than the rest. It takes the first window and stays whole."),
-    ("SegmentShare", "How much of the width the wider column takes."),
+    ("SegmentEven", "Gives every column the same width, and the places of a column the same height."),
     ("SegmentNew", "Adds a way to split the display up. The next segmentation key goes through them all."),
     ("SegmentRemove", "Takes this one off the list. It asks first."),
+    ("Place", "Click a place in the picture, or go through them here. Drag one onto another to trade."),
+    ("PlaceColumn", "How much of the display its column takes. You can also drag the line beside it."),
+    ("PlaceRow", "How much of its column this place takes. You can also drag the line beside it."),
+    ("PlaceAddColumn", "Halves its column and puts a new one after it. A display has up to six."),
+    ("PlaceAddRow", "Halves this place and puts a new one after it. A column has up to four."),
+    ("PlaceRemove", "Takes this place away. The one before it gets its room."),
     ("Export", "Copies a code that holds your settings, your theme and your layout."),
     ("Clipboard", "The code found on the clipboard. Copy one anywhere, then click here to look again."),
     ("Import", "Takes this much of the code in place of what you have. It asks first."),
@@ -258,13 +268,18 @@ enum Field {
     Export,
     Clipboard,
     Import(usize),
-    /// The segmentation page: which way of splitting the display up is in use; of that one the
-    /// columns (0), the rows (1), the wide column (2) and its share (3); another one like it; and
-    /// it taken off the list.
+    /// The segmentation page: which way of splitting the display up is in use, its places made
+    /// alike, another way like it, and it taken off the list. Then the place of it that is chosen:
+    /// which, the share its column has (0) and the share it has of its column (1), a column after
+    /// it (0) or a place after it in its column (1), and it taken away.
     Segmentation,
-    Segment(usize),
+    SegmentEven,
     SegmentNew,
     SegmentRemove,
+    Place,
+    PlaceShare(usize),
+    PlaceAdd(usize),
+    PlaceRemove,
 }
 
 enum Value {
@@ -308,6 +323,19 @@ enum Hit {
     /// A button of the editor (see `EV_EDIT`), and the path below it.
     Edit(usize),
     File,
+    /// In the picture of the segments: a place (its column and its row), and the line after a
+    /// column or after a row of it.
+    Place(usize, usize),
+    Line(usize, Option<usize>),
+}
+
+/// What the mouse holds in the picture of the segments.
+#[derive(Clone, Copy, PartialEq)]
+enum Grab {
+    /// The line after this column, or after this row of it.
+    Line(usize, Option<usize>),
+    /// A place: where the mouse took hold of it, and whether it has been carried off yet.
+    Place(usize, usize, (i32, i32), bool),
 }
 
 /// What the window procedure paints and interprets input against.
@@ -355,10 +383,19 @@ struct View {
     editor_path: String,
     /// "Reset to defaults" was clicked once, and waits to be clicked again.
     reset_armed: bool,
-    /// The segmentation page draws the display as it is split up: its size, and its segments in
-    /// the order windows are put into them.
+    /// The segmentation page draws the display as it is split up, to be clicked and dragged: the
+    /// size of the display and whether its columns are side by side; the way it is split up (while
+    /// a line is dragged, as that makes it) and its places in the order windows are put into them;
+    /// the place that is chosen; where the display is drawn; what the mouse holds; and what the
+    /// mouse made of the segments, for the application to take.
     display: (i32, i32),
-    preview: Vec<crate::geom::Rect>,
+    sideways: bool,
+    segments: Option<Segments>,
+    places: Vec<Place>,
+    selected: Option<(usize, usize)>,
+    picture: RECT,
+    grab: Option<Grab>,
+    edited: Option<Segments>,
     /// Where things were painted last, topmost last.
     hits: Vec<(RECT, Hit)>,
 }
@@ -374,7 +411,11 @@ impl View {
     }
 
     fn rows_top(&self) -> i32 {
-        if self.page == KEYS { TOP + ROW + 12 } else { TOP }
+        match self.page {
+            KEYS => TOP + ROW + 12,
+            SEGMENTS => TOP + PICTURE + 10,
+            _ => TOP,
+        }
     }
 
     fn visible(&self) -> usize {
@@ -404,6 +445,60 @@ impl View {
 
     fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         self.hits.iter().rev().find(|(r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)).map(|h| h.1)
+    }
+
+    /// The mouse moved while it holds something in the picture of the segments: a line goes along,
+    /// a place is carried. False where it holds nothing.
+    fn carry(&mut self, x: i32, y: i32) -> bool {
+        let Some(grab) = self.grab else { return false };
+        self.mouse = (x, y);
+        match (grab, self.segments) {
+            (Grab::Line(column, row), Some(mut segments)) => {
+                // Where on the display the mouse is, along the way this line moves.
+                let (size, along_x) = ((self.picture.right - self.picture.left).max(1) as f64 / self.display.0.max(1) as f64, row.is_none() == self.sideways);
+                let at = if along_x { (x - self.picture.left) as f64 / size } else { (y - self.picture.top) as f64 / size };
+                // The two it runs between, from where the one starts to where the other ends.
+                let place = |column: usize, row: usize| self.places.iter().find(|place| (place.column, place.row) == (column, row)).map(|place| place.rect);
+                let pair = match row {
+                    None => place(column, 0).zip(place(column + 1, 0)),
+                    Some(row) => place(column, row).zip(place(column, row + 1)),
+                };
+                if let Some((first, second)) = pair {
+                    let (from, to) = if along_x { (first.left, second.right) } else { (first.top, second.bottom) };
+                    segments.divide(column, row, (at - from as f64) / (to - from).max(1) as f64);
+                    (self.segments, self.places) = (Some(segments), segments.preview(crate::geom::Rect::new(0, 0, self.display.0.max(1), self.display.1.max(1))));
+                }
+            }
+            (Grab::Place(column, row, from, carried), _) => {
+                // A few pixels are a click that was not quite still.
+                let off = (x - from.0).abs().max((y - from.1).abs()) > 4;
+                self.grab = Some(Grab::Place(column, row, from, carried || off));
+            }
+            _ => {}
+        }
+        true
+    }
+
+    /// The mouse let go of what it held in the picture. A line stays where it was taken to. A place
+    /// that was carried onto another trades places with it; one that was only clicked is the chosen one.
+    fn let_go(&mut self, x: i32, y: i32) {
+        match self.grab.take() {
+            Some(Grab::Line(..)) => self.edited = self.segments,
+            Some(Grab::Place(column, row, _, false)) => self.selected = Some((column, row)),
+            Some(Grab::Place(column, row, ..)) => {
+                let under = |r: &RECT| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
+                let onto = self.hits.iter().find_map(|(r, hit)| match *hit {
+                    Hit::Place(c, r2) if under(r) && (c, r2) != (column, row) => Some((c, r2)),
+                    _ => None,
+                });
+                if let (Some(onto), Some(mut segments)) = (onto, self.segments) {
+                    segments.trade((column, row), onto);
+                    // It is still the chosen one, where it is now.
+                    (self.edited, self.selected) = (Some(segments), Some(if onto.0 == column { onto } else { (onto.0, row) }));
+                }
+            }
+            None => {}
+        }
     }
 
     /// Puts the cursor on the row under the mouse: the one that is there once the rows have come to
@@ -583,22 +678,65 @@ fn paint(view: &mut View, canvas: &mut Canvas) {
             hits.push((path, Hit::File));
         }
         SEGMENTS => {
-            // The display, as large as fits below the rows, and what it is split up into.
-            let (top, bottom, (wide, high)) = (view.rows_top() + ROW * view.rows.len() as i32 + 20 + dy, FOOT - 20 + dy, (view.display.0.max(1), view.display.1.max(1)));
-            let size = ((RIGHT - LEFT) as f64 / wide as f64).min((bottom - top) as f64 / high as f64);
+            // The display, as large as fits above the rows, and the places it is split up into:
+            // numbered in the order windows are put into them, and there to be clicked and dragged.
+            frame(canvas, rect(LEFT - 12, TOP + dy, RIGHT + 12, TOP + PICTURE + dy));
+            let (wide, high) = (view.display.0.max(1), view.display.1.max(1));
+            let size = (s(RIGHT - LEFT) as f64 / wide as f64).min(s(PICTURE - 20) as f64 / high as f64);
             let (width, height) = ((wide as f64 * size) as i32, (high as f64 * size) as i32);
-            let (left, top) = (LEFT + (RIGHT - LEFT - width) / 2, top + (bottom - top - height) / 2);
-            frame(canvas, rect(left - 6, top - 6, left + width + 6, top + height + 6));
+            let (left, top) = (s(LEFT) + (s(RIGHT - LEFT) - width) / 2, s(TOP + 10 + dy) + (s(PICTURE - 20) - height) / 2);
+            let picture = RECT { left, top, right: left + width, bottom: top + height };
             let at = |along: i32| (along as f64 * size) as i32;
-            for (place, r) in view.preview.iter().enumerate() {
-                // The first window goes where the accent is.
-                let (tile, color) = (rect(left + at(r.left) + 3, top + at(r.top) + 3, left + at(r.right) - 3, top + at(r.bottom) - 3), if place == 0 { accent() } else { MUTED });
-                canvas.rounded(tile, s(4), line, ink(if place == 0 { accent() } else { RULE }), ink(BG));
-                canvas.text(regular, &(place + 1).to_string(), tile, ink(color), DT_CENTER | DT_VCENTER);
+            let on = |r: &crate::geom::Rect| RECT { left: left + at(r.left), top: top + at(r.top), right: left + at(r.right), bottom: top + at(r.bottom) };
+            let inset = |r: RECT, by: i32| RECT { left: r.left + by, top: r.top + by, right: r.right - by, bottom: r.bottom - by };
+            let carried = match view.grab {
+                Some(Grab::Place(column, row, from, true)) => Some((column, row, from)),
+                _ => None,
+            };
+            for (order, place) in view.places.iter().enumerate() {
+                let (whole, here) = (on(&place.rect), (place.column, place.row));
+                let (chosen, moving) = (view.selected == Some(here), carried.is_some_and(|(column, row, _)| (column, row) == here));
+                // What a carried place is over is where it would go; otherwise what the mouse is over can be taken.
+                let lit = over(&whole) && !moving && (carried.is_some() || view.grab.is_none());
+                let tile = inset(whole, s(3));
+                canvas.rounded(tile, s(4), if chosen { 2 * line } else { line }, ink(if chosen || lit && carried.is_some() { accent() } else { RULE }), ink(if lit { HOVER } else { BG }));
+                canvas.text(regular, &(order + 1).to_string(), tile, ink(if moving { DIM } else if chosen { accent() } else { MUTED }), DT_CENTER | DT_VCENTER);
+                hits.push((whole, Hit::Place(place.column, place.row)));
             }
-            if view.preview.is_empty() {
-                canvas.text(regular, "not split up: tiles are made as windows come", rect(left, top, left + width, top + height), ink(DIM), DT_CENTER | DT_VCENTER);
+            // The lines between the columns and between the rows of a column, above the places they run between.
+            let place = |column: usize, row: usize| view.places.iter().find(|place| (place.column, place.row) == (column, row)).map(|place| on(&place.rect));
+            let grip = s(4);
+            let columns = view.segments.map_or(Vec::new(), |segments| segments.columns().iter().map(|column| column.rows().len()).collect());
+            for (column, &rows) in columns.iter().enumerate() {
+                let mut lines: Vec<(RECT, Option<usize>)> = Vec::new();
+                if let Some(r) = place(column, 0).filter(|_| column + 1 < columns.len()) {
+                    lines.push((if view.sideways { RECT { left: r.right - grip, right: r.right + grip, top: picture.top, bottom: picture.bottom } } else { RECT { top: r.bottom - grip, bottom: r.bottom + grip, left: picture.left, right: picture.right } }, None));
+                }
+                for row in 0..rows.saturating_sub(1) {
+                    if let Some(r) = place(column, row) {
+                        lines.push((if view.sideways { RECT { top: r.bottom - grip, bottom: r.bottom + grip, ..r } } else { RECT { left: r.right - grip, right: r.right + grip, ..r } }, Some(row)));
+                    }
+                }
+                for (r, row) in lines {
+                    // Shown where the mouse can take it, and while it has.
+                    if view.grab == Some(Grab::Line(column, row)) || view.grab.is_none() && over(&r) {
+                        let along_x = row.is_none() == view.sideways;
+                        canvas.rounded(if along_x { RECT { left: r.left + grip - line, right: r.left + grip + line, ..r } } else { RECT { top: r.top + grip - line, bottom: r.top + grip + line, ..r } }, line, 0, 0, ink(accent()));
+                    }
+                    hits.push((r, Hit::Line(column, row)));
+                }
             }
+            // A place that is carried goes with the mouse.
+            if let Some((column, row, from)) = carried {
+                if let Some(r) = place(column, row) {
+                    let (r, by) = (inset(r, s(3)), (mouse.0 - from.0, mouse.1 - from.1));
+                    canvas.rounded(RECT { left: r.left + by.0, top: r.top + by.1, right: r.right + by.0, bottom: r.bottom + by.1 }, s(4), 2 * line, ink(accent()), (level * 150 / 255) << 24 | HOVER);
+                }
+            }
+            if view.places.is_empty() {
+                canvas.text(regular, "not split up: tiles are made as windows come", picture, ink(DIM), DT_CENTER | DT_VCENTER);
+            }
+            view.picture = picture;
         }
         KEYS => frame(canvas, rect(LEFT - 12, TOP + dy, LEFT + 268, TOP + ROW + dy)),
         EXCLUSIONS => {
@@ -653,6 +791,8 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return 1,
+        // What the mouse holds in the picture of the segments goes with it.
+        WM_MOUSEMOVE if VIEW.with_borrow_mut(|view| view.carry(x, y)) => _ = InvalidateRect(hwnd, null(), 0),
         WM_MOUSEMOVE => {
             let changed = VIEW.with_borrow_mut(|view| {
                 let before = view.hit(view.mouse.0, view.mouse.1);
@@ -671,7 +811,49 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             VIEW.with_borrow_mut(|view| view.mouse = (-1, -1));
             redraw();
         }
-        WM_LBUTTONDOWN => _ = SetFocus(hwnd),
+        WM_LBUTTONDOWN => {
+            SetFocus(hwnd);
+            // A line or a place of the picture is taken hold of, wherever the mouse goes with it.
+            let held = VIEW.with_borrow_mut(|view| {
+                view.grab = match view.hit(x, y) {
+                    Some(Hit::Line(column, row)) => Some(Grab::Line(column, row)),
+                    Some(Hit::Place(column, row)) => Some(Grab::Place(column, row, (x, y), false)),
+                    _ => None,
+                };
+                view.grab.is_some()
+            });
+            if held {
+                SetCapture(hwnd);
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        WM_LBUTTONUP if VIEW.with_borrow(|view| view.grab.is_some()) => {
+            VIEW.with_borrow_mut(|view| view.let_go(x, y));
+            ReleaseCapture();
+            event(EV_SEGMENTS, 0);
+        }
+        // Taken from us in the middle of it (0x0215: WM_CAPTURECHANGED): nothing is held, nothing changed.
+        0x0215 => {
+            if VIEW.with_borrow_mut(|view| view.grab.take().is_some()) {
+                event(EV_SEGMENTS, 0);
+            }
+        }
+        // A line shows which way it goes.
+        WM_SETCURSOR if lparam & 0xFFFF == HTCLIENT as isize => {
+            // (Asked before the move itself arrives: where the mouse is now, not where it was last seen.)
+            let mut at = POINT { x: 0, y: 0 };
+            GetCursorPos(&mut at);
+            ScreenToClient(hwnd, &mut at);
+            let line = VIEW.with_borrow(|view| match (view.grab, view.hit(at.x, at.y)) {
+                (Some(Grab::Line(_, row)), _) | (None, Some(Hit::Line(_, row))) => Some(row.is_none() == view.sideways),
+                _ => None,
+            });
+            match line {
+                Some(along_x) => _ = SetCursor(LoadCursorW(null_mut(), if along_x { IDC_SIZEWE } else { IDC_SIZENS })),
+                None => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+            return 1;
+        }
         WM_LBUTTONUP => match VIEW.with_borrow(|view| view.hit(x, y)) {
             Some(Hit::Nav(page)) => event(EV_NAV, page),
             Some(Hit::Row(row)) => event(EV_PRIMARY, row),
@@ -683,7 +865,7 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             Some(Hit::Pick(list)) => event(EV_PICK, list),
             Some(Hit::Edit(which)) => event(EV_EDIT, which),
             Some(Hit::File) => event(EV_FILE, 0),
-            None => {}
+            Some(Hit::Place(..) | Hit::Line(..)) | None => {}
         },
         WM_MOUSEWHEEL => {
             VIEW.with_borrow_mut(|view| {
@@ -978,18 +1160,20 @@ impl ConfigWindow {
                 ("Clipboard", "code on the clipboard".into(), Value::Link(found.unwrap_or("none found".into())))
             }
             Field::Segmentation => ("Segmentation", "split the display up".into(), Value::Choice(draft.segments().map_or("not at all".into(), |segments| segments.label()))),
-            Field::Segment(part) => {
-                let segments = draft.segments().unwrap_or(SEGMENTS_USUAL);
-                let (name, label, value) = match part {
-                    0 => ("SegmentColumns", "columns", segments.columns.to_string()),
-                    1 => ("SegmentRows", "rows in a column", segments.rows.to_string()),
-                    2 => ("SegmentWide", "wider column", WIDE.iter().find(|wide| wide.0 == segments.wide).map_or("", |wide| wide.2).to_string()),
-                    _ => ("SegmentShare", "its share of the width", format!("{}%", segments.share)),
-                };
-                (name, label.into(), Value::Choice(value))
-            }
+            Field::SegmentEven => ("SegmentEven", "every place the same size".into(), button("even")),
             Field::SegmentNew => ("SegmentNew", "another way to split it up".into(), button("new")),
             Field::SegmentRemove => ("SegmentRemove", "remove this one".into(), sure("remove")),
+            Field::Place => {
+                let places = self.places();
+                let at = self.chosen().and_then(|(_, column, row)| places.iter().position(|place| (place.column, place.row) == (column, row)));
+                ("Place", "place".into(), Value::Choice(at.map_or("none".into(), |at| format!("{} of {}", at + 1, places.len()))))
+            }
+            Field::PlaceShare(part) => {
+                let share = self.chosen().map_or(0, |(segments, column, row)| segments.share(column, (part == 1).then_some(row)));
+                (["PlaceColumn", "PlaceRow"][part.min(1)], ["its column's share of the display", "its share of its column"][part.min(1)].into(), Value::Choice(format!("{share}%")))
+            }
+            Field::PlaceAdd(part) => (["PlaceAddColumn", "PlaceAddRow"][part.min(1)], ["a column after it", "a place after it in its column"][part.min(1)].into(), button("add")),
+            Field::PlaceRemove => ("PlaceRemove", "remove this place".into(), button("remove")),
             Field::Import(0) => ("Import", "everything in it".into(), sure("import")),
             Field::Import(part) => ("Import", format!("only {}", PAGES[(part - 1).min(PAGES.len() - 1)]), sure("import")),
         };
@@ -1006,11 +1190,20 @@ impl ConfigWindow {
             // Nothing to undo about what is as it came, and nothing to import where no code is.
             Field::Reset(subject) => (row.nested, row.enabled) = (true, self.changed(subject)),
             Field::Import(_) => (row.nested, row.enabled) = (true, self.shared.is_some()),
-            // What a way of splitting the display up is made of can be changed while one is in use;
-            // the share of the wider column, while there is one.
-            Field::Segment(part) => (row.nested, row.enabled) = (true, self.draft.segments().is_some_and(|segments| part != 3 || segments.wide_column().is_some())),
+            // What is done to a way of splitting the display up needs one in use, and what is done to
+            // a place of it needs the place: more than one of what is to be shared out or taken away,
+            // and room for what is to be added.
+            Field::SegmentEven => (row.nested, row.enabled) = (true, self.draft.segments().is_some()),
             Field::SegmentNew => (row.nested, row.enabled) = (true, self.draft.segmentations.len() < settings::MOST_SEGMENTATIONS),
             Field::SegmentRemove => (row.nested, row.enabled) = (true, self.draft.segments().is_some()),
+            Field::Place => row.enabled = self.draft.segments().is_some(),
+            Field::PlaceShare(part) | Field::PlaceAdd(part) => {
+                let counts = self.chosen().map(|(segments, column, _)| (segments.columns().len(), segments.columns()[column].rows().len()));
+                let count = counts.map(|(columns, rows)| if part == 0 { columns } else { rows });
+                let most = if part == 0 { MOST_COLUMNS } else { MOST_ROWS };
+                (row.nested, row.enabled) = (true, count.is_some_and(|count| if matches!(field, Field::PlaceAdd(_)) { count < most } else { count > 1 }));
+            }
+            Field::PlaceRemove => (row.nested, row.enabled) = (true, self.chosen().is_some_and(|_| self.places().len() > 1)),
             _ => {}
         }
         row
@@ -1051,7 +1244,7 @@ impl ConfigWindow {
             LAYOUTS_PAGE => named(LAYOUT),
             THEME => named(APPEARANCE),
             SEGMENTS => {
-                let fields = [Field::Heading("segmentation"), Field::Segmentation, Field::Segment(0), Field::Segment(1), Field::Segment(2), Field::Segment(3), Field::SegmentNew, Field::SegmentRemove];
+                let fields = [Field::Segmentation, Field::SegmentEven, Field::SegmentNew, Field::SegmentRemove, Field::Place, Field::PlaceShare(0), Field::PlaceShare(1), Field::PlaceAdd(0), Field::PlaceAdd(1), Field::PlaceRemove];
                 fields.into_iter().map(|field| self.row(field)).collect()
             }
             SHARING => {
@@ -1086,12 +1279,20 @@ impl ConfigWindow {
     fn refresh(&self) {
         let (page, editor) = VIEW.with_borrow(|view| (view.page, view.editor()));
         let subject = Self::subject(page);
-        let (rows, title, path) = (self.rows(page), self.editor_title(subject), self.file(subject).display().to_string());
-        // The display the segments are drawn for: the main one, as it is.
-        let display = window::displays().iter().find(|display| display.primary).map_or((1920, 1080), |display| (display.work_area.width(), display.work_area.height()));
-        let preview = self.draft.segments().filter(|_| page == SEGMENTS).map_or(Vec::new(), |segments| segments.preview(crate::geom::Rect::new(0, 0, display.0, display.1)));
+        // The segments as they are drawn, for the main display as it is. One of their places is the
+        // chosen one: the first to take a window, until another is clicked. (Not while the mouse
+        // holds something there: what it holds is what is drawn.)
+        let (display, places) = (Self::display(), if page == SEGMENTS { self.places() } else { Vec::new() });
         VIEW.with_borrow_mut(|view| {
-            (view.display, view.preview) = (display, preview);
+            (view.display, view.sideways) = (display, display.0 >= display.1);
+            if view.grab.is_none() {
+                let there = |at: &(usize, usize)| places.iter().any(|place| (place.column, place.row) == *at);
+                view.selected = view.selected.filter(there).or(places.first().map(|place| (place.column, place.row)));
+                (view.segments, view.places) = (self.draft.segments().filter(|_| page == SEGMENTS), places);
+            }
+        });
+        let (rows, title, path) = (self.rows(page), self.editor_title(subject), self.file(subject).display().to_string());
+        VIEW.with_borrow_mut(|view| {
             (view.editor_title, view.editor_path, view.reset_armed) = (title, path, self.armed == Some(Armed::Everything));
             view.rows = rows;
             view.cursor = view.cursor.filter(|&c| c < view.rows.len());
@@ -1211,6 +1412,30 @@ impl ConfigWindow {
     fn read_css(&mut self) {
         if !cfg!(test) {
             self.css = std::fs::read_to_string(theme::path(&self.draft.theme)).unwrap_or_default();
+        }
+    }
+
+    /// The work area of the main display, which the segments are drawn for.
+    fn display() -> (i32, i32) {
+        window::displays().iter().find(|display| display.primary).map_or((1920, 1080), |display| (display.work_area.width().max(1), display.work_area.height().max(1)))
+    }
+
+    /// The places of the way the display is split up, in the order windows are put into them.
+    fn places(&self) -> Vec<Place> {
+        let display = Self::display();
+        self.draft.segments().map_or(Vec::new(), |segments| segments.preview(crate::geom::Rect::new(0, 0, display.0, display.1)))
+    }
+
+    /// The way the display is split up, and the place of it that is chosen in the picture.
+    fn chosen(&self) -> Option<(Segments, usize, usize)> {
+        let (segments, (column, row)) = (self.draft.segments()?, VIEW.with_borrow(|view| view.selected)?);
+        (row < segments.columns().get(column)?.rows().len()).then_some((segments, column, row))
+    }
+
+    /// Changes the way of splitting the display up that is in use.
+    fn segment(&mut self, change: impl FnOnce(&mut Segments)) {
+        if let Some(segments) = self.draft.segmentations.get_mut((self.draft.segmentation as usize).wrapping_sub(1)) {
+            change(segments);
         }
     }
 
@@ -1543,15 +1768,19 @@ impl ConfigWindow {
                 self.store_theme(&theme);
             }
             Field::Segmentation => self.draft.segmentation = turn(self.draft.segmentation as usize, self.draft.segmentations.len() + 1) as i32,
-            Field::Segment(part) => {
-                let Some(segments) = self.draft.segmentations.get_mut((self.draft.segmentation as usize).wrapping_sub(1)) else { return };
-                let (by, s) = (step as i32, *segments);
-                *segments = match part {
-                    0 => Segments::new(s.columns + by, s.rows, s.wide, s.share),
-                    1 => Segments::new(s.columns, s.rows + by, s.wide, s.share),
-                    2 => Segments::new(s.columns, s.rows, WIDE[turn(WIDE.iter().position(|wide| wide.0 == s.wide).unwrap_or(0), WIDE.len())].0, s.share),
-                    _ => Segments::new(s.columns, s.rows, s.wide, s.share + 5 * by),
-                };
+            Field::Place => {
+                // Through the places, in the order windows are put into them.
+                let places = self.places();
+                let at = self.chosen().and_then(|(_, column, row)| places.iter().position(|place| (place.column, place.row) == (column, row)));
+                if let Some(next) = places.get(at.map_or(0, |at| turn(at, places.len().max(1)))) {
+                    VIEW.with_borrow_mut(|view| view.selected = Some((next.column, next.row)));
+                }
+            }
+            Field::PlaceShare(part) => {
+                // A hundredth of the whole at a time.
+                if let Some((_, column, row)) = self.chosen() {
+                    self.segment(|segments| segments.nudge(column, (part == 1).then_some(row), 10 * step as i64));
+                }
             }
             Field::Corners => self.draft.outline_corners = CORNERS[turn(CORNERS.iter().position(|c| c.0 == self.draft.outline_corners).unwrap_or(0), CORNERS.len())].0,
             Field::Color(color) if step == 0 => {
@@ -1605,11 +1834,37 @@ impl ConfigWindow {
             }
             (EV_PRIMARY, Some(Field::Reset(subject))) => note = Some(self.undo(subject)),
             (EV_PRIMARY, Some(Field::Import(part))) => note = Some(self.import(part)),
+            // A place was chosen in the picture, or the segments were given another shape there.
+            (EV_SEGMENTS, _) => {
+                if let Some(edited) = VIEW.with_borrow_mut(|view| view.edited.take()) {
+                    self.segment(|segments| *segments = edited);
+                }
+            }
+            (EV_PRIMARY, Some(Field::SegmentEven)) => self.segment(Segments::even),
+            (EV_PRIMARY, Some(Field::PlaceAdd(part))) => {
+                if let Some((_, column, row)) = self.chosen() {
+                    let mut added = false;
+                    self.segment(|segments| added = if part == 0 { segments.add_column(column) } else { segments.add_row(column, row) });
+                    // The new one is the chosen one, to be given its size.
+                    match added {
+                        true => VIEW.with_borrow_mut(|view| view.selected = Some(if part == 0 { (column + 1, 0) } else { (column, row + 1) })),
+                        false => note = Some("half of this would be too small for another one".to_string()),
+                    }
+                }
+            }
+            (EV_PRIMARY, Some(Field::PlaceRemove)) => {
+                if let Some((segments, column, row)) = self.chosen() {
+                    self.segment(|segments| _ = segments.remove(column, row));
+                    // The one that got its room is the chosen one now.
+                    let alone = segments.columns()[column].rows().len() == 1;
+                    VIEW.with_borrow_mut(|view| view.selected = Some(if alone { (column.saturating_sub(1), 0) } else { (column, row.saturating_sub(1)) }));
+                }
+            }
             (EV_PRIMARY, Some(Field::SegmentNew)) => {
                 // Like the one in use, where one is; and in use itself, to be given its shape.
-                self.draft.segmentations.push(self.draft.segments().unwrap_or(SEGMENTS_USUAL));
+                self.draft.segmentations.push(self.draft.segments().unwrap_or_else(usual_segments));
                 self.draft.segmentation = self.draft.segmentations.len() as i32;
-                note = Some("added, and in use. give it its shape with the rows above".to_string());
+                note = Some("added, and in use. give it its shape in the picture".to_string());
             }
             (EV_PRIMARY, Some(Field::SegmentRemove)) => {
                 let at = (self.draft.segmentation as usize).wrapping_sub(1);
@@ -1667,7 +1922,7 @@ impl ConfigWindow {
                     view.page = page;
                     view.status = match view.page {
                         EXCLUSIONS => "windows listed here are never tiled. one per line, regular expressions work",
-                        SEGMENTS => "the numbers are the order windows go in. after the last, the layout decides",
+                        SEGMENTS => "windows go in by number. click a place to choose it, drag a line or a place to shape it",
                         SHARING => "a code holds your settings, your theme and your layout. only what you changed is in it",
                         _ => IDLE,
                     }
@@ -1762,6 +2017,24 @@ impl ConfigWindow {
     #[cfg(test)]
     pub(super) fn row_of(&self, label: &str) -> u32 {
         VIEW.with_borrow(|view| view.rows.iter().position(|row| row.label == label)).unwrap_or_else(|| panic!("no row \"{label}\"")) as u32
+    }
+
+    /// What the row with this label shows as its value.
+    #[cfg(test)]
+    pub(super) fn value_of(&self, label: &str) -> String {
+        VIEW.with_borrow(|view| match view.rows.iter().find(|row| row.label == label).map(|row| &row.value) {
+            Some(Value::Choice(text) | Value::Button(text) | Value::Link(text)) => text.clone(),
+            _ => String::new(),
+        })
+    }
+
+    /// Where in the window a place of the picture of the segments is (or, with no row, the line
+    /// after a column), as a mouse message says it.
+    #[cfg(test)]
+    pub(super) fn spot(&self, column: usize, row: Option<usize>) -> LPARAM {
+        let wanted = row.map_or(Hit::Line(column, None), |row| Hit::Place(column, row));
+        let r = VIEW.with_borrow(|view| view.hits.iter().find(|hit| hit.1 == wanted).map(|hit| hit.0)).expect("it is in the picture");
+        ((((r.top + r.bottom) / 2) << 16) | ((r.left + r.right) / 2)) as LPARAM
     }
 
     /// What is said at the foot of the window.

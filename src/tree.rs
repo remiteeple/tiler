@@ -273,9 +273,15 @@ impl Tree {
     /// to them: that gives way again.)
     pub fn keeps_slots(&self, panel: NodeId) -> bool {
         let Some(segments) = self.segments else { return false };
-        // The top level holds the columns, and a column holds its rows.
-        let most = if panel == self.root { segments.columns } else if self.parent(panel) == Some(self.root) && segments.rows > 1 { segments.rows } else { 0 };
-        !self.node(panel).transient && self.is_split(panel) && self.children(panel).len() as i32 <= most
+        // The top level holds the columns, and a column holds its rows (one row is no panel at
+        // all). Which column a panel is cannot be told once they have traded places: as many
+        // rows as the one with the most, then.
+        let most = match self.parent(panel) {
+            None => segments.columns().len(),
+            Some(root) if root == self.root => segments.columns().iter().map(|column| column.rows().len()).max().filter(|&rows| rows > 1).unwrap_or(0),
+            _ => 0,
+        };
+        !self.node(panel).transient && self.is_split(panel) && self.children(panel).len() <= most
     }
 
     /// Takes `node` out of its panel, for good or to go elsewhere. The place of a segment stays.

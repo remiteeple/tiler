@@ -139,17 +139,18 @@ A layout makes tiles as windows come, and they always fill the display. A segmen
 way round: the display is split up into fixed places first, and windows are put into them. A place
 with no window in it shows the desktop, and stays where it is when its window closes.
 
-Set one up on the **segmentation** page of the settings:
+Set one up on the **segmentation** page of the settings. The page draws your display as it is split
+up, and that picture is where you shape it:
 
-| Setting | What it does |
-| --- | --- |
-| columns | How many, side by side. On an upright display they are stacked instead. |
-| rows in a column | How many places each column has. |
-| wider column | None, left, center or right. The wider column takes the first window and stays whole. |
-| its share of the width | How much the wider column takes; the others share the rest. |
+- **Click a place** to choose it. The rows below then set how much of the display its column takes
+  and how much of the column it takes, add a column or a place after it, or remove it.
+- **Drag the line** between two columns, or between two places of a column, to resize them.
+- **Drag a place onto another** and the two trade places. Across columns, the whole columns trade.
 
-The page draws the result, with a number in each place for the order windows go in: the wider
-column first (or the middle one), then the place below the focused window, then the nearest.
+A display has up to six columns and a column up to four places. On an upright display the columns
+are stacked instead of side by side. The number in each place is the order windows go in: the
+largest place first (of equals, the one nearest the middle), then the place after the focused
+window in its column, then the next largest.
 
 You are not held to it. Once every place is taken the layout decides where the next window goes,
 and what it adds goes away again when that window closes. Drag a window onto a free place to move

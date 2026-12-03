@@ -1124,7 +1124,22 @@ mod tests {
             let scale = [1.0, 1.25, 1.5, 2.0][rng.below(4)];
             ws.layout = Hints::for_display(area, scale);
             // Half of the time the display is split up into segments, of whatever kind.
-            let segments = |rng: &mut crate::prop::Rng| rng.flip().then(|| Segments::new(rng.range(1, 6), rng.range(1, 4), crate::segments::WIDE[rng.below(4)].0, rng.range(20, 80)));
+            let segments = |rng: &mut crate::prop::Rng| {
+                rng.flip().then(|| {
+                    let mut segments = Segments::grid(rng.range(1, 6), rng.range(1, 4), crate::segments::WIDE[rng.below(4)].0, rng.range(20, 80));
+                    // And shaped by hand from there, some of the time.
+                    for _ in 0..rng.below(4) {
+                        let (column, row) = (rng.below(6), rng.below(4));
+                        match rng.below(4) {
+                            0 => segments.divide(column, rng.flip().then_some(row), rng.range(0, 1000) as f64 / 1000.0),
+                            1 => _ = segments.add_column(column),
+                            2 => _ = segments.add_row(column, row),
+                            _ => _ = segments.remove(column, row),
+                        }
+                    }
+                    segments
+                })
+            };
             ws.segments = segments(rng);
             (ws.auto_collapse, ws.drop_zones, ws.scale) = (rng.flip(), rng.flip(), scale);
             ws.register_desktop(DESKTOP, area, ws.layout.orientation).unwrap();
@@ -1438,7 +1453,7 @@ mod tests {
     fn a_display_split_up_into_segments_keeps_them() {
         use crate::segments::Wide;
         let mut ws = TilingWorkspace::new(min_size);
-        ws.segments = Some(Segments::new(3, 1, Wide::None, 50));
+        ws.segments = Some(Segments::grid(3, 1, Wide::None, 50));
         ws.register_desktop(DESKTOP, WORK_AREA, Orientation::Horizontal).unwrap();
         let thirds = [Rect::new(0, 0, 640, 1080), Rect::new(640, 0, 1280, 1080), Rect::new(1280, 0, 1920, 1080)];
         // The first window has the middle third and no more: the rest of the display stays free.
@@ -1468,7 +1483,7 @@ mod tests {
         assert_eq!([thirds[0], thirds[1], thirds[2]], [a, e, c].map(|node| arranged(&mut ws, node)));
         // Split up another way, the windows are put in afresh: the focused one first, into the wide segment.
         ws.set_focus(c);
-        ws.segment(DESKTOP, Some(Segments::new(2, 2, Wide::Left, 60)), 100);
+        ws.segment(DESKTOP, Some(Segments::grid(2, 2, Wide::Left, 60)), 100);
         let rects: Vec<Rect> = [3, 1, 5].iter().map(|&hwnd| ws.find_window(hwnd).unwrap().1).collect::<Vec<_>>().into_iter().map(|node| arranged(&mut ws, node)).collect();
         assert_eq!(vec![Rect::new(0, 0, 1152, 1080), Rect::new(1152, 0, 1920, 540), Rect::new(1152, 540, 1920, 1080)], rects);
         // Not split up at all, they share the display as the layout has it.
@@ -1476,7 +1491,7 @@ mod tests {
         let tree = ws.tree(DESKTOP).unwrap();
         assert!(tree.nodes(tree.root).into_iter().all(|node| !tree.is_placeholder(node)) && tree.windows(tree.root).len() == 3);
         // The last window of a display that is split up closed: nothing is left of what was made of it.
-        ws.segment(DESKTOP, Some(Segments::new(3, 2, Wide::Center, 50)), 100);
+        ws.segment(DESKTOP, Some(Segments::grid(3, 2, Wide::Center, 50)), 100);
         [1, 3, 5].into_iter().for_each(|hwnd| ws.unregister_window(hwnd, true).unwrap());
         let tree = ws.tree(DESKTOP).unwrap();
         assert!(tree.children(tree.root).is_empty());
