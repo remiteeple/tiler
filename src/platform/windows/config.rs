@@ -106,52 +106,52 @@ fn section(action: Action) -> usize {
 
 /// What a setting does, shown at the bottom while it is under the cursor: one short sentence.
 const HELP: &[(&str, &str)] = &[
-    ("Activation", "Press it, then a command's keys. Enter: new keys. Del: none. Needs ctrl, alt, shift or win."),
-    ("ActivateOnCapsLock", "Caps Lock starts a command as well."),
-    ("Autostart", "Runs tiler when you sign in."),
-    ("MultiMonitorSupport", "Off: only the primary display is tiled."),
+    ("Activation", "Press this, then a command key. Enter changes it, Del turns it off. Needs a modifier key."),
+    ("ActivateOnCapsLock", "Tapping Caps Lock also starts a command."),
+    ("Autostart", "Start tiler automatically when you sign in to Windows."),
+    ("MultiMonitorSupport", "Turn this off to tile only your main display."),
     ("ModifierMoveWindow", "Hold Alt and drag anywhere in a window to move it."),
-    ("ModifierMoveWindowAutoFocus", "A window moved that way also takes the focus."),
-    ("ShowContextHints", "After the hotkey, a popup lists the commands."),
-    ("ShowStartupWindow", "Says which hotkey activates tiler when it starts."),
-    ("SoundOnFailure", "When a command cannot be carried out."),
-    ("NotifyVirtualDesktopServiceIncompatibility", "Some Windows builds do not let tiler switch desktops."),
-    ("AutoSplitCount", "Classic layout only: a panel this full splits a window."),
-    ("AllocateNewPanelSpace", "A new panel shows an empty slot for the next window."),
-    ("AutoCollapsePanels", "The window takes the panel's place."),
-    ("DelayReposition", "Shown as you drag. Edges: beside. Middle: trade places. Shift: tabs, or tile a loose window."),
-    ("AutoFloatNewWindows", "Tile them yourself: drag to a screen edge, or use the float key."),
-    ("FloatGames", "They start where they put themselves, like dialogs. The float key tiles them."),
-    ("GroupSimilarWindows", "A new window joins a tiled window of the same program."),
-    ("Grouping", "Side by side in one panel, or as tabs of one tile."),
-    ("WindowPadding", "The space between tiles."),
-    ("Look", "Terminal: like this window. Windows: Mica, system font and colors."),
-    ("AnimateWindowMovement", "Windows, outlines and tabs glide into place."),
-    ("ShowFocus", "An outline around the window that has the keyboard."),
-    ("ShowFocusDuringAction", "From the hotkey until the command is given."),
-    ("ShowAffectedWindows", "While dragging: where the other windows would end up."),
-    ("ShowTiles", "While dragging: every tile and every free space."),
-    ("PanelHeight", "The strip of tabs above a panel. 0 hides it."),
-    ("PanelFontSize", "The size of tab titles."),
-    ("OutlineWidth", "Of the outline around the focused window, and of the drop preview."),
-    ("OutlineCorners", "Like the window: square or rounded, as each window is. A theme's border-radius wins."),
-    ("SystemAccentColor", "Lightened where it would be too dark to read."),
-    ("OverrideAccentColor", "Wins over the Windows accent color."),
-    ("CustomAccentColor", "Click to choose. themes\\custom.css restyles further."),
-    ("OverrideOutlineColor", "For the focus outline and the drop preview, instead of the accent color."),
-    ("OutlineColor", "Click to choose."),
+    ("ModifierMoveWindowAutoFocus", "Also focus the window when you move it this way."),
+    ("ShowContextHints", "After you press the hotkey, a popup lists the commands you can use."),
+    ("ShowStartupWindow", "Shows a reminder of the hotkey each time tiler starts."),
+    ("SoundOnFailure", "Plays a beep when a command can't be done."),
+    ("NotifyVirtualDesktopServiceIncompatibility", "Some Windows versions don't let tiler switch virtual desktops."),
+    ("AutoSplitCount", "Classic layout only. Once a panel has this many windows, the next one splits a window."),
+    ("AllocateNewPanelSpace", "New panels start with an empty slot for the next window you open."),
+    ("AutoCollapsePanels", "When a panel is down to one window, that window replaces the panel."),
+    ("DelayReposition", "Edge: goes beside. Middle: swaps. Hold Shift to make tabs or to tile a floating window."),
+    ("AutoFloatNewWindows", "New windows float until you tile them: drag to a screen edge or press the float key."),
+    ("FloatGames", "Games open floating, like dialogs. Press the float key if you want one tiled."),
+    ("GroupSimilarWindows", "New windows open next to other windows from the same app."),
+    ("Grouping", "Put them side by side in one panel, or as tabs in one tile."),
+    ("WindowPadding", "How much space to leave between windows."),
+    ("Look", "Terminal looks like this window. Windows 11 uses Mica and your system font and colors."),
+    ("AnimateWindowMovement", "Windows, outlines and tabs slide into place instead of jumping."),
+    ("ShowFocus", "Draws an outline around the window you're working in."),
+    ("ShowFocusDuringAction", "Shows the outline from the hotkey until you pick a command."),
+    ("ShowAffectedWindows", "While you drag, shows where the other windows will end up."),
+    ("ShowTiles", "While you drag, shows every tile and every empty space."),
+    ("PanelHeight", "Height of the tab strip above a panel. Set it to 0 to hide the tabs."),
+    ("PanelFontSize", "Text size of the tab titles."),
+    ("OutlineWidth", "How thick the focus outline and the drop preview are."),
+    ("OutlineCorners", "Match the window copies each window's corners. A theme's border-radius overrides this."),
+    ("SystemAccentColor", "It gets lightened where it would be too dark to read."),
+    ("OverrideAccentColor", "Uses your color instead of the Windows accent color."),
+    ("CustomAccentColor", "Click to pick a color. For more control, edit themes\\custom.css."),
+    ("OverrideOutlineColor", "Gives the focus outline and drop preview their own color instead of the accent color."),
+    ("OutlineColor", "Click to pick a color."),
 ];
 
 /// What each layout policy does, in the order of `POLICIES`.
 const POLICY_HELP: [&str; 5] = [
-    "Chosen by the display: columns if wide or large, else a main window and a stack.",
-    "Beside the focused window; full panels split.",
-    "Columns across the width, then rows within them.",
-    "Each new window halves the focused tile.",
-    "One large main window; the rest stack beside it.",
+    "Picks for you: columns on wide or large displays, otherwise a main window and a stack.",
+    "New windows open beside the focused one. Full panels split.",
+    "Fills the width with columns first, then adds rows inside them.",
+    "Each new window takes half of the focused tile.",
+    "One big main window, with the others stacked next to it.",
 ];
-const KEYS_HELP: &str = "Enter: new keys. Del: none. Direct: works without the activation hotkey.";
-const IDLE: &str = "changes are saved as you make them";
+const KEYS_HELP: &str = "Enter sets new keys, Del clears them. Direct means it works without the hotkey.";
+const IDLE: &str = "changes save automatically";
 /// Where the edit controls sit (search, processes, window classes), from the top.
 const EDIT_TOPS: [i32; 3] = [TOP + 5, TOP + ROW + 8, TOP + 2 * ROW + 176];
 /// How far the rows of a page travel when it is opened.
@@ -431,7 +431,7 @@ fn paint(view: &mut View, canvas: &mut Canvas) {
     let help = view.cursor.and_then(|c| view.rows.get(c)).map(|row| row.help).filter(|help| !help.is_empty() && !view.notice);
     canvas.text(regular, help.unwrap_or(&view.status), rect(LEFT, FOOT + 10, RIGHT - 150, HEIGHT - 6), OPAQUE | MUTED, DT_WORDBREAK);
     let reset = rect(RIGHT - 140, FOOT + 6, RIGHT + 12, FOOT + 28);
-    canvas.text(regular, "restore defaults", RECT { right: s(RIGHT), ..reset }, lit(&reset, DIM, TEXT), DT_RIGHT | DT_VCENTER);
+    canvas.text(regular, "reset to defaults", RECT { right: s(RIGHT), ..reset }, lit(&reset, DIM, TEXT), DT_RIGHT | DT_VCENTER);
     hits.push((reset, Hit::Reset));
     view.hits = hits;
 }
@@ -706,13 +706,13 @@ impl ConfigWindow {
             Field::Heading(title) => ("", title.to_string(), Value::None),
             Field::Flag(i) => (FLAGS[i].0, lower(FLAGS[i].1), Value::Toggle(*FLAGS[i].2(&mut draft))),
             Field::Number(i) => (NUMBERS[i].0, lower(NUMBERS[i].1), Value::Choice(NUMBERS[i].2(&mut draft).to_string())),
-            Field::Autostart => ("Autostart", "start with windows".into(), Value::Toggle(self.autostart)),
+            Field::Autostart => ("Autostart", "start tiler with windows".into(), Value::Toggle(self.autostart)),
             Field::Activation => {
                 let text = draft.activation_hotkey.as_ref().map_or(String::new(), |keys| lower(&keys::keys_label(keys)));
                 ("Activation", "activation hotkey".into(), Value::Keys { text, direct: false })
             }
             Field::Policy => ("Policy", "layout for new windows".into(), Value::Choice(lower(POLICIES.iter().find(|p| p.0 == draft.layout_policy).map_or("", |p| p.2)))),
-            Field::Grouping => ("Grouping", "grouped windows are".into(), Value::Choice(lower(GROUPINGS.iter().find(|g| g.0 == draft.group_mode).map_or("", |g| g.2)))),
+            Field::Grouping => ("Grouping", "show the group".into(), Value::Choice(lower(GROUPINGS.iter().find(|g| g.0 == draft.group_mode).map_or("", |g| g.2)))),
             Field::Look => ("Look", "theme".into(), Value::Choice(lower(LOOKS.iter().find(|l| l.0 == draft.panel_theme).map_or("", |l| l.2)))),
             Field::Corners => ("OutlineCorners", "outline corners".into(), Value::Choice(lower(CORNERS.iter().find(|c| c.0 == draft.outline_corners).map_or("", |c| c.2)))),
             Field::Color(i) => (COLORS[i].0, lower(COLORS[i].1), Value::Color(*COLORS[i].2(&mut draft))),
@@ -830,7 +830,7 @@ impl ConfigWindow {
             return None;
         }
         if !self.persist() {
-            self.status("could not write settings.json");
+            self.status("couldn't save settings.json");
             return None;
         }
         (self.saved, self.saved_autostart) = (self.draft.clone(), self.autostart);
@@ -870,7 +870,7 @@ impl ConfigWindow {
             ShowWindow(picker, SW_SHOW);
             SetForegroundWindow(picker);
         }
-        self.status("click the window to exclude. a right click or any key calls it off");
+        self.status("click the window you want to exclude. right-click or press any key to cancel");
     }
 
     /// The eyedropper is back, with a window or without: its process or its window class goes onto the list.
@@ -878,7 +878,7 @@ impl ConfigWindow {
         let name = if list == 0 { window::process_name(hwnd) } else { window::class_name(hwnd) };
         // Nothing where there was no window or no telling whose it is, and never tiler itself.
         if hwnd == 0 || name.is_empty() || window::is_own(hwnd) {
-            return self.status("nothing picked");
+            return self.status("nothing was picked");
         }
         let edit = self.edits[1 + list.min(1)];
         let text = self.text(edit);
@@ -931,7 +931,7 @@ impl ConfigWindow {
                     (view.shift, view.fade) = (if page > view.page { PAGE_SLIDE } else { -PAGE_SLIDE }, 0.0);
                 }
                 (view.page, view.cursor, view.scroll) = (page, None, 0);
-                view.status = if view.page == EXCLUSIONS { "never tiled. one per line; regular expressions work" } else { IDLE }.into();
+                view.status = if view.page == EXCLUSIONS { "windows listed here are never tiled. one per line, regular expressions work" } else { IDLE }.into();
             }),
             (EV_PRIMARY, Some(field)) => self.change(field, 0),
             (EV_BACK, Some(field)) => self.change(field, -1),
@@ -949,7 +949,7 @@ impl ConfigWindow {
                 self.picked(argument as usize, hwnd);
             }
             (EV_RESET, _) => {
-                let question = wide("Put every setting and keybinding back to its default?");
+                let question = wide("Reset all settings and keybindings to their defaults?");
                 if unsafe { MessageBoxW(self.hwnd, question.as_ptr(), wide("tiler").as_ptr(), MB_OKCANCEL | MB_ICONQUESTION) } == IDOK {
                     self.draft = Settings::default();
                     self.show_lists();
@@ -976,7 +976,7 @@ impl ConfigWindow {
                 let is_direct_mode = self.draft.keybindings[action].1.as_ref().is_some_and(|b| b.is_direct_mode);
                 self.draft.keybindings[action].1 = Some(Keybinding { keys, is_direct_mode });
                 let conflicts = self.conflicts(action);
-                note = (!conflicts.is_empty()).then(|| format!("saved, but also assigned to: {}", conflicts.join(", ")));
+                note = (!conflicts.is_empty()).then(|| format!("saved, but these use the same keys: {}", conflicts.join(", ")));
             }
             Some(Field::Activation) => {
                 // Either side will do for a modifier.
@@ -984,7 +984,7 @@ impl ConfigWindow {
                 if settings::is_activation(&keys) {
                     self.draft.activation_hotkey = Some(keys);
                 } else {
-                    note = Some("not changed: it takes ctrl, alt, shift or win, and at most one other key".to_string());
+                    note = Some("not changed. use ctrl, alt, shift or win, plus at most one other key".to_string());
                 }
             }
             _ => return ConfigOutcome::Nothing,

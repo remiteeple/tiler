@@ -2,51 +2,37 @@
 
 A tiling window manager for Windows.
 
-tiler arranges your windows into tiles so that nothing overlaps and no space is wasted. It runs in
-the tray, is driven from the keyboard, and stays out of the way.
+tiler lays your windows out as tiles, side by side, so you don't have to resize and arrange them
+by hand. It sits in the system tray and you control it with the keyboard or the mouse.
 
-## Features
+## What it does
 
 - Five layouts: Automatic, Classic, Columns, Spiral, and Main window and stack.
-- Stack panels with a tab bar; drag tabs to reorder or move windows.
-- A separate layout for every virtual desktop, and tiling on every display.
-- Alt + drag moves windows.
-- Games and 3D programs are left untiled unless you tile them yourself.
-
-## Dragging
-
-Drag a tiled window by its title bar (or a panel by its tab bar) and an outline shows what a drop
-would do:
-
-| Drop it on | and it |
-| --- | --- |
-| the edge of a window | goes beside that window, on that side |
-| the middle of a window | trades places with it |
-| a stack of tabs, or a tab bar | joins the tabs |
-| a window, holding Shift | becomes a tab with it |
-| free space | leaves the tiling and floats |
-| a screen edge | takes that half or quarter of the screen (the top edge maximises) |
-
-A window that is not tiled moves freely. Hold Shift while dropping it on a tile to tile it there.
-- A settings window, plus `settings.json` for everything it does not show.
+- Tabs: stack several windows in one tile and switch between them on a tab bar.
+- Each virtual desktop gets its own layout, and every display is tiled.
+- Alt + drag moves a window from anywhere inside it.
+- Games and 3D apps are left floating unless you tile them yourself.
+- A settings window for the common options, and `settings.json` for the rest.
 - Themes: restyle the tab bars and outlines with CSS.
 
-## Build
+## Building
 
-Requires a [Rust toolchain](https://rustup.rs).
+You need a [Rust toolchain](https://rustup.rs).
 
 ```
 cargo build --release
 ```
 
-The result is `target\release\tiler.exe`, a single file with nothing to install. `cargo test`
-runs the tests.
+This gives you `target\release\tiler.exe`. It's one file and needs no installer. Run the tests
+with `cargo test`.
 
-## Use
+## Using it
 
-Start `tiler.exe`. Press the activation hotkey (Shift + Win by default), then a command key; a
-popup lists the commands. Both the hotkey and the command keys can be changed on the settings
-window's keys page. Click the tray icon for the settings, right-click it for the menu.
+Run `tiler.exe`. Press the hotkey (Shift + Win unless you change it), then a command key. A popup
+shows the commands you can use. You can change the hotkey and every command key on the keys page
+of the settings window.
+
+Click the tray icon to open the settings. Right-click it for the menu.
 
 ```
 tiler [-v] [--action NAME]
@@ -57,16 +43,32 @@ tiler [-v] [--action NAME]
 
 `tiler --help` lists the actions.
 
+## Dragging windows
+
+Drag a tiled window by its title bar, or a panel by its tab bar. An outline shows what will happen
+when you let go.
+
+| Drop it on | What happens |
+| --- | --- |
+| The edge of a window | It goes beside that window, on that side |
+| The middle of a window | The two swap places |
+| A tab stack or a tab bar | It joins the tabs |
+| A window, holding Shift | The two become tabs |
+| Empty space | It stops being tiled and floats |
+| A screen edge | It takes that half or quarter of the screen. The top edge maximises it |
+
+A floating window moves freely. To tile it, hold Shift and drop it on a tile.
+
 ## Files
 
-Everything lives in `%APPDATA%\tiler`:
+Everything is kept in `%APPDATA%\tiler`:
 
-| File | Purpose |
+| File | What it's for |
 | --- | --- |
-| `settings.json` | Settings and key bindings. Comments are accepted but lost when tiler saves the file. |
-| `themes\custom.css` | Optional theme for the overlay. |
-| `tiler.log` | The log, started afresh on every run. |
-| `administrator-mode` | An empty file with this name makes tiler restart elevated, which it needs in order to tile the windows of elevated programs. |
+| `settings.json` | Settings and key bindings. You can add comments, but they're removed when tiler saves the file. |
+| `themes\custom.css` | Optional theme for the tab bars and outlines. |
+| `tiler.log` | The log. It's cleared each time tiler starts. |
+| `administrator-mode` | Create an empty file with this name to make tiler restart as administrator. It needs that to tile windows of programs that run as administrator. |
 
 ## License
 

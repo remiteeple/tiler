@@ -224,7 +224,7 @@ impl ConfigWindow {
 /// (feeding `keys::key_event` / `keys::left_button_event`), delivers `Msg`s, calls `settle` after
 /// each batch and `shutdown` at the end.
 pub fn run<H: Handler>(make: impl FnOnce() -> H) {
-    eprintln!("tiler has no backend for this operating system yet (see src/platform/stub.rs).");
+    eprintln!("tiler doesn't support this operating system yet (see src/platform/stub.rs).");
 }
 
 pub fn set_timer(timer: Timer, interval: Option<u32>) {}

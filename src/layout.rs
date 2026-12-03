@@ -40,7 +40,7 @@ pub enum Grouping {
 }
 
 /// Every grouping with its settings.json name and its label in the settings window.
-pub const GROUPINGS: &[(Grouping, &str, &str)] = &[(Grouping::Panel, "Panel", "Side by side"), (Grouping::Stack, "Stack", "Tabbed")];
+pub const GROUPINGS: &[(Grouping, &str, &str)] = &[(Grouping::Panel, "Panel", "Side by side"), (Grouping::Stack, "Stack", "As tabs")];
 
 /// Where on a display a window is snapped to by dropping it at a screen edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -27,16 +27,16 @@ pub enum TilingError {
 impl TilingError {
     pub fn text(self) -> &'static str {
         match self {
-            TilingError::Failed => "The operation failed",
+            TilingError::Failed => "That didn't work",
             TilingError::MissingTarget => "No window is focused",
-            TilingError::InvalidTarget => "The target is invalid",
-            TilingError::MissingAdjacentWindow => "There is no window in that direction",
-            TilingError::CausesRecursiveNesting => "A panel cannot be moved into itself",
-            TilingError::ModifiesTopLevelPanel => "The top-level panel cannot be changed",
-            TilingError::NoValidPlacementExists => "The window cannot be resized to fit and now floats",
-            TilingError::TargetCannotFit => "The window does not fit there",
-            TilingError::PullsBeyondTopLevelPanel => "The window is already in the top-level panel",
-            TilingError::NestingInStackPanel => "Panels cannot be nested inside a stack panel",
+            TilingError::InvalidTarget => "That can't be done here",
+            TilingError::MissingAdjacentWindow => "There's no window in that direction",
+            TilingError::CausesRecursiveNesting => "A panel can't be moved into itself",
+            TilingError::ModifiesTopLevelPanel => "The top-level panel can't be changed",
+            TilingError::NoValidPlacementExists => "The window can't shrink enough to fit, so it's floating now",
+            TilingError::TargetCannotFit => "The window doesn't fit there",
+            TilingError::PullsBeyondTopLevelPanel => "The window is already at the top level",
+            TilingError::NestingInStackPanel => "A panel can't go inside a tab stack",
         }
     }
 }

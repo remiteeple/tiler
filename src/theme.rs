@@ -75,7 +75,7 @@ pub enum Corners {
 }
 
 /// Every choice of corners with its settings.json name and its label.
-pub const CORNERS: &[(Corners, &str, &str)] = &[(Corners::Window, "Window", "Like the window"), (Corners::Square, "Square", "Square"), (Corners::Round, "Round", "Rounded")];
+pub const CORNERS: &[(Corners, &str, &str)] = &[(Corners::Window, "Window", "Match the window"), (Corners::Square, "Square", "Square"), (Corners::Round, "Round", "Rounded")];
 
 /// Every look with its settings.json name and its label.
 pub const LOOKS: &[(Look, &str, &str)] = &[(Look::Terminal, "Terminal", "Terminal"), (Look::Windows, "Windows", "Windows 11")];

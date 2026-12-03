@@ -132,13 +132,13 @@ impl App {
         app.apply_settings();
         app.stay_alert();
         if app.settings.notify_virtual_desktop_service_incompatibility && !app.world.vd.can_switch() {
-            app.toast(headline("Virtual desktops cannot be switched on this system"), 2 * TOAST_MS);
+            app.toast(headline("Tiler can't switch virtual desktops on this version of Windows"), 2 * TOAST_MS);
         } else if app.settings.show_startup_window {
             let hotkey = app.settings.activation_hotkey.as_ref().map_or("the tray icon".to_string(), keys::keys_label);
             app.toast(headline(format!("Tiler is running. Press {hotkey}, then a command key.")), 2 * TOAST_MS);
         }
         if loaded.is_none() {
-            app.fail("settings.json is not valid JSON; using the defaults until it is fixed");
+            app.fail("settings.json has an error, so tiler is using the defaults until it's fixed");
         }
         app
     }
@@ -357,7 +357,7 @@ impl App {
                 self.apply_settings();
             }
             Some(_) => {}
-            None => self.fail("settings.json is not valid JSON; keeping the previous settings"),
+            None => self.fail("settings.json has an error, so tiler is keeping your previous settings"),
         }
     }
 
@@ -415,7 +415,7 @@ impl App {
         let active = self.services.first().is_some_and(|s| s.active);
         let items: [MenuItem; 10] = [
             Some((MENU_SETTINGS, "Settings...", false)),
-            Some((MENU_TOGGLE, "Tiling enabled", active)),
+            Some((MENU_TOGGLE, "Tiling on", active)),
             Some((MENU_RETILE, "Re-tile now", false)),
             None,
             Some((MENU_SETTINGS_FILE, "Open settings.json", false)),
@@ -442,7 +442,7 @@ impl App {
                 let rows = vec![
                     line(format!("tiler {}", env!("CARGO_PKG_VERSION"))),
                     line("a tiling window manager".into()),
-                    line("commercial license, see LICENSE".into()),
+                    line("commercial license - see the LICENSE file".into()),
                 ];
                 self.toast(rows, 4 * TOAST_MS);
             }
@@ -456,7 +456,7 @@ impl App {
     fn on_activated(&mut self) {
         self.command_pending = true;
         self.overlay_dirty = true;
-        let mut rows = headline("Waiting for a command key...");
+        let mut rows = headline("Press a command key...");
         let mut ms = keys::COMMAND_TIMEOUT.as_millis() as u32;
         if self.settings.show_context_hints {
             ms *= 3;
@@ -566,15 +566,15 @@ impl App {
         let Some(index) = self.services.iter().position(|s| s.owns(node)) else { return };
         let window = self.services[index].node_window(node);
         let mut items: Vec<MenuItem> = vec![
-            Some((MENU_PULL_UP, "Pull up", false)),
-            Some((MENU_HORIZONTAL, "Wrap in horizontal panel", false)),
-            Some((MENU_VERTICAL, "Wrap in vertical panel", false)),
-            Some((MENU_STACK, "Wrap in stack panel", false)),
+            Some((MENU_PULL_UP, "Move out of this panel", false)),
+            Some((MENU_HORIZONTAL, "Put in a side-by-side panel", false)),
+            Some((MENU_VERTICAL, "Put in a top-and-bottom panel", false)),
+            Some((MENU_STACK, "Put in a tab stack", false)),
             None,
             Some((MENU_CLOSE, "Close", false)),
         ];
         if window.is_some() {
-            items.extend([Some((MENU_FLOAT, "Float", false)), None, Some((MENU_IGNORE_PROCESS, "Never tile this process", false)), Some((MENU_IGNORE_CLASS, "Never tile this window class", false))]);
+            items.extend([Some((MENU_FLOAT, "Float this window", false)), None, Some((MENU_IGNORE_PROCESS, "Never tile this process", false)), Some((MENU_IGNORE_CLASS, "Never tile this window class", false))]);
         }
         let command = platform::popup_menu(&items);
         let (w, service) = (&mut self.world, &mut self.services[index]);
@@ -628,7 +628,7 @@ impl App {
         // Alt+Shift and friends switch the keyboard layout; that is not a mistyped command.
         let is_layout_switch = pressed.len() == 2 && pressed.contains(&keys::LALT);
         if !is_layout_switch {
-            self.fail(&format!("Nothing is assigned to {}", keys::keys_label(&pressed)));
+            self.fail(&format!("{} isn't assigned to anything", keys::keys_label(&pressed)));
         }
     }
 
