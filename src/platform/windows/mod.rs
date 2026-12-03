@@ -95,8 +95,10 @@ unsafe extern "system" fn win_event_proc(_: HWINEVENTHOOK, event: u32, hwnd: HWN
         EVENT_OBJECT_DESTROY => tracked().then_some(WindowEvent::Destroyed(id)),
         EVENT_SYSTEM_MOVESIZESTART => tracked().then_some(WindowEvent::MoveSizeStart(id)),
         EVENT_SYSTEM_MOVESIZEEND => tracked().then_some(WindowEvent::MoveSizeEnd(id)),
-        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED
-        | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_STATECHANGE => (tracked() || top_level()).then_some(WindowEvent::Changed(id)),
+        EVENT_OBJECT_CLOAKED | EVENT_OBJECT_UNCLOAKED => (tracked() || top_level()).then_some(WindowEvent::Cloaked(id)),
+        EVENT_OBJECT_CREATE | EVENT_OBJECT_SHOW | EVENT_OBJECT_HIDE | EVENT_SYSTEM_MINIMIZESTART | EVENT_SYSTEM_MINIMIZEEND | EVENT_OBJECT_STATECHANGE => {
+            (tracked() || top_level()).then_some(WindowEvent::Changed(id))
+        }
         _ => None,
     };
     if let Some(event) = translated {
@@ -348,6 +350,8 @@ pub fn is_already_running() -> bool {
 pub fn send_action(action: &str) -> bool {
     let running = running_instance();
     let data = COPYDATASTRUCT { dwData: 0, cbData: action.len() as u32, lpData: action.as_ptr() as *mut _ };
+    // The user started us, so we may come to the front; the instance that acts for us may have to.
+    unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     !running.is_null() && unsafe { SendMessageW(running, WM_COPYDATA, 0, &data as *const _ as LPARAM) } != 0
 }
 
@@ -377,6 +381,8 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
             return;
         }
         MAIN.store(hwnd as isize, Ordering::Relaxed);
+        // `--action` comes from programs without administrator rights, also when we have them.
+        ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, null_mut());
 
         // Leave the system as we found it, even when we crash.
         let default_hook = std::panic::take_hook();
@@ -425,6 +431,8 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
         handler.shutdown();
         tray_icon(NIM_DELETE, None);
         restore_snap();
+        // Before `main` can start us again: the new instance must not find this one.
+        DestroyWindow(hwnd);
     }
 }
 

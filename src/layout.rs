@@ -283,6 +283,29 @@ mod tests {
         Hints::for_display(policy, Rect::new(0, 0, width, height), scaling)
     }
 
+    /// On any display, wherever it is and however it is scaled: every area lies within the work
+    /// area, the halves and the quarters meet with nothing between them, nothing outside the display
+    /// is at one of its edges, and the hints are ones a layout can be made from.
+    #[test]
+    fn areas_and_hints_suit_any_display() {
+        crate::prop::check(3000, |rng| {
+            let work = Rect::offset_and_size(rng.range(-5000, 5000), rng.range(-5000, 5000), rng.range(1, 8000), rng.range(1, 5000));
+            for area in [Area::Full, Area::Left, Area::Right, Area::Middle, Area::TopLeft, Area::TopRight, Area::BottomLeft, Area::BottomRight] {
+                let r = area.of(work);
+                assert!(work.left <= r.left && r.left <= r.right && r.right <= work.right && work.top <= r.top && r.top <= r.bottom && r.bottom <= work.bottom, "{area:?} of {work:?} is {r:?}");
+            }
+            let of = |area: Area| area.of(work);
+            assert_eq!((work.left, of(Area::Left).right, work.right), (of(Area::Left).left, of(Area::Right).left, of(Area::Right).right));
+            assert_eq!((of(Area::TopLeft).right, of(Area::TopLeft).bottom, of(Area::TopRight).bottom), (of(Area::TopRight).left, of(Area::BottomLeft).top, of(Area::BottomRight).top));
+            let cursor = Point::new(rng.range(-6000, 14000), rng.range(-6000, 11000));
+            assert!(work.contains(cursor) || Area::at_edge(cursor, work, work, 16).is_none());
+            let policy = POLICIES[rng.below(POLICIES.len())].0;
+            let hints = Hints::for_display(policy, work, [0.0, 1.0, 1.25, 1.5, 2.0, 3.5][rng.below(6)]);
+            assert!(hints.policy != Policy::Auto && hints.max_main >= 1 && hints.max_cross >= 1 && hints.min_tile.x > 0 && hints.min_tile.y > 0, "{hints:?}");
+            assert!((0.5..=0.6).contains(&hints.master_ratio), "{hints:?}");
+        });
+    }
+
     #[test]
     fn hints_follow_resolution_and_aspect() {
         let full_hd = hints(Policy::Auto, 1920, 1080, 1.0);

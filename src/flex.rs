@@ -62,10 +62,6 @@ impl Flex {
     pub fn min_width(&self) -> f64 {
         self.items.iter().map(|x| x.min).sum()
     }
-    #[cfg(test)]
-    pub fn max_width(&self) -> f64 {
-        self.items.iter().map(|x| x.max).sum()
-    }
     pub fn unused_width(&self) -> f64 {
         self.container - self.used_width()
     }
@@ -101,19 +97,6 @@ impl Flex {
     pub fn remove_item(&mut self, index: usize) {
         let item = self.items.remove(index);
         self.apply_deltas(item.width, None);
-    }
-
-    #[cfg(test)]
-    pub fn update_constraints(&mut self, index: usize, min: f64, max: f64) -> Result<(), Unsatisfiable> {
-        self.transaction(|s| {
-            let closest = clamp(s.items[index].width, min, max);
-            s.items[index].min = min;
-            s.items[index].max = max;
-            if s.items[index].width != closest {
-                s.resize_item_unsafe(index, closest, Grow::Both, false)?;
-            }
-            Ok(())
-        })
     }
 
     pub fn update_all_constraints(&mut self, new: &[(f64, f64)]) -> Result<(), Unsatisfiable> {
@@ -238,7 +221,6 @@ impl Flex {
         }
         let c = self.container;
         let grow = gte(total_delta, 0.0);
-        let shrink = lte(total_delta, 0.0);
         // Values and boundaries as fractions of the container width
         let mut cons: Vec<(f64, f64)> = self
             .items
@@ -247,14 +229,9 @@ impl Flex {
             .collect();
         let no_mask = vec![false; cons.len()];
         let required = calculate_deltas(&mut cons, total_delta / c, mask.unwrap_or(&no_mask));
-        for (item, (value, boundary)) in self.items.iter_mut().zip(cons) {
+        // The widths only: a maximum cut down to this container would hold the item back in a wider one.
+        for (item, (value, _)) in self.items.iter_mut().zip(cons) {
             item.width = value * c;
-            if shrink {
-                item.min = boundary * c;
-            }
-            if grow {
-                item.max = boundary * c;
-            }
         }
         required
     }
@@ -301,12 +278,62 @@ mod tests {
         f
     }
 
+    /// Whatever is done to a solver, every item stays within its limits and together they never take
+    /// more than the container has; what fails changes nothing; and only the operations that are
+    /// given limits change limits.
+    #[test]
+    fn any_sequence_of_operations_keeps_the_items_within_their_limits() {
+        crate::prop::check(3000, |rng| {
+            let mut f = Flex::default();
+            f.set_container_width(rng.range(100, 4000) as f64).unwrap();
+            for step in 0..30 {
+                let (before, n) = (f.items.clone(), f.items.len());
+                let mut limits: Vec<(f64, f64)> = before.iter().map(|item| (item.min, item.max)).collect();
+                let result = match rng.below(6) {
+                    0 | 1 => {
+                        let (index, min) = (rng.below(n + 1), rng.range(0, 400) as f64);
+                        let max = min + rng.range(1, 40000) as f64;
+                        limits.insert(index, (min, max));
+                        f.insert_item(index, min, max)
+                    }
+                    2 if n > 0 => {
+                        let index = rng.below(n);
+                        limits.remove(index);
+                        f.remove_item(index);
+                        Ok(())
+                    }
+                    3 if n > 0 => {
+                        let index = rng.below(n);
+                        let item = f.items[index];
+                        let width = item.min + rng.range(0, 1000) as f64 / 1000.0 * (item.max.min(f.container) - item.min);
+                        let direction = [Grow::Both, Grow::TowardsStart, Grow::TowardsEnd][rng.below(3)];
+                        f.resize_item(index, width, direction, rng.flip())
+                    }
+                    4 => f.set_container_width(rng.range(1, 4000) as f64),
+                    5 if n > 0 => {
+                        limits = limits.iter().map(|&(_, max)| ((rng.range(0, 400) as f64).min(max), max)).collect();
+                        f.update_all_constraints(&limits)
+                    }
+                    _ => Ok(()),
+                };
+                if result.is_err() {
+                    assert_eq!(before, f.items, "step {step} failed and changed something");
+                    continue;
+                }
+                assert!(lte(f.used_width(), f.container), "step {step}: {} used of {}", f.used_width(), f.container);
+                for (item, limit) in f.items.iter().zip(limits) {
+                    assert!(gte(item.width, item.min) && lte(item.width, item.max), "step {step}: {item:?} is outside its limits");
+                    assert!(eq(item.min, limit.0) && eq(item.max, limit.1), "step {step}: the limits {limit:?} became {item:?}");
+                }
+            }
+        });
+    }
+
     #[test]
     fn creation_and_empty_resize() {
         let mut f = Flex::default();
         assert_eq!(f.container_width(), 1.0);
         near(0.0, f.min_width());
-        near(0.0, f.max_width());
         near(0.0, f.used_width());
         f.set_container_width(100.0).unwrap();
         assert_eq!(f.container_width(), 100.0);
@@ -319,7 +346,6 @@ mod tests {
         f.set_container_width(100.0).unwrap();
         f.insert_item(0, 0.0, 100.0).unwrap();
         near(0.0, f.min_width());
-        near(100.0, f.max_width());
         near(100.0, f.used_width());
     }
 
@@ -332,7 +358,6 @@ mod tests {
         near(50.0, f.items()[0].width);
         near(50.0, f.items()[1].width);
         near(0.0, f.min_width());
-        near(200.0, f.max_width());
         near(100.0, f.used_width());
     }
 
@@ -340,7 +365,6 @@ mod tests {
     fn two_equal_items() {
         let f = two((0.0, 100.0), (50.0, 100.0));
         near(50.0, f.min_width());
-        near(200.0, f.max_width());
         near(100.0, f.used_width());
         near(50.0, f.items()[0].width);
         near(50.0, f.items()[1].width);
@@ -350,7 +374,6 @@ mod tests {
     fn shrink_to_fit() {
         let mut f = two((0.0, 100.0), (0.0, 100.0));
         f.insert_item(0, 0.0, 100.0).unwrap();
-        near(300.0, f.max_width());
         near(100.0, f.used_width());
         for i in 0..3 {
             near(33.3, f.items()[i].width);
@@ -361,7 +384,6 @@ mod tests {
     fn underfull() {
         let mut f = two((0.0, 20.0), (0.0, 20.0));
         f.insert_item(0, 0.0, 20.0).unwrap();
-        near(60.0, f.max_width());
         near(60.0, f.used_width());
         for i in 0..3 {
             near(20.0, f.items()[i].width);
@@ -372,40 +394,10 @@ mod tests {
     fn underfull_then_overfull() {
         let f = overfull();
         near(90.0, f.min_width());
-        near(10040.0, f.max_width());
         near(100.0, f.used_width());
         near(90.0, f.items()[0].width);
         near(5.0, f.items()[1].width);
         near(5.0, f.items()[2].width);
-    }
-
-    #[test]
-    fn constraint_updates() {
-        let mut f = overfull();
-        f.update_constraints(0, 10.0, 100.0).unwrap();
-        near(90.0, f.items()[0].width); // idempotent
-
-        let mut f = overfull();
-        f.update_constraints(0, 10.0, 50.0).unwrap();
-        near(50.0, f.items()[0].width); // shrink
-
-        let mut f = overfull();
-        f.update_constraints(0, 95.0, 100.0).unwrap();
-        near(95.0, f.items()[0].width); // grow
-
-        let mut f = overfull();
-        f.update_constraints(1, 8.0, 20.0).unwrap();
-        near(8.0, f.items()[1].width); // raise min
-        near(2.0, f.items()[2].width);
-
-        let mut f = overfull();
-        f.update_constraints(1, 0.0, 3.0).unwrap();
-        near(3.0, f.items()[1].width); // reduce max
-
-        let mut f = overfull();
-        f.update_constraints(0, 90.0, 10000.0).unwrap();
-        f.update_constraints(0, 90.0, 10000.0).unwrap();
-        near(90.0, f.items()[0].width);
     }
 
     #[test]

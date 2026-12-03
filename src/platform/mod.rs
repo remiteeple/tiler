@@ -51,6 +51,8 @@ pub struct Display {
 pub enum WindowEvent {
     /// Created, shown, hidden, minimised, restored or otherwise different: look again.
     Changed(WindowId),
+    /// Hidden or brought back by a switch of desktops: the window itself is as it was.
+    Cloaked(WindowId),
     Destroyed(WindowId),
     Moved(WindowId),
     /// A tracked window's title changed.
