@@ -221,4 +221,5 @@ later, with notes made from the commits since the last one. If the tag and the v
 
 ## License
 
-tiler is commercial software. See [LICENSE](LICENSE).
+tiler is open source under the [MIT License](LICENSE). You can use it, change it and share it,
+provided the copyright notice and the license text stay with every copy.

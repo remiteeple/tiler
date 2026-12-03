@@ -3,7 +3,7 @@ name = "tiler"
 version = "0.1.0"
 edition = "2021"
 description = "A tiling window manager"
-license-file = "LICENSE"
+license = "MIT"
 
 [dependencies]
 regex-lite = "0.1"
