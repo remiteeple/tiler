@@ -167,7 +167,7 @@ impl Default for Settings {
             show_context_hints: true,
             multi_monitor_support: true,
             sound_on_failure: true,
-            segmentations: vec![Segments::new(3, 1, Wide::None, 50), Segments::new(3, 1, Wide::Center, 50), Segments::new(2, 1, Wide::Left, 60), Segments::new(3, 2, Wide::None, 50)],
+            segmentations: vec![Segments::grid(3, 1, Wide::None, 50), Segments::grid(3, 1, Wide::Center, 50), Segments::grid(2, 1, Wide::Left, 60), Segments::grid(3, 2, Wide::None, 50)],
             segmentation: 0,
         }
     }
@@ -262,7 +262,14 @@ impl Settings {
             let number = |of: &Value, name: &str, usual: i32| of.get(name).and_then(Value::as_i64).map_or(usual, |n| n.clamp(0, 100) as i32);
             // (However the middle is spelled.)
             let wide = |of: &Value| of.get("Wide").and_then(Value::as_str).and_then(|name| WIDE.iter().find(|wide| wide.1.eq_ignore_ascii_case(if name.eq_ignore_ascii_case("centre") { "center" } else { name }))).map_or(Wide::None, |wide| wide.0);
-            s.segmentations = list.iter().filter(|of| of.is_object()).take(MOST_SEGMENTATIONS).map(|of| Segments::new(number(of, "Columns", 3), number(of, "Rows", 1), wide(of), number(of, "Share", 50))).collect();
+            let weights = |of: Option<&Value>| of.and_then(Value::as_array).map_or(Vec::new(), |list| list.iter().filter_map(Value::as_i64).collect());
+            let segments = |of: &Value| match of.get("Columns") {
+                // Each column with its width and the heights of its rows, all of them weights.
+                Some(Value::Array(columns)) => Segments::of(&columns.iter().map(|column| (column.get("Width").and_then(Value::as_i64).unwrap_or(1), weights(column.get("Rows")))).collect::<Vec<_>>()),
+                // Or, in short, a grid: so many columns and rows, and one column wider if that is wanted.
+                _ => Segments::grid(number(of, "Columns", 3), number(of, "Rows", 1), wide(of), number(of, "Share", 50)),
+            };
+            s.segmentations = list.iter().filter(|of| of.is_object()).take(MOST_SEGMENTATIONS).map(segments).collect();
         }
         let in_use = get("Segmentation").and_then(Value::as_i64).unwrap_or(s.segmentation as i64);
         s.segmentation = in_use.clamp(0, s.segmentations.len() as i64) as i32;
@@ -302,7 +309,7 @@ impl Settings {
             set(name, Value::from(format!("#{:06X}FF", *field(&mut copy))));
         }
         set("Segmentation", Value::from(self.segmentation));
-        let segments = |s: &Segments| serde_json::json!({ "Columns": s.columns, "Rows": s.rows, "Wide": WIDE.iter().find(|wide| wide.0 == s.wide).map_or("None", |wide| wide.1), "Share": s.share });
+        let segments = |s: &Segments| serde_json::json!({ "Columns": s.columns().iter().map(|column| serde_json::json!({ "Width": column.width, "Rows": column.rows() })).collect::<Vec<Value>>() });
         set("Segmentations", Value::from(self.segmentations.iter().map(segments).collect::<Vec<Value>>()));
         set("ProcessIgnoreList", Value::from(self.process_ignore_list.clone()));
         set("ClassIgnoreList", Value::from(self.class_ignore_list.clone()));
@@ -550,7 +557,7 @@ mod tests {
             s.process_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
             s.class_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
             s.activation_hotkey = [None, Some(BTreeSet::from([LCTRL, 0x20])), Some(BTreeSet::from([LALT, LSHIFT, LWIN]))][rng.below(3)].clone();
-            s.segmentations = (0..rng.below(5)).map(|_| Segments::new(rng.range(1, 6), rng.range(1, 4), WIDE[rng.below(4)].0, rng.range(20, 80))).collect();
+            s.segmentations = (0..rng.below(5)).map(|_| Segments::of(&(0..rng.range(1, 6)).map(|_| (rng.range(1, 2000) as i64, (0..rng.range(1, 4)).map(|_| rng.range(1, 2000) as i64).collect())).collect::<Vec<_>>())).collect();
             s.segmentation = rng.range(0, s.segmentations.len() as i32);
             for (_, binding) in &mut s.keybindings {
                 *binding = (rng.below(4) > 0).then(|| Keybinding { keys: (0..rng.range(1, 3)).map(|_| rng.range(1, 254) as Key).collect(), is_direct_mode: rng.flip() });
@@ -636,9 +643,11 @@ mod tests {
 
     #[test]
     fn segmentations_are_read_whatever_they_hold() {
-        let s = Settings::parse(r#"{ "Segmentation": 9, "Segmentations": [{ "Columns": 99, "Wide": "centre" }, 7, { "Rows": 3, "Wide": "Right", "Share": 5 }] }"#).unwrap();
-        assert_eq!(vec![Segments::new(6, 1, Wide::Center, 50), Segments::new(3, 3, Wide::Right, 20)], s.segmentations);
-        assert_eq!((2, Some(s.segmentations[1])), (s.segmentation, s.segments()));
+        // A grid in short, as the first files had it, and columns one by one.
+        let s = Settings::parse(r#"{ "Segmentation": 9, "Segmentations": [{ "Columns": 99, "Wide": "centre" }, 7, { "Rows": 3, "Wide": "Right", "Share": 5 },
+            { "Columns": [{ "Width": 3, "Rows": [1, "x", 2] }, {}, { "Width": -4, "Rows": [5, 5, 5, 5, 5, 5] }] }] }"#).unwrap();
+        assert_eq!(vec![Segments::grid(6, 1, Wide::Center, 50), Segments::grid(3, 3, Wide::Right, 20), Segments::of(&[(3, vec![1, 2]), (1, vec![1]), (1, vec![5, 5, 5, 5])])], s.segmentations);
+        assert_eq!((3, Some(s.segmentations[2])), (s.segmentation, s.segments()));
         assert_eq!(None, Settings::default().segments());
     }
 

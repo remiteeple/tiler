@@ -249,7 +249,14 @@ pub fn refresh_icon() {
     let old = [0, 1, 2].map(|which| ICONS[which].swap(0, Ordering::Relaxed));
     tray_icon(NIM_MODIFY, None);
     unsafe {
-        let settings = FindWindowW(wide(config::CLASS_NAME).as_ptr(), null());
+        // Our own settings window, not that of another tiler (one that is being tested beside it).
+        let mut settings = null_mut();
+        loop {
+            settings = FindWindowExW(null_mut(), settings, wide(config::CLASS_NAME).as_ptr(), null());
+            if settings.is_null() || window::is_own(settings as isize) {
+                break;
+            }
+        }
         if !settings.is_null() {
             set_window_icon(settings);
         }

@@ -1086,7 +1086,7 @@ mod tests {
     #[test]
     #[ignore = "opens windows on the live desktop"]
     fn live_editing_and_sharing() {
-        use super::super::config::{EV_BACK, EV_EDIT, EV_NAV, EV_ON, EV_PRIMARY, EV_RESET, LAYOUTS_PAGE, SEGMENTS, SHARING, THEME};
+        use super::super::config::{EV_BACK, EV_EDIT, EV_NAV, EV_ON, EV_PRIMARY, EV_RESET, EV_SEGMENTS, LAYOUTS_PAGE, SEGMENTS, SHARING, THEME};
         unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mut config = ConfigWindow::open(&Settings::default(), 1.0);
         let show = |config: &mut ConfigWindow, name: &str| {
@@ -1150,18 +1150,52 @@ mod tests {
         type_in(&config, "<layout>\r\n  <place when=\"tiles below 2\" new=\"tile\" main=\"70%\"/>\r\n  <place into=\"last\"/>\r\n</layout>");
         assert!(matches!(config.on_event(EV_EDIT, 0), ConfigOutcome::Saved { close: false, .. }));
 
-        // Segmentation: a way to split the display up is chosen and given its shape with the arrows;
-        // one more is made like it, and taken off the list again, which asks first.
+        // Segmentation: a way to split the display up is chosen, and shaped in the picture of it.
         config.on_event(EV_NAV, SEGMENTS as u32);
         show(&mut config, "tiler-segmentation-none.bmp");
         let in_use = config.row_of("split the display up");
         let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_ON, in_use) else { panic!("not applied") };
         assert_eq!(Some("3 columns".to_string()), settings.segments().map(|segments| segments.label()));
-        let (rows, wider) = (config.row_of("rows in a column"), config.row_of("wider column"));
-        config.on_event(EV_ON, rows);
-        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_BACK, wider) else { panic!("not applied") };
-        assert_eq!(Some("3 columns, 2 rows, wide right".to_string()), settings.segments().map(|segments| segments.label()));
+        // The place that takes the first window is the chosen one until another is clicked.
         show(&mut config, "tiler-segmentation.bmp");
+        assert_eq!("1 of 3", config.value_of("place"));
+        // What the mouse does in the picture reaches the application as one event, when it lets go.
+        let mouse = |config: &mut ConfigWindow, moves: &[(u32, LPARAM)]| {
+            moves.iter().for_each(|&(message, at)| _ = unsafe { SendMessageW(config.hwnd, message, 0, at) });
+            assert!(take_ui_events().iter().any(|event| matches!(event, UiEvent::Config(EV_SEGMENTS, 0))));
+            let outcome = config.on_event(EV_SEGMENTS, 0);
+            config.animate(false);
+            pump();
+            outcome
+        };
+        let first = config.spot(0, Some(0));
+        assert!(matches!(mouse(&mut config, &[(WM_LBUTTONDOWN, first), (WM_LBUTTONUP, first)]), ConfigOutcome::Nothing));
+        assert_eq!("2 of 3", config.value_of("place"));
+        // The line after the first column is dragged to the right: the column is wider, the next narrower.
+        let line = config.spot(0, None);
+        let ConfigOutcome::Saved { settings, .. } = mouse(&mut config, &[(WM_LBUTTONDOWN, line), (WM_MOUSEMOVE, line + 60), (WM_LBUTTONUP, line + 60)]) else { panic!("not applied") };
+        let split = settings.segments().unwrap();
+        assert!(split.share(0, None) > 40 && split.share(1, None) < 27 && split.share(2, None) == 33, "{split:?}");
+        // The arrows of a row do the same a hundredth at a time, and a place is added below the chosen one.
+        let (share, below) = (config.row_of("its column's share of the display"), config.row_of("a place after it in its column"));
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_BACK, share) else { panic!("not applied") };
+        assert_eq!(split.share(0, None) - 1, settings.segments().unwrap().share(0, None));
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, below) else { panic!("not applied") };
+        assert_eq!("3 columns, 4 places, wide left", settings.segments().unwrap().label());
+        show(&mut config, "tiler-segmentation-shaped.bmp");
+        // Carried onto a place of another column, a place takes its column there, and the other comes here.
+        let (from, onto) = (config.spot(0, Some(1)), config.spot(2, Some(0)));
+        unsafe { (SendMessageW(config.hwnd, WM_LBUTTONDOWN, 0, from), SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, onto)) };
+        pump();
+        snapshot(config.hwnd, "tiler-segmentation-carried.bmp");
+        let ConfigOutcome::Saved { settings, .. } = mouse(&mut config, &[(WM_LBUTTONUP, onto)]) else { panic!("not applied") };
+        assert_eq!((33, 2, "3 columns, 4 places, wide right"), (settings.segments().unwrap().share(0, None), settings.segments().unwrap().columns()[2].rows().len(), settings.segments().unwrap().label().as_str()));
+        // Taken away again, and the columns made alike: three columns as before.
+        let (remove, even) = (config.row_of("remove this place"), config.row_of("every place the same size"));
+        config.on_event(EV_PRIMARY, remove);
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, even) else { panic!("not applied") };
+        assert_eq!(Some("3 columns".to_string()), settings.segments().map(|segments| segments.label()));
+        // One more way is made like it, and taken off the list again, which asks first.
         let another = config.row_of("another way to split it up");
         let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, another) else { panic!("not applied") };
         assert_eq!((5, 5), (settings.segmentations.len(), settings.segmentation));
