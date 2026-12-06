@@ -264,6 +264,25 @@ impl World {
         }
     }
 
+    /// Moves restored windows all at once (see `win::set_positions`), without animation; unresizable
+    /// windows keep their size. Unlike `set_position` it reports nothing: it is only what tiler meant, and
+    /// a window that will not have it says so by moving.
+    pub fn set_positions(&mut self, moves: Vec<(WindowId, Rect)>) {
+        let mut placed = Vec::with_capacity(moves.len());
+        for (hwnd, mut target) in moves {
+            let Some(w) = self.windows.get_mut(&hwnd).filter(|w| w.state == WinState::Restored) else { continue };
+            if !win::can_resize(hwnd) {
+                target = Rect::offset_and_size(target.left, target.top, w.position.width(), w.position.height());
+            }
+            self.animations.remove(&hwnd);
+            w.position = target;
+            placed.push((hwnd, target));
+        }
+        if !placed.is_empty() {
+            win::set_positions(&placed);
+        }
+    }
+
     pub fn is_animating(&self) -> bool {
         !self.animations.is_empty()
     }
@@ -316,6 +335,7 @@ mod tests {
 
     /// `cargo test -- --ignored --nocapture live` prints what the tiler sees. Moves nothing.
     #[test]
+    #[cfg(windows)]
     #[ignore = "inspects the live desktop"]
     fn live_desktop_snapshot() {
         unsafe { windows_sys::Win32::System::Com::CoInitializeEx(std::ptr::null(), 0) };
@@ -327,7 +347,7 @@ mod tests {
         // What the tiler then asks about every window, at the latest when it next lays them out.
         let windows: Vec<WindowId> = world.windows.keys().copied().collect();
         println!("class, corner radius, game: {:?}", windows.iter().map(|&h| (win::class_name(h), win::corner_radius(h), win::is_game(h))).collect::<Vec<_>>());
-        let facts = |world: &World| windows.iter().for_each(|&h| _ = (win::can_resize(h), world.vd.is_pinned(h), win::min_size(h), win::frame_margins(h), win::title(h)));
+        let facts = |world: &World| windows.iter().for_each(|&h| _ = (win::can_resize(h), world.vd.is_pinned(h), win::min_size(h), win::frame_margins(h)));
         let start = Instant::now();
         (0..20).for_each(|_| {
             world.refresh();
@@ -337,7 +357,6 @@ mod tests {
         for (name, fact) in [
             ("pinned", (|w: &World, h| _ = w.vd.is_pinned(h)) as fn(&World, WindowId)),
             ("margins", |_, h| _ = win::frame_margins(h)),
-            ("title", |_, h| _ = win::title(h)),
             ("size limits", |_, h| _ = win::min_size(h)),
         ] {
             let mut total = std::time::Duration::ZERO;

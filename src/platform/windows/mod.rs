@@ -56,11 +56,11 @@ thread_local! {
 pub(super) fn post(msg: Msg) -> bool {
     QUEUE.with_borrow_mut(|q| {
         // These say "look again", and one of each is enough however many arrive: system changes come in
-        // bursts, timers keep firing while a menu or a dialog of ours holds up the loop, a dragged window
-        // reports every move of the mouse and titles change in flurries.
+        // bursts, timers keep firing while a menu or a dialog of ours holds up the loop, and a dragged
+        // window reports every move of the mouse.
         let waiting = match &msg {
             Msg::SystemChanged | Msg::Tick | Msg::Frame => q.iter().any(|queued| std::mem::discriminant(queued) == std::mem::discriminant(&msg)),
-            Msg::Window(event @ (WindowEvent::Moved(_) | WindowEvent::Renamed)) => q.iter().any(|queued| matches!(queued, Msg::Window(other) if other == event)),
+            Msg::Window(event @ WindowEvent::Moved(_)) => q.iter().any(|queued| matches!(queued, Msg::Window(other) if other == event)),
             _ => false,
         };
         if !waiting {
@@ -88,10 +88,6 @@ unsafe extern "system" fn win_event_proc(_: HWINEVENTHOOK, event: u32, hwnd: HWN
         EVENT_SYSTEM_FOREGROUND => Some(WindowEvent::Foreground),
         EVENT_SYSTEM_DESKTOPSWITCH => Some(WindowEvent::DesktopSwitched),
         EVENT_OBJECT_LOCATIONCHANGE => tracked().then_some(WindowEvent::Moved(id)),
-        EVENT_OBJECT_NAMECHANGE => tracked().then(|| {
-            window::retitled(id);
-            WindowEvent::Renamed
-        }),
         EVENT_OBJECT_DESTROY => tracked().then_some(WindowEvent::Destroyed(id)),
         EVENT_SYSTEM_MOVESIZESTART => tracked().then_some(WindowEvent::MoveSizeStart(id)),
         EVENT_SYSTEM_MOVESIZEEND => tracked().then_some(WindowEvent::MoveSizeEnd(id)),
@@ -127,7 +123,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED | WM_DPICHANGED => Msg::SystemChanged,
         // Explorer started again: it has forgotten our tray icon.
         _ if msg != WM_NULL && msg == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            tray_icon(NIM_ADD, Some("Tiler"));
+            tray_icon(NIM_ADD, Some("tiler"));
             Msg::ShellRestarted
         }
         WM_COPYDATA => {
@@ -219,13 +215,14 @@ fn restore_snap() {
 }
 
 /// The icon is drawn in code, in the accent colour: large and small for the taskbar and the
-/// notification area, which may be light, and small for the title bar of our windows, which is dark.
+/// notification area, which may be light, and small for the title bar of our windows, which is in
+/// the palette's background (see `ink::set`).
 static ICONS: [AtomicIsize; 3] = [AtomicIsize::new(0), AtomicIsize::new(0), AtomicIsize::new(0)];
 
 fn icon(which: usize) -> HICON {
     if ICONS[which].load(Ordering::Relaxed) == 0 {
         let accent = crate::theme::ink::accent();
-        let on_taskbar = if window::is_taskbar_light() { crate::theme::ink::on_light(accent) } else { accent };
+        let on_taskbar = if window::is_taskbar_light() { crate::theme::ink::on_light(accent) } else { crate::theme::ink::legible(accent) };
         let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
         let (size, color) = [(32, on_taskbar), (small, on_taskbar), (small, accent)][which];
         ICONS[which].store(overlay::logo(size, color) as isize, Ordering::Relaxed);
@@ -267,7 +264,7 @@ pub fn refresh_icon() {
     }
 }
 
-/// Asks for dark context menus (the tray and tab menus), to go with the rest. There is no documented
+/// Asks for a dark context menu (the tray's), to go with the rest. There is no documented
 /// way: uxtheme exports this by ordinal only, as it has since Windows 10 1903. Without it the menus
 /// simply stay as the system draws them.
 unsafe fn dark_menus() {
@@ -304,20 +301,25 @@ pub fn set_tray_tooltip(tooltip: &str) {
     tray_icon(NIM_MODIFY, Some(tooltip));
 }
 
-/// Shows a popup menu at the cursor and returns the chosen id (0 for none).
+/// Shows a pop-up menu at the cursor and returns the chosen id (0 for none).
 pub fn popup_menu(items: &[MenuItem]) -> usize {
+    let mut pt = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut pt) };
+    menu(main_window(), items, pt)
+}
+
+/// Shows a pop-up menu of `owner`'s at `at` (on the screen) and returns the chosen id (0 for none).
+pub(super) fn menu(owner: HWND, items: &[MenuItem], at: POINT) -> usize {
     unsafe {
         let menu = CreatePopupMenu();
         for item in items {
             match item {
-                Some((id, label, checked)) => AppendMenuW(menu, MF_STRING | if *checked { MF_CHECKED } else { 0 }, *id, wide(label).as_ptr()),
+                Some((id, label, checked, enabled)) => AppendMenuW(menu, MF_STRING | if *checked { MF_CHECKED } else { 0 } | if *enabled { 0 } else { MF_GRAYED }, *id, wide(label).as_ptr()),
                 None => AppendMenuW(menu, MF_SEPARATOR, 0, null()),
             };
         }
-        let mut pt = POINT { x: 0, y: 0 };
-        GetCursorPos(&mut pt);
-        SetForegroundWindow(main_window()); // or the menu would not close when clicking elsewhere
-        let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, pt.x, pt.y, 0, main_window(), null());
+        SetForegroundWindow(owner); // or the menu would not close when clicking elsewhere
+        let command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, 0, owner, null());
         DestroyMenu(menu);
         command as usize
     }
@@ -404,12 +406,14 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             restore_snap();
+            window::unsquare_all();
             tray_icon(NIM_DELETE, None);
             ClipCursor(null()); // a resize drag may have confined the cursor
             crate::info!("PANIC: {info}");
             default_hook(info);
         }));
         disable_snap();
+        window::unsquare_all(); // corners an earlier run had no chance to give back
         dark_menus();
 
         let mut handler = make();
@@ -422,18 +426,22 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
             (EVENT_SYSTEM_DESKTOPSWITCH, EVENT_SYSTEM_DESKTOPSWITCH),
             (EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE),
-            (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_NAMECHANGE),
+            (EVENT_OBJECT_STATECHANGE, EVENT_OBJECT_LOCATIONCHANGE),
             (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ];
         for (first, last) in ranges {
             SetWinEventHook(first, last, null_mut(), Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         }
         input::start();
-        tray_icon(NIM_ADD, Some("Tiler"));
+        tray_icon(NIM_ADD, Some("tiler"));
         handler.settle();
 
         let mut msg: MSG = std::mem::zeroed();
         'running: while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Esc in a text box of the settings window is meant for the window: out of the editor, or closed.
+            if msg.message == WM_KEYDOWN && msg.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE as WPARAM && GetWindowLongW(msg.hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+                msg.hwnd = GetParent(msg.hwnd);
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
             while let Some(queued) = QUEUE.with_borrow_mut(|q| q.pop_front()) {
@@ -447,6 +455,7 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
         handler.shutdown();
         tray_icon(NIM_DELETE, None);
         restore_snap();
+        window::unsquare_all();
         // Before `main` can start us again: the new instance must not find this one.
         DestroyWindow(hwnd);
     }

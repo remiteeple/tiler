@@ -1,19 +1,19 @@
 //! The application: glues the observed world, the per-display tiling services, input and the
 //! overlay together. Portable; everything OS-specific sits behind `crate::platform`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::geom::{Point, Rect};
 use crate::keys::{self, Action, HookEvent, Key};
 use crate::layout;
-use crate::platform::{self, window as win, ConfigWindow, Display, Handler, Msg, Overlay, Timer, WinState, WindowEvent};
+use crate::platform::{self, window as win, ConfigWindow, Display, Handler, Msg, Overlay, Timer, WinState};
 use crate::service::Service;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Keybinding, Settings};
 use crate::theme::{self, ink, Theme};
-use crate::tree::{Direction, NodeId, Orientation, WindowId};
-use crate::ui::{Button, Clock, ConfigOutcome, Frame, Glide, MenuItem, ToastRow, UiEvent};
+use crate::tree::{Direction, Orientation, WindowId};
+use crate::ui::{Clock, ConfigOutcome, Frame, Glide, MenuItem, ToastRow, UiEvent};
 use crate::workspace::{DesktopId, TilingError};
 use crate::world::{Event, World};
 
@@ -35,14 +35,6 @@ const MENU_RETILE: usize = 6;
 const MENU_LOG: usize = 7;
 const MENU_ABOUT: usize = 8;
 const MENU_ADMIN: usize = 9;
-const MENU_PULL_UP: usize = 10;
-const MENU_HORIZONTAL: usize = 11;
-const MENU_VERTICAL: usize = 12;
-const MENU_STACK: usize = 13;
-const MENU_FLOAT: usize = 14;
-const MENU_CLOSE: usize = 15;
-const MENU_IGNORE_PROCESS: usize = 16;
-const MENU_IGNORE_CLASS: usize = 17;
 
 /// The exit under way is a restart: `main` starts tiler again once this instance is gone.
 pub static RESTART: AtomicBool = AtomicBool::new(false);
@@ -74,6 +66,98 @@ fn headline(text: impl Into<String>) -> Vec<ToastRow> {
     vec![(String::new(), text.into())]
 }
 
+/// What the start-up message teaches: how to give a command, and what dragging a window does.
+pub(crate) fn startup_rows(settings: &Settings) -> Vec<ToastRow> {
+    let hotkey = settings.activation_hotkey.as_ref().map(keys::keys_label).or(settings.activate_on_caps_lock.then(|| "Caps Lock".to_string()));
+    let mut rows = headline("Tiler is running");
+    rows.push(match hotkey {
+        Some(hotkey) => (hotkey, "then a command key".into()),
+        // Without one, the settings are where to give it one.
+        None => ("Tray icon".into(), "click it for the settings, to set a hotkey".into()),
+    });
+    rows.push(("Drag".into(), "a window onto another to swap, onto an edge to go beside it".into()));
+    rows.push(("Shift + drag".into(), "moves its whole row or column".into()));
+    rows
+}
+
+/// What the pop-up after the hotkey shows, as the settings ask for it: the prompt, the commands under
+/// it (those `available`), both, or nothing at all. Without the prompt the commands start at the top.
+pub(crate) fn activation_rows(settings: &Settings, available: &[Action]) -> Option<Vec<ToastRow>> {
+    let mut rows = headline(if settings.show_command_prompt { "Press a command key..." } else { "" });
+    if settings.show_context_hints {
+        rows.extend(command_rows(&settings.keybindings, available));
+    }
+    (rows.len() > 1 || settings.show_command_prompt).then_some(rows)
+}
+
+/// The commands that can be used now, as the command list shows them: in the order of the keys
+/// page, cancel last. Commands that go together are one row where their keys follow one pattern:
+/// the four directions on the arrow keys, the numbered ones (of those there are) on keys in a row,
+/// each way of resizing on a pair. A family whose keys were made to differ is listed one by one.
+pub(crate) fn command_rows(bindings: &[(Action, Option<Keybinding>)], available: &[Action]) -> Vec<ToastRow> {
+    use crate::tree::Direction::*;
+    use Action::*;
+    enum Pattern {
+        Arrows,
+        Numbers,
+        Pair,
+    }
+    const ARROWS: [Key; 4] = [0x25, 0x26, 0x27, 0x28]; // in the order of `ways`
+    let ways = [Left, Up, Right, Down];
+    let numbered = |of: fn(usize) -> Action| (0..9).map(of).collect::<Vec<_>>();
+    let families = [
+        (ways.map(MoveFocus).to_vec(), Pattern::Arrows, "Move focus"),
+        (ways.map(Move).to_vec(), Pattern::Arrows, "Move window"),
+        (ways.map(Swap).to_vec(), Pattern::Arrows, "Swap with the window beside it"),
+        (vec![DecreaseWidth, IncreaseWidth], Pattern::Pair, "Make window narrower / wider"),
+        (vec![DecreaseHeight, IncreaseHeight], Pattern::Pair, "Make window shorter / taller"),
+        (numbered(SwitchToDesktop), Pattern::Numbers, "Switch to desktop"),
+        (numbered(MoveToDesktop), Pattern::Numbers, "Move window to desktop"),
+        (numbered(SwitchToDisplay), Pattern::Numbers, "Switch to display"),
+        (numbered(MoveToDisplay), Pattern::Numbers, "Move window to display"),
+    ];
+    let bound = |action: &Action| bindings.iter().find(|(a, _)| a == action)?.1.as_ref().filter(|_| available.contains(action)).map(|b| &b.keys);
+    // The modifiers of a binding, and the one other key it needs.
+    let split = |keys: &BTreeSet<Key>| {
+        let (modifiers, others): (Vec<Key>, Vec<Key>) = keys.iter().map(|&k| keys::normalize(k)).partition(|&k| keys::is_modifier(k));
+        (others.len() == 1).then(|| (modifiers.into_iter().collect::<BTreeSet<Key>>(), others[0]))
+    };
+    // A digit or a function key: what numbers go on.
+    let row = |key: Key| if (0x30..=0x39).contains(&key) { 1 } else if (0x70..=0x87).contains(&key) { 2 } else { 0 };
+    // The keys of a family's one row, if its members that can be used (two at least) follow its pattern.
+    let collapsed = |(members, pattern, _): &(Vec<Action>, Pattern, &str)| -> Option<String> {
+        let used = members.iter().enumerate().filter_map(|(i, a)| bound(a).map(|keys| Some((i, split(keys)?)))).collect::<Option<Vec<_>>>()?;
+        let (&(first, (ref modifiers, key)), &(_, (_, last))) = (used.first()?, used.last()?);
+        if used.len() < 2 || used.iter().any(|(_, (m, _))| m != modifiers) {
+            return None;
+        }
+        let prefix = if modifiers.is_empty() { String::new() } else { keys::keys_label(modifiers) + " + " };
+        let follows = |&(i, (_, k)): &(usize, (BTreeSet<Key>, Key))| match pattern {
+            Pattern::Arrows => k == ARROWS[i],
+            Pattern::Numbers => k == key + (i - first) as Key && row(key) != 0 && row(key) == row(last),
+            Pattern::Pair => true,
+        };
+        used.iter().all(follows).then(|| match pattern {
+            Pattern::Arrows => prefix + "Arrows",
+            Pattern::Numbers => format!("{prefix}{} - {}", keys::key_label(key), keys::key_label(last)),
+            Pattern::Pair => format!("{prefix}{} / {}", keys::key_label(key), keys::key_label(last)),
+        })
+    };
+    let rows: Vec<Option<ToastRow>> = families.iter().map(|family| collapsed(family).map(|keys| (keys, family.2.to_string()))).collect();
+    let mut shown = vec![false; families.len()];
+    let mut order: Vec<Action> = Action::all().iter().map(|info| info.action).collect();
+    order.sort_by_key(|&a| if a == Cancel { usize::MAX } else { a.section() });
+    let mut out = Vec::new();
+    for action in order {
+        match families.iter().position(|family| family.0.contains(&action)).filter(|&f| rows[f].is_some()) {
+            // The family's row where its first member would be, and nothing for the others.
+            Some(family) => out.extend(rows[family].clone().filter(|_| !std::mem::replace(&mut shown[family], true))),
+            None => out.extend(bound(&action).map(|keys| (keys::keys_label(keys), action.label().to_string()))),
+        }
+    }
+    out
+}
+
 pub struct App {
     world: World,
     services: Vec<Service>,
@@ -86,16 +170,15 @@ pub struct App {
     current_display: Option<String>,
     overlay: Overlay,
     theme: Option<Theme>,
-    /// The bar font size the overlay was last given.
-    theme_font: i32,
     /// The accent colour and whether the taskbar is light, as the icon was last drawn for them.
     icon_look: Option<(u32, bool)>,
     overlay_dirty: bool,
-    /// The focus outline or drop preview, and the empty slots, as they are drawn right now. Each keeps
-    /// its place for as long as it lasts: by its place the overlay knows an outline from one frame to
-    /// the next, and one that changed places would be taken down and put up again, which flickers.
+    /// The focus outline or drop preview, and the cards (every tile while dragging, where the others
+    /// go), as they are drawn right now. Each keeps its place for as long as it lasts: by its place the
+    /// overlay knows an outline from one frame to the next, and one that changed places would be taken
+    /// down and put up again, which flickers.
     highlight: Option<Glide>,
-    slots: Vec<Option<Glide>>,
+    cards: Vec<Option<Glide>>,
     /// Runs while the outlines are on their way.
     outline_clock: Clock,
     config: Option<ConfigWindow>,
@@ -103,8 +186,6 @@ pub struct App {
     command_pending: bool,
     /// Alt-drag in progress: the window, where in it the cursor grabbed, and where the window was then.
     drag: Option<(WindowId, i32, i32, Rect)>,
-    /// That drag began on a tab and lasts for as long as the button is down (no hook watches for it).
-    drag_by_tab: bool,
     frame_timer: bool,
     /// Whether the poll currently runs at the busy rate, and until when it should.
     tick_busy: bool,
@@ -126,16 +207,14 @@ impl App {
             current_display: None,
             overlay: Overlay::new(),
             theme: None,
-            theme_font: 0,
             icon_look: None,
             overlay_dirty: true,
             highlight: None,
-            slots: Vec::new(),
+            cards: Vec::new(),
             outline_clock: Clock::default(),
             config: None,
             command_pending: false,
             drag: None,
-            drag_by_tab: false,
             frame_timer: false,
             tick_busy: false,
             busy_until: Instant::now(),
@@ -143,10 +222,9 @@ impl App {
         app.apply_settings();
         app.stay_alert();
         if app.settings.notify_virtual_desktop_service_incompatibility && !app.world.vd.can_switch() {
-            app.toast(headline("Tiler can't switch virtual desktops on this version of the system"), 2 * TOAST_MS);
+            app.toast(headline(TilingError::CannotSwitchDesktops.text()), 2 * TOAST_MS);
         } else if app.settings.show_startup_window {
-            let hotkey = app.settings.activation_hotkey.as_ref().map_or("the tray icon".to_string(), keys::keys_label);
-            app.toast(headline(format!("Tiler is running. Press {hotkey}, then a command key.")), 2 * TOAST_MS);
+            app.toast(startup_rows(&app.settings), 2 * TOAST_MS);
         }
         if let Err(line) = loaded {
             app.fail(&format!("settings.json has an error near line {line}, so tiler is using the defaults until it's fixed"));
@@ -164,7 +242,7 @@ impl App {
 
     /// Pushes the current settings to everything that depends on them.
     fn apply_settings(&mut self) {
-        // With hints on screen there is more to read before choosing.
+        // With the command list on screen there is more to read before choosing.
         let timeout = if self.settings.show_context_hints { 3 * keys::COMMAND_TIMEOUT } else { keys::COMMAND_TIMEOUT };
         keys::configure(self.settings.hotkeys(), timeout, self.settings.modifier_move_window);
         for service in &mut self.services {
@@ -175,30 +253,28 @@ impl App {
         self.reload_theme();
     }
 
-    /// Rebuilds the theme from the system colours and custom.css.
+    /// Rebuilds the theme from the system colours and its style sheet.
     fn reload_theme(&mut self) {
-        // The Windows look follows the system: accent, light or dark, and the size of text.
+        // The system look follows the system: accent, and light or dark.
         let (dark, accent) = (win::is_dark_mode(), theme::accent_of(&self.settings, win::accent_color()));
-        // Settings window, toasts and the terminal look are dark whatever the system is: there it has to be legible.
-        ink::set_accent(accent);
+        let mut theme = Theme::from_settings(&self.settings, accent, dark, theme::rounded(&self.settings, win::has_rounded_corners()));
+        let sheet = theme::path(&self.settings.theme);
+        self.theme_modified = modified(sheet.clone());
+        if let Ok(css) = std::fs::read_to_string(sheet) {
+            theme.apply_css(&css);
+        }
+        // What is painted without the theme at hand, the settings window and the icon, takes its palette.
+        ink::set(&theme.palette);
         // The icon is drawn in the accent colour, to stand out on the taskbar as that is now.
         let icon_look = Some((ink::accent(), win::is_taskbar_light()));
         if self.icon_look != icon_look {
             self.icon_look = icon_look;
             platform::refresh_icon();
         }
-        let mut theme = Theme::from_settings(&self.settings, accent, dark, win::has_rounded_corners(), win::text_scale());
-        let sheet = theme::path(&self.settings.theme);
-        self.theme_modified = modified(sheet.clone());
-        if let Ok(css) = std::fs::read_to_string(sheet) {
-            theme.apply_css(&css);
-        }
-        let font_size = theme.font_size.unwrap_or(self.settings.panel_font_size);
         // Only when something changed: the overlay starts over with a new theme.
-        if self.theme.as_ref() != Some(&theme) || self.theme_font != font_size {
-            self.overlay.set_theme(theme.clone(), font_size, dark);
+        if self.theme.as_ref() != Some(&theme) {
+            self.overlay.set_theme(theme.clone());
             self.theme = Some(theme);
-            self.theme_font = font_size;
             self.overlay_dirty = true;
         }
     }
@@ -234,50 +310,51 @@ impl App {
         self.toast(headline(message), TOAST_MS);
     }
 
-    /// Redraws panel bars and outlines if anything may have changed.
+    /// Redraws the outlines if anything may have changed.
     fn update_overlay(&mut self) {
         let (true, Some(theme)) = (std::mem::take(&mut self.overlay_dirty), &self.theme) else { return };
         let w = &self.world;
-        self.overlay.set_bars(self.services.iter().flat_map(|s| s.bars(w)).collect());
         let force = self.command_pending && self.settings.show_focus_during_action;
         let scale = w.primary_display().map_or(1.0, |d| d.scaling);
         let (inset, width) = ((4.0 * scale) as i32, theme.focus_border_width);
         let grown = |r: Rect, by: i32| Rect::new(r.left - by, r.top - by, r.right + by, r.bottom + by);
-        // Three things that must not be mistaken for each other: an empty slot is a faint card, the place a
-        // dragged window would take is a tinted card, and the focus outline runs around the outside of the
-        // window, where it covers nothing.
+        // Two things that must not be mistaken for each other: the place a dragged window would take is a
+        // tinted card, and the focus outline runs around the outside of the window, where it covers nothing.
         // A tile has the corners windows usually have here; the outline has those of its own window.
-        let tile_radius = theme.focus_radius.unwrap_or(if win::has_rounded_corners() { 8 } else { 0 });
-        let card = |r: Rect, width: i32, fill: u8| Frame { rect: grown(r, -inset), color: theme.preview_border, width, radius: tile_radius, fill, opacity: 255 };
-        let mut cards: Vec<Frame> = self.services.iter().flat_map(|s| s.placeholders(w)).map(|r| card(r, 1, 24)).collect();
-        // Fainter still, while something is dragged: the tiles as they are, and where the drop would
-        // send the windows it displaces.
+        let tile_radius = theme.focus_radius.unwrap_or(if theme::rounded(&self.settings, win::has_rounded_corners()) { 8 } else { 0 });
+        let card = |r: Rect, width: i32, fill: u8| Frame { rect: grown(r, -inset), color: theme.preview_border, width, radius: tile_radius, fill, opacity: 255, icon: None };
+        let mut wanted: Vec<Frame> = Vec::new();
+        // Faint, while something is dragged: the tiles as they are.
         if self.settings.show_tiles {
-            cards.extend(self.services.iter().flat_map(|s| s.tiles(w)).map(|r| Frame { opacity: 96, ..card(r, 1, 0) }));
+            wanted.extend(self.services.iter().flat_map(|s| s.tiles(w)).map(|r| Frame { opacity: 96, ..card(r, 1, 0) }));
         }
-        if self.settings.show_affected_windows {
-            cards.extend(self.services.iter().flat_map(|s| s.affected().to_vec()).map(|r| Frame { rect: r, opacity: 160, ..card(r, 1, 20) }));
-        }
+        // Where the drop would send the windows it displaces, each card with the icon of its window: in
+        // a neutral colour, so that the accent stays with the window that is held.
+        let affected = self.services.iter().flat_map(|s| s.affected(self.settings.show_affected_windows).to_vec());
+        wanted.extend(affected.map(|(r, window)| Frame { rect: r, color: theme.palette.muted, icon: Some(window), ..card(r, 1, 40) }));
+        // Where the rest of a row or column carried along (Shift) lands: each window the card the held one has.
+        let carried = self.services.iter().flat_map(|s| s.carried().to_vec());
+        wanted.extend(carried.map(|(r, window)| Frame { rect: r, icon: Some(window), ..card(r, width, 64) }));
         let highlight = self.services.iter().find_map(|s| {
             let rect = s.highlight(w, force)?;
             if s.preview.is_some() {
                 // Edge to edge where the window will be: an outline that is a little off looks like a mistake.
-                return Some(Frame { rect, ..card(rect, width, 64) });
+                return Some(Frame { rect, icon: s.shown.window, ..card(rect, width, 64) });
             }
             // It runs outside the window, so its corners are wider by its thickness; square ones stay square.
             let radius = theme.focus_radius.or(w.focused.map(win::corner_radius)).filter(|&r| r > 0).map_or(0, |r| r + width);
-            Some(Frame { rect: grown(rect, ((width as f64 * scale) as i32).max(1)), color: theme.focus_border, width, radius, fill: 0, opacity: 255 })
+            Some(Frame { rect: grown(rect, ((width as f64 * scale) as i32).max(1)), color: theme.focus_border, width, radius, fill: 0, opacity: 255, icon: None })
         });
-        // These are where the outlines should be; `step_outlines` takes them there. Slots fade in and
+        // These are where the outlines should be; `step_outlines` takes them there. Cards fade in and
         // out in place, while the one highlight travels (and turns from outline into card and back).
-        for slot in self.slots.iter_mut().flatten() {
-            slot.leaving = !cards.contains(&slot.target);
+        for glide in self.cards.iter_mut().flatten() {
+            glide.leaving = !wanted.contains(&glide.target);
         }
-        for card in cards {
-            if !self.slots.iter().flatten().any(|slot| slot.target == card) {
-                match self.slots.iter_mut().find(|slot| slot.is_none()) {
-                    Some(free) => *free = Some(Glide::new(card)),
-                    None => self.slots.push(Some(Glide::new(card))),
+        for card in wanted {
+            if !self.cards.iter().flatten().any(|glide| glide.target == card) {
+                match self.cards.iter_mut().find(|entry| entry.is_none()) {
+                    Some(empty) => *empty = Some(Glide::new(card)),
+                    None => self.cards.push(Some(Glide::new(card))),
                 }
             }
         }
@@ -298,17 +375,17 @@ impl App {
         // Just set in motion, the first step is no step at all: the frame timer takes it from there.
         let seconds = if self.settings.animate_window_movement { self.outline_clock.tick() } else { f64::INFINITY };
         let mut arrived = true;
-        for glide in self.slots.iter_mut().flatten().chain(&mut self.highlight) {
+        for glide in self.cards.iter_mut().flatten().chain(&mut self.highlight) {
             arrived &= glide.step(seconds);
         }
-        // One that is gone leaves its place free; the others stay where they are.
-        for slot in self.slots.iter_mut().chain([&mut self.highlight]) {
-            slot.take_if(|glide| glide.is_gone());
+        // One that is gone leaves its place in the list empty; the others stay where they are.
+        for entry in self.cards.iter_mut().chain([&mut self.highlight]) {
+            entry.take_if(|glide| glide.is_gone());
         }
-        while self.slots.last().is_some_and(Option::is_none) {
-            self.slots.pop();
+        while self.cards.last().is_some_and(Option::is_none) {
+            self.cards.pop();
         }
-        let frames = [&self.highlight].into_iter().chain(&self.slots).map(|glide| glide.as_ref().map_or(Frame::default(), Glide::frame)).collect();
+        let frames = [&self.highlight].into_iter().chain(&self.cards).map(|glide| glide.as_ref().map_or(Frame::default(), Glide::frame)).collect();
         self.overlay.set_frames(frames, self.world.primary_display().map_or(1.0, |d| d.scaling));
         if arrived {
             self.outline_clock.stop();
@@ -405,15 +482,19 @@ impl App {
                 }
             }
             HookEvent::Shift(down) => {
+                let cursor = win::cursor();
                 for service in &mut self.services {
-                    self.overlay_dirty |= service.review_drag(&self.world, down);
+                    self.overlay_dirty |= service.review_drag(&self.world, down, cursor);
                 }
             }
             HookEvent::DragStart(x, y) => self.begin_drag(Point::new(x, y)),
+            HookEvent::SeamStart(hwnd, edges, at) => _ = self.services.iter_mut().any(|service| service.grab_seam(hwnd, edges, at)),
             HookEvent::DragEnd => {
                 if let Some((hwnd, ..)) = self.drag.take() {
                     self.world.events.push_back(Event::MoveSizeEnd(hwnd));
                 }
+                let cursor = win::cursor();
+                self.services.iter_mut().for_each(|service| service.let_go_seam(&mut self.world, Some(cursor)));
             }
             // Esc: the window goes back to where it was grabbed, which says that nothing is dropped
             // (see `Service::move_size_end`). The button comes up later, and ends nothing then.
@@ -422,30 +503,40 @@ impl App {
                     self.world.set_position(hwnd, from, false);
                     self.world.events.push_back(Event::MoveSizeEnd(hwnd));
                 }
+                self.services.iter_mut().for_each(|service| service.let_go_seam(&mut self.world, None));
             }
         }
     }
 
+    /// Whether tiling is on, as the main display has it (showing the desktop pauses only its own display).
+    fn tiling(&self) -> bool {
+        self.services.iter().find(|s| s.display.primary).or(self.services.first()).is_some_and(|s| s.active)
+    }
+
+    /// The tray icon's tooltip says whether tiling is paused.
+    fn show_tiling(&self) {
+        platform::set_tray_tooltip(if self.tiling() { "tiler" } else { "tiler: tiling paused" });
+    }
+
     /// Returns false to exit.
     fn tray_menu(&mut self) -> bool {
-        let active = self.services.first().is_some_and(|s| s.active);
         let admin = settings::administrator_mode();
         let items: [MenuItem; 11] = [
-            Some((MENU_SETTINGS, "Settings...", false)),
-            Some((MENU_TOGGLE, "Tiling on", active)),
-            Some((MENU_RETILE, "Re-tile now", false)),
-            Some((MENU_ADMIN, "Run as administrator", admin.exists())),
+            Some((MENU_SETTINGS, "Settings...", false, true)),
+            Some((MENU_TOGGLE, if self.tiling() { "Pause tiling" } else { "Resume tiling" }, false, true)),
+            Some((MENU_RETILE, "Tile this desktop again", false, true)),
+            Some((MENU_ADMIN, "Run as administrator", admin.exists(), true)),
             None,
-            Some((MENU_SETTINGS_FILE, "Open settings.json", false)),
-            Some((MENU_THEMES, "Open themes folder", false)),
-            Some((MENU_LOG, "View log", false)),
-            Some((MENU_ABOUT, "About", false)),
+            Some((MENU_SETTINGS_FILE, "Open settings.json", false, true)),
+            Some((MENU_THEMES, "Open themes folder", false, true)),
+            Some((MENU_LOG, "Open log", false, true)),
+            Some((MENU_ABOUT, "About", false, true)),
             None,
-            Some((MENU_EXIT, "Exit", false)),
+            Some((MENU_EXIT, "Quit tiler", false, true)),
         ];
         match platform::popup_menu(&items) {
-            MENU_TOGGLE => self.execute(Action::ToggleManager),
-            MENU_RETILE => self.execute(Action::RefreshWorkspace),
+            MENU_TOGGLE => self.execute(Action::ToggleTiling),
+            MENU_RETILE => self.execute(Action::RetileDesktop),
             MENU_SETTINGS => self.open_settings(),
             MENU_SETTINGS_FILE => platform::open_path(&settings::path()),
             MENU_THEMES => {
@@ -466,12 +557,13 @@ impl App {
             }
             MENU_ADMIN => {
                 // The file is the setting, and `main` reads it when tiler starts: start again.
-                let changed = if admin.exists() { std::fs::remove_file(&admin) } else { std::fs::write(&admin, "") };
-                if changed.is_ok() {
-                    RESTART.store(true, Ordering::Relaxed);
-                    return false;
+                match if admin.exists() { std::fs::remove_file(&admin) } else { std::fs::write(&admin, "") } {
+                    Ok(()) => {
+                        RESTART.store(true, Ordering::Relaxed);
+                        return false;
+                    }
+                    Err(error) => self.fail(&format!("Couldn't change administrator mode: {error}")),
                 }
-                self.fail("Couldn't change administrator mode");
             }
             MENU_EXIT => return false,
             _ => {}
@@ -479,22 +571,43 @@ impl App {
         true
     }
 
-    /// The activation hotkey was pressed: say so, and list what can be done.
+    /// The activation hotkey was pressed: say so, and list what can be done, as far as the settings
+    /// ask for either. What was showing goes all the same: it is about what was before.
     fn on_activated(&mut self) {
         self.command_pending = true;
         self.overlay_dirty = true;
-        let mut rows = headline("Press a command key...");
-        let mut ms = keys::COMMAND_TIMEOUT.as_millis() as u32;
-        if self.settings.show_context_hints {
-            ms *= 3;
-            let available = self.active_service().map(|i| self.services[i].available_actions(&self.world)).unwrap_or_default();
-            for (action, binding) in &self.settings.keybindings {
-                if let Some(binding) = binding.as_ref().filter(|_| available.contains(action)) {
-                    rows.push((keys::keys_label(&binding.keys), action.label().to_string()));
-                }
-            }
+        // With the list there is more to read before choosing (see `apply_settings`).
+        let ms = keys::COMMAND_TIMEOUT.as_millis() as u32 * if self.settings.show_context_hints { 3 } else { 1 };
+        match activation_rows(&self.settings, &self.available_actions()) {
+            Some(rows) => self.toast(rows, ms),
+            None => self.hide_toast(),
         }
-        self.toast(rows, ms);
+    }
+
+    /// The commands that would do something now: those of the display in use, and those that go
+    /// to another desktop or display that is there.
+    fn available_actions(&self) -> Vec<Action> {
+        use Action::*;
+        let mut out = self.active_service().map(|i| self.services[i].available_actions(&self.world)).unwrap_or_default();
+        let focused = self.world.focused.is_some();
+        let mut add = |switch: Action, move_to: Action| {
+            out.push(switch);
+            out.extend(focused.then_some(move_to));
+        };
+        let desktops = self.world.vd.ordered().len();
+        if desktops > 1 {
+            let there = [(SwitchToPreviousDesktop, MoveToPreviousDesktop, self.previous_desktop()), (SwitchToLeftDesktop, MoveToLeftDesktop, self.desktop_at(-1)), (SwitchToRightDesktop, MoveToRightDesktop, self.desktop_at(1))];
+            there.into_iter().filter(|there| there.2.is_some()).for_each(|(switch, move_to, _)| add(switch, move_to));
+            (0..desktops).for_each(|i| add(SwitchToDesktop(i), MoveToDesktop(i)));
+        }
+        let displays = self.world.displays.len();
+        if displays > 1 {
+            if self.display_named(self.prev_display.clone()).is_some() {
+                add(SwitchToPreviousDisplay, MoveToPreviousDisplay);
+            }
+            (0..displays).for_each(|i| add(SwitchToDisplay(i), MoveToDisplay(i)));
+        }
+        out
     }
 
     /// Alt + left button went down: grab the window under the cursor.
@@ -509,61 +622,14 @@ impl App {
             win::force_activate(hwnd);
         }
         let position = self.world.position(hwnd);
-        (self.drag, self.drag_by_tab) = (Some((hwnd, pt.x - position.left, pt.y - position.top, position)), false);
+        self.drag = Some((hwnd, pt.x - position.left, pt.y - position.top, position));
         self.world.begin_move_size(hwnd);
     }
 
-    /// A tab was carried off its bar: its window comes to the cursor, which holds it by the title bar
-    /// until the button is let go, as in an Alt-drag.
-    fn tear_off(&mut self, hwnd: WindowId) {
-        self.overlay.let_go();
-        win::force_activate(hwnd); // in a stack it may have been behind the others
-        let (cursor, position) = (win::cursor(), self.world.position(hwnd));
-        let scale = self.world.primary_display().map_or(1.0, |d| d.scaling);
-        // Left of the middle, where no title bar has its buttons.
-        let dx = (cursor.x - position.left).clamp(position.width() / 8, position.width() / 2);
-        (self.drag, self.drag_by_tab) = (Some((hwnd, dx, (14.0 * scale) as i32, position)), true);
-        self.world.begin_move_size(hwnd);
-    }
-
-    /// Something happened on a panel bar or in the settings window.
+    /// Something happened in the settings window.
     fn on_ui(&mut self, event: UiEvent) {
         self.overlay_dirty = true;
         match event {
-            UiEvent::Bar { panel, tab, button } => {
-                let Some(service) = self.services.iter_mut().find(|s| s.owns(panel)) else { return };
-                match (button, tab) {
-                    (Button::Left, Some(tab)) => service.focus_node(tab),
-                    (Button::Middle, Some(tab)) => service.close_node(tab),
-                    (Button::Right, Some(tab)) => self.tab_menu(tab),
-                    _ => {}
-                }
-            }
-            UiEvent::BarDragging { panel, tab, to } => {
-                self.overlay.wake();
-                let Some(service) = self.services.iter_mut().find(|s| s.owns(panel)) else { return };
-                // Carried off its bar, a tab that stands for one window lets that window loose.
-                let loose = tab.filter(|_| to.is_none()).and_then(|tab| service.node_window(tab)).filter(|_| win::is_left_button_down());
-                match loose {
-                    Some(hwnd) => {
-                        service.tear_off(hwnd);
-                        self.tear_off(hwnd);
-                    }
-                    None => service.preview_bar_drag(panel, tab, to),
-                }
-            }
-            UiEvent::BarDropped { panel, tab, to } => {
-                self.overlay.wake();
-                if let Some(service) = self.services.iter_mut().find(|s| s.owns(panel)) {
-                    service.drop_bar_drag(&mut self.world, panel, tab, to);
-                }
-            }
-            UiEvent::BarLetGo { panel } => {
-                self.overlay.wake();
-                if let Some(service) = self.services.iter_mut().find(|s| s.owns(panel)) {
-                    service.preview = None;
-                }
-            }
             UiEvent::Config(id, code) => {
                 if let Some(outcome) = self.config.as_mut().map(|config| config.on_event(id, code)) {
                     self.on_config(outcome);
@@ -586,56 +652,6 @@ impl App {
                 self.apply_settings();
             }
         }
-    }
-
-    /// The context menu of a tab: what can be done with its window or panel.
-    fn tab_menu(&mut self, node: NodeId) {
-        let Some(index) = self.services.iter().position(|s| s.owns(node)) else { return };
-        let window = self.services[index].node_window(node);
-        let mut items: Vec<MenuItem> = vec![
-            Some((MENU_PULL_UP, "Move out of this panel", false)),
-            Some((MENU_HORIZONTAL, "Put in a side-by-side panel", false)),
-            Some((MENU_VERTICAL, "Put in a top-and-bottom panel", false)),
-            Some((MENU_STACK, "Put in a tab stack", false)),
-            None,
-            Some((MENU_CLOSE, "Close", false)),
-        ];
-        if window.is_some() {
-            items.extend([Some((MENU_FLOAT, "Float this window", false)), None, Some((MENU_IGNORE_PROCESS, "Never tile this process", false)), Some((MENU_IGNORE_CLASS, "Never tile this window class", false))]);
-        }
-        let command = platform::popup_menu(&items);
-        let (w, service) = (&mut self.world, &mut self.services[index]);
-        if !service.select_node(node) {
-            return; // gone while the menu was open
-        }
-        let result = match (command, window) {
-            (MENU_PULL_UP, _) => service.pull_up(w),
-            (MENU_HORIZONTAL, _) => service.split(w, false),
-            (MENU_VERTICAL, _) => service.split(w, true),
-            (MENU_STACK, _) => service.stack(w),
-            (MENU_FLOAT, Some(hwnd)) => service.float_window(w, hwnd),
-            _ => Ok(()),
-        };
-        match (command, window) {
-            (MENU_CLOSE, _) => self.services[index].close_node(node),
-            (MENU_IGNORE_PROCESS, Some(hwnd)) => self.ignore(Some(win::process_name(hwnd)), None),
-            (MENU_IGNORE_CLASS, Some(hwnd)) => self.ignore(None, Some(win::class_name(hwnd))),
-            _ => {}
-        }
-        if let Err(reason) = result {
-            self.fail(reason.text());
-        }
-    }
-
-    /// Adds an entry to an ignore list and saves the settings.
-    fn ignore(&mut self, process: Option<String>, class: Option<String>) {
-        self.settings.process_ignore_list.extend(process.filter(|p| !p.is_empty()));
-        self.settings.class_ignore_list.extend(class.filter(|c| !c.is_empty()));
-        if self.settings.save().is_err() {
-            self.beep();
-        }
-        self.settings_modified = modified(settings::path());
-        self.apply_settings();
     }
 
     fn open_settings(&mut self) {
@@ -662,7 +678,13 @@ impl App {
     fn execute(&mut self, action: Action) {
         crate::debug!("Executing {action:?}");
         if let Err(reason) = self.try_execute(action) {
+            // Commands work on the focused tiled window: a window that floats can have the focus.
+            let reason = if reason == TilingError::MissingTarget && self.world.focused.is_some() { TilingError::NotTiled } else { reason };
             self.fail(reason.text());
+        }
+        // Pausing, or showing the desktop, which pauses its display: the tray icon says which it is now.
+        if matches!(action, Action::ToggleTiling | Action::ShowDesktop) {
+            self.show_tiling();
         }
         self.overlay_dirty = true;
     }
@@ -676,15 +698,24 @@ impl App {
 
     fn try_execute(&mut self, action: Action) -> Result<(), TilingError> {
         use Action::*;
-        let active = self.active_service().ok_or(TilingError::Failed)?;
+        let active = self.active_service().ok_or(TilingError::NoDisplay)?;
         let (w, service) = (&mut self.world, &mut self.services[active]);
+        // What works on tiles (the first sections of the keys page) changes nothing while tiling is paused.
+        if !service.active && action.section() <= 4 && !matches!(action, Cancel | ShowDesktop | ToggleTiling) {
+            return Err(TilingError::Paused);
+        }
         match action {
             Cancel => Ok(()),
-            CreateHorizontalPanel => service.split(w, false),
-            CreateVerticalPanel => service.split(w, true),
-            CreateStackPanel => service.stack(w),
-            PullWindowUp => service.pull_up(w),
-            ToggleFloatingMode => service.float(w),
+            OpenNextBeside | OpenNextBelow => {
+                let along = if matches!(action, OpenNextBeside) { Orientation::Horizontal } else { Orientation::Vertical };
+                let told = service.open_next(w, along)?;
+                self.toast(headline(told), TOAST_MS);
+                Ok(())
+            }
+            MoveOutOfGroup => service.move_out_of_group(w),
+            ToggleFloating => service.float(w),
+            SnapLeft => service.snap_focused(w, layout::Area::Left),
+            SnapRight => service.snap_focused(w, layout::Area::Right),
             Move(direction) => service.move_window(w, direction),
             Swap(direction) => service.swap_focus(w, direction),
             IncreaseWidth => service.resize(w, Orientation::Horizontal, RESIZE_DISPLAY_PERCENTAGE),
@@ -692,18 +723,18 @@ impl App {
             IncreaseHeight => service.resize(w, Orientation::Vertical, RESIZE_DISPLAY_PERCENTAGE),
             DecreaseHeight => service.resize(w, Orientation::Vertical, -RESIZE_DISPLAY_PERCENTAGE),
             ShowDesktop => service.toggle_desktop(w),
-            NextSegmentation => {
-                let split = service.next_segmentation(w);
+            NextGrid => {
+                let split = service.next_grid(w);
                 self.toast(headline(split), TOAST_MS);
                 Ok(())
             }
             MoveFocus(direction) => self.move_focus(active, direction),
-            RefreshWorkspace => {
+            RetileDesktop => {
                 self.services.iter_mut().for_each(|service| service.retile(&mut self.world));
                 Ok(())
             }
-            ToggleManager => {
-                let active = self.services.iter().find(|s| s.display.primary).or(self.services.first()).is_some_and(|s| s.active);
+            ToggleTiling => {
+                let active = self.tiling();
                 for service in &mut self.services {
                     if active {
                         service.stop(&mut self.world);
@@ -712,22 +743,21 @@ impl App {
                         service.refresh(&mut self.world); // windows changed while it was not looking
                     }
                 }
-                platform::set_tray_tooltip(if active { "Tiler (paused)" } else { "Tiler" });
                 self.toast(headline(if active { "Tiling paused" } else { "Tiling resumed" }), TOAST_MS / 2);
                 Ok(())
             }
-            SwitchToPreviousDesktop => self.switch_to_desktop(self.prev_desktop),
-            SwitchToLeftDesktop => self.switch_to_desktop(self.desktop_at(-1)),
-            SwitchToRightDesktop => self.switch_to_desktop(self.desktop_at(1)),
-            SwitchToDesktop(index) => self.switch_to_desktop(self.world.vd.ordered().get(index).copied()),
-            MoveToPreviousDesktop => self.move_to_desktop(self.prev_desktop),
-            MoveToLeftDesktop => self.move_to_desktop(self.desktop_at(-1)),
-            MoveToRightDesktop => self.move_to_desktop(self.desktop_at(1)),
-            MoveToDesktop(index) => self.move_to_desktop(self.world.vd.ordered().get(index).copied()),
-            SwitchToPreviousDisplay => self.switch_to_display(self.display_named(self.prev_display.clone())),
-            SwitchToDisplay(index) => self.switch_to_display(self.world.displays.get(index).cloned()),
-            MoveToPreviousDisplay => self.move_to_display(self.display_named(self.prev_display.clone())),
-            MoveToDisplay(index) => self.move_to_display(self.world.displays.get(index).cloned()),
+            SwitchToPreviousDesktop => self.switch_to_desktop(self.previous_desktop(), TilingError::NoPreviousDesktop),
+            SwitchToLeftDesktop => self.switch_to_desktop(self.desktop_at(-1), TilingError::NoDesktopThatWay),
+            SwitchToRightDesktop => self.switch_to_desktop(self.desktop_at(1), TilingError::NoDesktopThatWay),
+            SwitchToDesktop(index) => self.switch_to_desktop(self.world.vd.ordered().get(index).copied(), TilingError::NoSuchDesktop),
+            MoveToPreviousDesktop => self.move_to_desktop(self.previous_desktop(), TilingError::NoPreviousDesktop),
+            MoveToLeftDesktop => self.move_to_desktop(self.desktop_at(-1), TilingError::NoDesktopThatWay),
+            MoveToRightDesktop => self.move_to_desktop(self.desktop_at(1), TilingError::NoDesktopThatWay),
+            MoveToDesktop(index) => self.move_to_desktop(self.world.vd.ordered().get(index).copied(), TilingError::NoSuchDesktop),
+            SwitchToPreviousDisplay => self.switch_to_display(self.display_named(self.prev_display.clone()), TilingError::NoPreviousDisplay),
+            SwitchToDisplay(index) => self.switch_to_display(self.world.displays.get(index).cloned(), TilingError::NoSuchDisplay),
+            MoveToPreviousDisplay => self.move_to_display(self.display_named(self.prev_display.clone()), TilingError::NoPreviousDisplay),
+            MoveToDisplay(index) => self.move_to_display(self.world.displays.get(index).cloned(), TilingError::NoSuchDisplay),
         }
     }
 
@@ -768,15 +798,31 @@ impl App {
         desktops.get(current.checked_add_signed(offset)?).copied()
     }
 
-    fn switch_to_desktop(&mut self, desktop: Option<DesktopId>) -> Result<(), TilingError> {
-        let desktop = desktop.ok_or(TilingError::Failed)?;
-        self.world.vd.switch_to(desktop).then_some(()).ok_or(TilingError::Failed)
+    /// The desktop that was in use before this one, while it is still there.
+    fn previous_desktop(&self) -> Option<DesktopId> {
+        self.prev_desktop.filter(|desktop| self.world.vd.ordered().contains(desktop))
     }
 
-    fn move_to_desktop(&mut self, desktop: Option<DesktopId>) -> Result<(), TilingError> {
-        let (desktop, hwnd) = (desktop.ok_or(TilingError::Failed)?, self.world.focused.ok_or(TilingError::MissingTarget)?);
-        if self.world.vd.has_window(desktop, hwnd) || !self.world.vd.move_window(hwnd, desktop) {
-            return Err(TilingError::Failed);
+    /// The desktop a command asks for, or why there is none: `missing`, where desktops can be switched at all.
+    fn desktop(&self, found: Option<DesktopId>, missing: TilingError) -> Result<DesktopId, TilingError> {
+        if !self.world.vd.can_switch() {
+            return Err(TilingError::CannotSwitchDesktops);
+        }
+        found.ok_or(missing)
+    }
+
+    fn switch_to_desktop(&mut self, desktop: Option<DesktopId>, missing: TilingError) -> Result<(), TilingError> {
+        let desktop = self.desktop(desktop, missing)?;
+        self.world.vd.switch_to(desktop).then_some(()).ok_or(TilingError::DesktopSwitchFailed)
+    }
+
+    fn move_to_desktop(&mut self, desktop: Option<DesktopId>, missing: TilingError) -> Result<(), TilingError> {
+        let (desktop, hwnd) = (self.desktop(desktop, missing)?, self.world.focused.ok_or(TilingError::MissingTarget)?);
+        if self.world.vd.has_window(desktop, hwnd) {
+            return Err(TilingError::AlreadyOnDesktop);
+        }
+        if !self.world.vd.move_window(hwnd, desktop) {
+            return Err(TilingError::DesktopMoveFailed);
         }
         self.refresh_all();
         let number = self.world.vd.ordered().iter().position(|&d| d == desktop).map_or(0, |i| i + 1);
@@ -794,24 +840,32 @@ impl App {
         }
     }
 
+    /// The display a command asks for, or why there is none: `missing`, where there is another display at all.
+    fn display(&self, found: Option<Display>, missing: TilingError) -> Result<Display, TilingError> {
+        if self.world.displays.len() < 2 {
+            return Err(TilingError::OnlyOneDisplay);
+        }
+        found.ok_or(missing)
+    }
+
     /// Focuses the topmost window on `display`.
-    fn switch_to_display(&mut self, display: Option<Display>) -> Result<(), TilingError> {
-        let display = display.ok_or(TilingError::Failed)?;
+    fn switch_to_display(&mut self, display: Option<Display>, missing: TilingError) -> Result<(), TilingError> {
+        let display = self.display(display, missing)?;
         let w = &self.world;
         let on_display = |h: &WindowId| w.windows.get(h).is_some_and(|x| x.state != WinState::Minimized && display.bounds.contains(x.position.center()));
         let top = win::top_level_windows().into_iter().find(|h| on_display(h) && w.vd.has_window(w.vd.current, *h));
-        win::force_activate(top.ok_or(TilingError::Failed)?);
+        win::force_activate(top.ok_or(TilingError::NoWindowOnDisplay)?);
         self.refresh_all();
         self.set_current_display(&display);
         Ok(())
     }
 
     /// Moves the focused window to the centre of `display`.
-    fn move_to_display(&mut self, display: Option<Display>) -> Result<(), TilingError> {
-        let (display, hwnd) = (display.ok_or(TilingError::Failed)?, self.world.focused.ok_or(TilingError::MissingTarget)?);
+    fn move_to_display(&mut self, display: Option<Display>, missing: TilingError) -> Result<(), TilingError> {
+        let (display, hwnd) = (self.display(display, missing)?, self.world.focused.ok_or(TilingError::MissingTarget)?);
         let position = self.world.position(hwnd);
         if display.bounds.contains(position.center()) {
-            return Err(TilingError::Failed); // already there
+            return Err(TilingError::AlreadyOnDisplay);
         }
         if self.world.state(hwnd) != WinState::Restored {
             self.world.set_state(hwnd, WinState::Restored);
@@ -829,22 +883,33 @@ impl App {
 impl Handler for App {
     fn handle(&mut self, msg: Msg) -> bool {
         match msg {
-            // Titles are only shown, never acted on.
-            Msg::Window(WindowEvent::Renamed) => self.overlay_dirty = true,
             Msg::Window(event) => self.world.on_window_event(event),
             Msg::Tick => self.tick(),
-            Msg::ShellRestarted => self.world.reconnect_desktops(),
+            Msg::ShellRestarted => {
+                self.world.reconnect_desktops();
+                self.show_tiling(); // the icon was put back as it is at start-up
+            }
             Msg::SystemChanged => {
                 self.world.refresh_displays();
                 self.world.refresh();
                 self.reload_theme();
             }
             Msg::Frame => {
-                if let Some((hwnd, ..)) = self.drag.filter(|_| self.drag_by_tab && !win::is_left_button_down()) {
-                    // Let go: the window is dropped where it is.
-                    self.drag = None;
-                    self.world.events.push_back(Event::MoveSizeEnd(hwnd));
-                } else if let Some((hwnd, dx, dy, _)) = self.drag {
+                // A move the pacing held back is applied a frame later at most, however the mouse stops.
+                for service in &mut self.services {
+                    self.overlay_dirty |= service.catch_up(&mut self.world);
+                }
+                // While another desktop (the lock screen, a secure one) has the input, the button's release
+                // goes there and the hook never sees it: a drag ends where it is, as if let go.
+                if !win::has_input() && keys::left_button_event(false, false, 0, 0, 0) {
+                    self.handle(Msg::Input);
+                }
+                // Held seams follow the cursor, all that gives way in one update a frame.
+                let cursor = win::cursor();
+                for service in &mut self.services {
+                    self.overlay_dirty |= service.drag_seam(&mut self.world, cursor);
+                }
+                if let Some((hwnd, dx, dy, _)) = self.drag {
                     let (cursor, position) = (win::cursor(), self.world.position(hwnd));
                     let target = Rect::offset_and_size(cursor.x - dx, cursor.y - dy, position.width(), position.height());
                     if target != position {
@@ -855,7 +920,7 @@ impl Handler for App {
                 if self.outline_clock.is_running() {
                     self.step_outlines();
                 }
-                // Bars, toasts and the settings window move on the same clock and the same curve.
+                // Toasts and the settings window move on the same clock and the same curve.
                 let animate = self.settings.animate_window_movement;
                 self.overlay.animate(animate);
                 if let Some(config) = &mut self.config {
@@ -874,7 +939,7 @@ impl Handler for App {
                 Some(action) => self.execute(action),
                 // No key is bound to it: it is what starting tiler a second time asks for.
                 None if name.trim().eq_ignore_ascii_case("Settings") => self.open_settings(),
-                None => self.fail(&format!("Unknown action: {}", name.trim())),
+                None => self.fail(&format!("There's no command called {}: tiler --help lists them", name.trim())),
             },
             Msg::Ui(event) => self.on_ui(event),
         }
@@ -926,11 +991,19 @@ impl Handler for App {
             }
             self.toast(headline(reason.text()), TOAST_MS);
         }
+        // Tiled windows have the square corners of snapped ones while the tiles are to look like them.
+        let tiled: HashSet<WindowId> = self.services.iter().filter(|_| self.settings.native_snap).flat_map(Service::tiled).collect();
+        win::square_corners(&tiled);
+        // The mouse hook takes a press on a seam between tiles from what it sees here.
+        keys::set_grips(self.services.iter().any(|s| s.active), self.services.iter().flat_map(|s| s.grips(&self.world)).collect());
+        self.overlay.cover(self.services.iter().find_map(Service::held_seam));
         self.update_overlay();
         // While a window is dragged, Shift changes what a drop does: the hook says when.
         keys::watch_shift(self.services.iter().any(Service::is_dragging));
         // The frame timer runs only while something is moving.
         let moving = self.drag.is_some()
+            || self.services.iter().any(|s| s.held_seam().is_some())
+            || self.services.iter().any(Service::is_behind)
             || self.world.is_animating()
             || self.outline_clock.is_running()
             || self.overlay.is_animating()
@@ -948,5 +1021,103 @@ impl Handler for App {
         for service in &mut self.services {
             service.stop(&mut self.world);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Everything but the numbered commands of desktops and displays, and those of three desktops and two displays.
+    pub(crate) fn available() -> Vec<Action> {
+        use Action::*;
+        let numbered = |a: &Action| matches!(a, SwitchToDesktop(_) | MoveToDesktop(_) | SwitchToDisplay(_) | MoveToDisplay(_));
+        let mut out: Vec<Action> = Action::all().iter().map(|info| info.action).filter(|a| !numbered(a)).collect();
+        out.extend((0..3).flat_map(|i| [SwitchToDesktop(i), MoveToDesktop(i)]));
+        out.extend((0..2).flat_map(|i| [SwitchToDisplay(i), MoveToDisplay(i)]));
+        out
+    }
+
+    /// The rows of the pop-up as it shows them.
+    fn rows(bindings: &[(Action, Option<Keybinding>)], available: &[Action]) -> Vec<String> {
+        command_rows(bindings, available).into_iter().map(|(keys, text)| format!("{keys}  {text}").to_lowercase()).collect()
+    }
+
+    /// The pop-up with the keys tiler comes with: a family of commands on a pattern of keys is one row.
+    const DEFAULT: [&str; 28] = [
+        "f11  pause or resume tiling", "r  tile this desktop again", "d  show desktop", "g  switch to the next grid",
+        "arrows  move focus",
+        "f  float or tile window", "ctrl + arrows  move window", "shift + arrows  swap with the window beside it", ",  snap window to the left half", ".  snap window to the right half",
+        "h  open next window beside", "v  open next window below", "enter  take window out of its row or column",
+        "[ / ]  make window narrower / wider", "; / '  make window shorter / taller",
+        "q  switch to previous desktop", "z  switch to desktop on the left", "x  switch to desktop on the right", "1 - 3  switch to desktop",
+        "shift + q  move window to previous desktop", "shift + z  move window to desktop on the left", "shift + x  move window to desktop on the right", "shift + 1 - 3  move window to desktop",
+        "e  switch to previous display", "f1 - f2  switch to display",
+        "shift + e  move window to previous display", "shift + f1 - f2  move window to display",
+        "esc  cancel",
+    ];
+
+    fn rebind(bindings: &mut [(Action, Option<Keybinding>)], action: Action, keys: &[&str]) {
+        let keys = keys.iter().map(|name| keys::parse_key(name).unwrap()).collect();
+        bindings.iter_mut().find(|(a, _)| *a == action).unwrap().1 = Some(Keybinding { keys, is_direct_mode: false });
+    }
+
+    /// The prompt and the command list after the hotkey are each there or not as the settings say:
+    /// together, the list under the prompt; the list alone starts at the top; neither shows nothing.
+    #[test]
+    fn the_prompt_and_the_list_come_and_go_on_their_own() {
+        let shown = |prompt: bool, list: bool| {
+            let settings = Settings { show_command_prompt: prompt, show_context_hints: list, ..Settings::default() };
+            activation_rows(&settings, &available()).map(|rows| rows.into_iter().map(|(keys, text)| format!("{keys}  {text}").trim().to_lowercase()).collect::<Vec<_>>())
+        };
+        let list: Vec<String> = DEFAULT.map(String::from).to_vec();
+        assert_eq!(Some([vec!["press a command key...".to_string()], list.clone()].concat()), shown(true, true));
+        assert_eq!(Some(vec!["press a command key...".to_string()]), shown(true, false));
+        assert_eq!(Some([vec![String::new()], list].concat()), shown(false, true));
+        assert_eq!(None, shown(false, false));
+    }
+
+    #[test]
+    fn the_command_list_puts_families_of_commands_on_one_row() {
+        assert_eq!(DEFAULT.to_vec(), rows(&settings::default_keybindings(), &available()));
+    }
+
+    /// A key bound to something else breaks the pattern of its family, which is listed command by
+    /// command again; the other families stay as they were.
+    #[test]
+    fn a_rebound_key_breaks_only_its_family() {
+        use crate::tree::Direction::*;
+        let mut bindings = settings::default_keybindings();
+        rebind(&mut bindings, Action::MoveFocus(Up), &["K"]);
+        rebind(&mut bindings, Action::SwitchToDesktop(1), &["D5"]);
+        rebind(&mut bindings, Action::IncreaseWidth, &["LeftAlt", "OemCloseBrackets"]);
+        let expected: Vec<String> = DEFAULT
+            .iter()
+            .flat_map(|&row| match row {
+                "arrows  move focus" => vec!["left  move focus left", "k  move focus up", "right  move focus right", "down  move focus down"],
+                "1 - 3  switch to desktop" => vec!["1  switch to desktop 1", "5  switch to desktop 2", "3  switch to desktop 3"],
+                // Each where the keys page has it: wider before the heights, narrower after them.
+                "[ / ]  make window narrower / wider" => vec!["alt + ]  make window wider"],
+                "; / '  make window shorter / taller" => vec![row, "[  make window narrower"],
+                row => vec![row],
+            })
+            .map(String::from)
+            .collect();
+        assert_eq!(expected, rows(&bindings, &available()));
+    }
+
+    /// What cannot be used now neither shows nor counts: a display that is not there does not break
+    /// the pattern of the others, two directions are a family still, and half a pair is not one.
+    #[test]
+    fn only_the_commands_that_can_be_used_count() {
+        use crate::tree::Direction::*;
+        let mut bindings = settings::default_keybindings();
+        rebind(&mut bindings, Action::SwitchToDisplay(5), &["K"]);
+        let available: Vec<Action> = available().into_iter().filter(|a| !matches!(a, Action::MoveFocus(Up | Down) | Action::DecreaseHeight)).collect();
+        let shown = rows(&bindings, &available);
+        assert!(shown.contains(&"f1 - f2  switch to display".to_string()) && shown.contains(&"arrows  move focus".to_string()), "{shown:?}");
+        assert!(shown.contains(&"'  make window taller".to_string()) && !shown.iter().any(|row| row.contains("shorter")), "{shown:?}");
+        // Commands that cannot be used are not listed at all.
+        assert_eq!(vec!["esc  cancel"], rows(&bindings, &[Action::Cancel]));
     }
 }

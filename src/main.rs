@@ -8,13 +8,14 @@
 mod app;
 mod flex;
 mod geom;
+mod grid;
 mod keys;
 mod layout;
 mod log;
 mod platform;
 #[cfg(test)]
 mod prop;
-mod segments;
+mod render;
 mod service;
 mod settings;
 mod theme;
@@ -30,7 +31,7 @@ fn main() {
         platform::attach_console();
         println!("\ntiler {} - a tiling window manager", env!("CARGO_PKG_VERSION"));
         if !has("--version") {
-            println!("\nUSAGE: tiler [-v] [--action NAME]\n\n    -v               log debug messages to tiler.log, next to settings.json\n    --action NAME    run an action in the running instance\n\nACTIONS:");
+            println!("\nUSAGE: tiler [-v] [--action NAME]\n\n    -v               log debug messages to tiler.log, next to settings.json\n    --action NAME    run a command in the running tiler\n\nCOMMANDS:");
             keys::Action::all().iter().for_each(|a| println!("    {:<28}{}", a.name, a.label));
             println!("    {:<28}Open the settings window", "Settings");
         }
@@ -57,6 +58,7 @@ fn main() {
     log::init(has("-v"));
     info!("tiler {} starting", env!("CARGO_PKG_VERSION"));
     theme::keep_old_sheet();
+    layout::keep_old_files();
     platform::run(app::App::new);
     if app::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
         // Through the shell, which starts us without administrator rights whether or not we have them now.

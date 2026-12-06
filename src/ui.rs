@@ -2,50 +2,9 @@
 
 use crate::geom::Rect;
 use crate::settings::Settings;
-use crate::tree::{NodeId, WindowId};
+use crate::tree::WindowId;
 
-/// How a panel holds its tiles: side by side, one above the other, or all in one place as tabs.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Shape {
-    Row,
-    Column,
-    Stack,
-}
-
-/// A strip above a nested panel. It stands for the panel, and each of its tabs for a child: the
-/// bar is what the whole panel is dragged by and dropped on, a tab is what one child is.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Bar {
-    pub panel: NodeId,
-    /// Drawn at the end of the bar (see `GRIP`).
-    pub shape: Shape,
-    pub rect: Rect,
-    /// DPI scale of the display the bar is on.
-    pub scale: f64,
-    pub tabs: Vec<Tab>,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct Tab {
-    pub node: NodeId,
-    pub title: String,
-    /// The window whose icon to show (the first one, for a panel).
-    pub window: Option<WindowId>,
-    /// On the path to the focused window; in a stack, the tab that shows, focused or not.
-    pub active: bool,
-}
-
-/// How much of the end of a bar (pixels, before scaling) is kept free of tabs: however many there
-/// are, there is somewhere to take hold of the panel as a whole.
-pub const GRIP: f64 = 28.0;
-
-/// How wide the tabs of a bar are: they share it equally (less the `GRIP`), up to a comfortable
-/// width, like browser tabs.
-pub fn tab_width(bar_width: i32, tabs: usize, scale: f64) -> i32 {
-    ((bar_width - (GRIP * scale) as i32) / tabs.max(1) as i32).min((240.0 * scale) as i32).max(1)
-}
-
-/// A rounded rectangle on screen (`rect` is its outer edge): focus highlight, drop preview or an empty slot.
+/// A rounded rectangle on screen (`rect` is its outer edge): focus highlight, drop preview, or a tile while something is dragged.
 /// The default one is empty and draws nothing: it keeps a place in a list of frames.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Frame {
@@ -59,6 +18,8 @@ pub struct Frame {
     pub fill: u8,
     /// Of the whole thing; below 255 while it fades in or out.
     pub opacity: u8,
+    /// Shown in its middle: of a drop preview, the window that will be there.
+    pub icon: Option<WindowId>,
 }
 
 /// An outline on its way to where it should be. It eases towards its target a little every frame, so a
@@ -73,7 +34,7 @@ pub struct Glide {
 }
 
 /// How fast things settle: every animation in the application covers about two thirds of what is left
-/// in this many seconds. Windows, outlines, bars, toasts and the settings window all use this one curve,
+/// in this many seconds. Windows, outlines, toasts and the settings window all use this one curve,
 /// which starts at once and can be re-aimed at any moment.
 pub const GLIDE_SECONDS: f64 = 0.06;
 
@@ -143,8 +104,7 @@ mod tests {
     use super::*;
 
     /// From anywhere to anywhere, in frames of any length: what is animated gets nearer with every
-    /// step, never goes past, and arrives. And tabs, however many, are a pixel wide at least and
-    /// together no wider than their bar, if they can be.
+    /// step, never goes past, and arrives.
     #[test]
     fn every_animation_arrives_and_never_overshoots() {
         crate::prop::check(3000, |rng| {
@@ -158,15 +118,12 @@ mod tests {
                 assert!(step < 2000, "{value} never reaches {goal}");
                 value = next;
             }
-            let (bar, tabs) = (rng.range(1, 6000), rng.below(60));
-            let width = tab_width(bar, tabs, [1.0, 1.5, 2.0][rng.below(3)]);
-            assert!(width >= 1 && (width == 1 || width as usize * tabs <= bar as usize), "{tabs} tabs of {width} on a bar of {bar}");
         });
     }
 
     #[test]
     fn outlines_glide_and_can_be_retargeted() {
-        let frame = |left| Frame { rect: Rect::new(left, 0, left + 100, 100), color: 0, width: 2, radius: 8, fill: 0, opacity: 255 };
+        let frame = |left| Frame { rect: Rect::new(left, 0, left + 100, 100), color: 0, width: 2, radius: 8, fill: 0, opacity: 255, icon: None };
         let mut glide = Glide::new(frame(0));
         assert_eq!(0, glide.frame().opacity);
         assert!(!glide.step(0.004) && (1..255).contains(&glide.frame().opacity), "fading in");
@@ -185,28 +142,12 @@ mod tests {
 /// A row of a toast: key combination (may be empty) and text. The first row is the headline.
 pub type ToastRow = (String, String);
 
-/// An entry of a popup menu: id, label, checked. `None` is a separator.
-pub type MenuItem<'a> = Option<(usize, &'a str, bool)>;
+/// An entry of a pop-up menu: id, label, checked, and whether it can be chosen (else greyed). `None` is a separator.
+pub type MenuItem<'a> = Option<(usize, &'a str, bool, bool)>;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Button {
-    Left,
-    Middle,
-    Right,
-}
-
-/// What the user did to the overlay or the settings window.
+/// What the user did to the settings window.
 #[derive(Debug)]
 pub enum UiEvent {
-    /// A tab (or the bar beside the tabs) was clicked.
-    Bar { panel: NodeId, tab: Option<NodeId>, button: Button },
-    /// A tab is being dragged, or the bar itself when it was grabbed beside the tabs (`tab` is none).
-    /// `to` is the place among the tabs it would be put down at, while it is carried along the bar.
-    BarDragging { panel: NodeId, tab: Option<NodeId>, to: Option<usize> },
-    /// The same, when the button is let go.
-    BarDropped { panel: NodeId, tab: Option<NodeId>, to: Option<usize> },
-    /// The drag was taken away (by Alt+Tab, say): nothing is dropped.
-    BarLetGo { panel: NodeId },
     /// Something happened in the settings window; meaningful only to `ConfigWindow::on_event`.
     Config(usize, u32),
 }

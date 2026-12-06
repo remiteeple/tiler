@@ -89,7 +89,7 @@ impl Flex {
         })
     }
 
-    /// Inserts an uninitialised (0, 0, 0) slot; cannot fail.
+    /// Inserts an uninitialised (0, 0, 0) item; cannot fail.
     pub fn insert_empty(&mut self, index: usize) {
         self.items.insert(index, FlexItem { width: 0.0, min: 0.0, max: 0.0 });
     }
@@ -115,6 +115,11 @@ impl Flex {
                 if !eq(c.width, closest) {
                     s.resize_item_unsafe(index, closest, Grow::Both, false)?;
                 }
+            }
+            // Exactly within limits: a hair under its least is clamped by the next layout, and a tile
+            // that ends on half a pixel would round the other way then than now.
+            for item in &mut s.items {
+                item.width = clamp(item.width, item.min, item.max);
             }
             Ok(())
         })

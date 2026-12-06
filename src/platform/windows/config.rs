@@ -1,7 +1,7 @@
-//! The settings window: dark, compact and drawn by hand, in the manner of a terminal UI (the look
-//! borrows from OpenCode: near-black, monospace, lower case, one warm accent). Rows are painted
-//! through `Canvas`; only text entry uses real (edit) controls. Changes are written to settings.json
-//! as they are made.
+//! The settings window: compact and drawn by hand in the palette and font of the theme, in the manner
+//! of a terminal UI (the terminal look borrows from OpenCode: near-black, monospace, lower case, one
+//! warm accent). Rows are painted by `render::settings`; only text entry uses real (edit) controls.
+//! Changes are written to settings.json as they are made.
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -10,22 +10,27 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::*;
 use windows_sys::Win32::Graphics::Gdi::*;
-use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, ChooseFontW, CC_FULLOPEN, CC_RGBINIT, CF_INITTOLOGFONTSTRUCT, CF_NOVERTFONTS, CF_SCREENFONTS, CHOOSECOLORW, CHOOSEFONTW};
+use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows_sys::Win32::UI::Controls::{SetWindowTheme, EM_SETCUEBANNER};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::overlay::{bar_face, Canvas, OPAQUE};
+use super::overlay::{colorref, show};
+#[cfg(test)]
+use super::overlay::Bitmap;
 use super::window::{self, wide};
 use super::{post, Msg};
+use crate::geom::{Point, Rect};
+use crate::grid::{Cell, Grid, Wide, MOST_COLUMNS, MOST_ROWS};
 use crate::keys::{self, Action, Key};
-use crate::layout::{self, GROUPINGS, LAYOUTS};
-use crate::segments::{Place, Segments, Wide, MOST_COLUMNS, MOST_ROWS};
+use crate::layout::{self, LAYOUTS};
+use crate::platform::Display;
+use crate::render::settings::{paint, Button, Field, Grab, Hit, Row, Screen, Subject, Value, View, EDITOR_BOTTOM, EDITOR_TOP, EDIT_TOPS, EXCLUSIONS, EXPERIMENTS, GRID, HEIGHT, KEYS, LAYOUTS_PAGE, LEFT, NAV_TOP, PAGES, RIGHT, SHARING, THEME, WIDTH};
+use crate::render::Canvas;
 use crate::settings::{self, Keybinding, Settings, COLORS, FLAGS, NUMBERS};
-// The greys of the palette read the same as COLORREFs, which is how the edit controls take them.
-use crate::theme::ink::{accent, BG, DIM, HOVER, MUTED, PANEL, RULE, TEXT};
+use crate::theme::ink::{bg, muted, rule, surface, text};
 use crate::theme::{self, Theme, CORNERS, LOOKS};
-use crate::ui::{approach, Clock, ConfigOutcome, UiEvent};
+use crate::ui::{ConfigOutcome, MenuItem, UiEvent};
 
 // What the window reports as `UiEvent::Config(event, argument)`; the argument is a page or a row.
 pub(super) const EV_NAV: usize = 1;
@@ -48,8 +53,16 @@ pub(super) const EV_EDIT: usize = 13;
 const EV_FILE: usize = 14;
 /// The window came to the front: what is on the clipboard may be something else by now.
 const EV_LOOK: usize = 15;
-/// The picture of the segments was used: a place was chosen in it, or the segments were given another shape there.
-pub(super) const EV_SEGMENTS: usize = 16;
+/// The picture of the grid was used: a cell was chosen in it, or the grid was given another shape there.
+pub(super) const EV_GRID: usize = 16;
+/// A button of the grid page (see `TOOLS`), or the same from its menu or with a key.
+pub(super) const EV_TOOL: usize = 17;
+/// A display was clicked on the grid page: which, counted from 0.
+pub(super) const EV_DISPLAY: usize = 18;
+/// The menu of the grid page was asked for: the grid's, and the chosen cell's too (1); at the mouse, or (2) where the keyboard is.
+pub(super) const EV_MENU: usize = 19;
+/// Ctrl+Z (0) and Ctrl+Y (1) on the grid page.
+pub(super) const EV_UNDO: usize = 20;
 
 const ID_SEARCH: usize = 1;
 const ID_PROCESSES: usize = 2;
@@ -59,708 +72,195 @@ const ID_SOURCE: usize = 4;
 const ID_CODE: usize = 5;
 
 pub(super) const CLASS_NAME: &str = "TilerSettings";
-const PAGES: [&str; 7] = ["general", "layout", "segmentation", "appearance", "keys", "exclusions", "sharing"];
-pub(super) const LAYOUTS_PAGE: usize = 1;
-pub(super) const SEGMENTS: usize = 2;
-/// Appearance, which the theme is part of.
-pub(super) const THEME: usize = 3;
-pub(super) const KEYS: usize = 4;
-pub(super) const EXCLUSIONS: usize = 5;
-pub(super) const SHARING: usize = 6;
-
-// The layout, in unscaled pixels.
-const WIDTH: i32 = 760;
-const HEIGHT: i32 = 576;
-const NAV: i32 = 168;
-const LEFT: i32 = NAV + 28;
-const RIGHT: i32 = WIDTH - 28;
-/// Both columns start on this line: the name on the left, the first row on the right.
-const TOP: i32 = 18;
-/// Where the pages are listed from.
-const NAV_TOP: i32 = TOP + ROW + 12;
-/// Values end here; the arrow of the row under the cursor goes into the margin after it.
-const VALUE_END: i32 = RIGHT - 16;
-const ROW: i32 = 28;
-const FOOT: i32 = HEIGHT - 62;
-/// The box of the editor, which takes the place of the rows; below it, a line for the path of the file.
-const EDITOR_TOP: i32 = TOP + ROW + 8;
-const EDITOR_BOTTOM: i32 = FOOT - ROW - 2;
-
 /// What is on each page: headings ("# ...") and under them the settings, by JSON name where there is one.
-const GENERAL: &[&str] = &["# startup", "Autostart", "ShowStartupWindow", "NotifyVirtualDesktopServiceIncompatibility", "# commands", "ShowContextHints", "SoundOnFailure", "# mouse", "ModifierMoveWindow", "ModifierMoveWindowAutoFocus", "# displays", "MultiMonitorSupport"];
-const LAYOUT: &[&str] = &["# new windows", "Policy", "Rules", "LayoutFile", "NewLayout", "ResetLayout", "AutoSplitCount", "AutoFloatNewWindows", "FloatGames", "GroupSimilarWindows", "Grouping", "# tiles", "AllocateNewPanelSpace", "AutoCollapsePanels", "WindowPadding", "# dragging", "DelayReposition", "ShowAffectedWindows", "ShowTiles"];
+const GENERAL: &[&str] = &["# startup", "Autostart", "ShowStartupWindow", "NotifyVirtualDesktopServiceIncompatibility", "# commands", "ShowCommandPrompt", "ShowContextHints", "SoundOnFailure", "# mouse", "ModifierMoveWindow", "ModifierMoveWindowAutoFocus"];
+/// The grid page starts with these; the rows of the chosen display's grid follow.
+const GRID_SETTINGS: &[&str] = &["MultiMonitorSupport"];
+const LAYOUT: &[&str] = &["# new windows", "Policy", "Rules", "LayoutFile", "NewLayout", "ResetLayout", "AutoSplitCount", "AutoFloatNewWindows", "FloatGames", "GroupSimilarWindows", "# tiles", "WindowPadding", "# dragging", "DelayReposition", "ShowAffectedWindows", "ShowTiles"];
 /// The theme and what it is made of are here too: one page for how things look.
 const APPEARANCE: &[&str] = &[
     "# theme", "Theme", "ThemeText", "ThemeFile", "NewTheme", "ResetTheme",
-    "# colors", "SystemAccentColor", "OverrideAccentColor", "CustomAccentColor",
-    "# tab bars", "PanelHeight", "ThemeFont", "ThemeColor0", "ThemeColor1", "ThemeColor2", "ThemeColor3", "ThemeColor4", "ThemeLength0", "ThemeLength1",
-    "# outline", "ShowFocus", "ShowFocusDuringAction", "ThemeColor5", "ThemeColor6", "ThemeLength2", "OutlineCorners",
+    "# colors", "ThemeColor0", "ThemeColor1", "ThemeColor2", "ThemeColor3", "ThemeColor4", "ThemeColor5", "ThemeColor6", "AccentColor", "CustomAccentColor",
+    "# outline", "ShowFocus", "ShowFocusDuringAction", "ThemeColor7", "ThemeColor8", "ThemeLength0", "OutlineCorners",
+    "# pop-ups", "ThemeColor9", "ThemeLength1", "ThemeLength2",
     "# motion", "AnimateWindowMovement",
 ];
-/// What a new way of splitting the display up starts as, where there is none to be like.
-fn usual_segments() -> Segments {
-    Segments::grid(3, 1, Wide::None, 50)
+/// What a new grid starts as, where there is none to be like.
+fn usual_grid() -> Grid {
+    Grid::regular(3, 1, Wide::None, 50)
 }
 
-/// What the picture of the segments takes of the segmentation page, above its rows.
-const PICTURE: i32 = 196;
-/// Settings the rows of the theme stand in for: they belong to the appearance page when a code is imported page by page.
-const BEHIND_THE_THEME: &[&str] = &["PanelFontSize", "OutlineWidth", "OverrideOutlineColor", "OutlineColor"];
+/// What the buttons of the grid page do, in the order they are shown (the chosen cell's three, then
+/// the grid's), and what its menu offers: each done one way, whichever way in it is asked for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Tool {
+    /// The cell split side by side, or one above the other: as it is seen, whichever way the display stands.
+    SplitAcross,
+    SplitDown,
+    DeleteCell,
+    NewGrid,
+    EvenOut,
+    DeleteGrid,
+}
+const TOOLS: [Tool; 6] = [Tool::SplitAcross, Tool::SplitDown, Tool::DeleteCell, Tool::NewGrid, Tool::EvenOut, Tool::DeleteGrid];
+
+/// What the buttons say, and what the foot of the window says of them. Where its column has other cells,
+/// a cell is split only along it: the other way, a column is added instead.
+const SPLIT_ACROSS: (&str, &str) = ("split left / right", "Splits this cell in two, side by side. The new cell goes on the right.");
+const SPLIT_DOWN: (&str, &str) = ("split top / bottom", "Splits this cell in two, one above the other. The new cell goes below.");
+const ADD_COLUMN: (&str, &str) = ("add a column", "Its column has other cells, so this adds a new column to the right of this one.");
+const ADD_ROW: (&str, &str) = ("add a row", "Its row has other cells, so this adds a new row below this one.");
+const DELETE_CELL: (&str, &str) = ("delete cell", "Deletes this cell. The one next to it takes its room.");
+const NEW_GRID: (&str, &str) = ("new grid", "Copies this grid to a new one that only this display uses.");
+const FIRST_GRID: [(&str, &str); 2] = [("new grid", "Adds a grid of three columns that only this display uses."), ("new grid", "Adds a grid of three rows that only this display uses.")];
+const EVEN_OUT: (&str, &str) = ("even out", "Makes the cells the same size, as far as the way they're split up allows.");
+const DELETE_GRID: (&str, &str) = ("delete grid", "Takes this grid off the list. Displays that used it have no grid then.");
+/// Why a button cannot be used, said in place of what it does; and what was done.
+const NO_GRID: &str = "There's no grid on this display. Choose one below, or click new grid.";
+const NO_CELL: &str = "Click a cell in the picture first.";
+const LAST_CELL: &str = "A grid keeps its last cell. To have no grid here, delete the grid instead.";
+const TOO_SMALL: &str = "This is too small to split any further.";
+const MOST: [&str; 4] = ["A display has up to six columns.", "A column has up to four cells.", "A display has up to six rows.", "A row has up to four cells."];
+const ALL_GRIDS: &str = "There can be up to twelve grids. Delete one to make another.";
+const NEW_GRID_NOTE: &str = "Added a grid that only this display uses. Shape it in the picture.";
+const DELETED_CELL: &str = "Deleted the cell. Ctrl+Z brings it back.";
+const DELETED_GRID: &str = "Deleted the grid. Displays that used it have none now. Ctrl+Z brings it back.";
+
+/// The grids, the one a display uses by default and those the displays chose: what Ctrl+Z on the grid page takes back.
+type Grids = (Vec<Grid>, i32, std::collections::BTreeMap<String, i32>);
+
+/// Settings the rows of the theme and the accent colour stand in for: they belong to the appearance
+/// page when a code is imported page by page.
+const BEHIND_THE_THEME: &[&str] = &["OutlineWidth", "OverrideOutlineColor", "OutlineColor", "SystemAccentColor", "OverrideAccentColor"];
+
+/// Where the accent colour comes from, as the appearance page offers it, with the two settings that
+/// say so: `SystemAccentColor` and `OverrideAccentColor`.
+const ACCENTS: [(&str, bool, bool); 3] = [("from the theme", false, false), ("from the system", true, false), ("custom", false, true)];
+
+/// Which of `ACCENTS` the settings have, whichever pair of the two they hold: a custom colour wins
+/// over the system's (see `theme::accent_of`).
+fn accent(settings: &Settings) -> usize {
+    if settings.override_accent_color { 2 } else { settings.system_accent_color as usize }
+}
 /// The keys page starts with these; the keybindings follow, by `SECTIONS`.
 const ACTIVATION: &[&str] = &["# activation", "Activation", "ActivateOnCapsLock"];
+/// What is still being tried out, and may change or go, by the system it belongs to. (Headings are
+/// lower case, where "windows" alone would read as the windows tiler tiles.)
+const EXPERIMENTAL: &[&str] = &["# microsoft windows", "NativeSnap"];
 
 type Allowed = fn(&Settings) -> bool;
 
 /// Settings that only matter while another allows it. They are listed under that one, indented, and
-/// greyed out while it rules them out.
+/// greyed out while it rules them out; the gap between windows is greyed out by one on another page.
 const DEPENDS: &[(&str, Allowed)] = &[
+    ("WindowPadding", |s| !s.native_snap),
     ("ModifierMoveWindowAutoFocus", |s| s.modifier_move_window),
     ("AutoSplitCount", |s| s.layout == "Classic" || layout::built_in(&s.layout).is_none()),
-    ("Grouping", |s| s.group_similar_windows),
     ("CustomAccentColor", |s| s.override_accent_color),
 ];
 
 type Shade = fn(&mut Theme) -> &mut u32;
 type Length = fn(&mut Theme) -> &mut i32;
 
-/// The colours of a theme, as the theme page lists them: the first five under the tab bars, the rest under the outline.
-const THEME_COLORS: [(&str, Shade); 7] = [
-    ("tab bar background", |t| &mut t.bar_background),
-    ("tab bar border", |t| &mut t.bar_border),
-    ("tab text", |t| &mut t.tab_text),
-    ("active tab", |t| &mut t.active_tab_background),
-    ("active tab text", |t| &mut t.active_tab_text),
-    ("outline of the focused window", |t| &mut t.focus_border),
-    ("drop preview", |t| &mut t.preview_border),
+/// The colours of a theme, as the theme page lists them: first the palette everything is painted
+/// with (the accent has rows of its own), then those of the outlines, then the pop-ups' border, which
+/// is the palette's lines and borders until the theme gives it its own.
+const THEME_COLORS: [(&str, Shade); 10] = [
+    ("background", |t| &mut t.palette.background),
+    ("raised surface", |t| &mut t.palette.surface),
+    ("hover", |t| &mut t.palette.hover),
+    ("lines and borders", |t| &mut t.palette.border),
+    ("text", |t| &mut t.palette.text),
+    ("muted text", |t| &mut t.palette.muted),
+    ("dim text", |t| &mut t.palette.dim),
+    ("outline color", |t| &mut t.focus_border),
+    ("drop preview color", |t| &mut t.preview_border),
+    ("border color", |t| t.hint_border.get_or_insert(t.palette.border)),
 ];
-/// Its lengths, in unscaled pixels: two of the tab bars, one of the outline.
-const THEME_LENGTHS: [(&str, Length); 3] = [("tab bar corners (px)", |t| &mut t.bar_radius), ("tab bar border (px)", |t| &mut t.bar_border_width), ("outline thickness (px)", |t| &mut t.focus_border_width)];
-
-/// The sections of the keybindings, in the order they are listed.
-const SECTIONS: [&str; 9] = ["general", "focus", "windows", "panels", "resize", "desktops", "move to desktop", "displays", "move to display"];
-
-/// The section (of `SECTIONS`) an action is listed in.
-fn section(action: Action) -> usize {
-    use Action::*;
-    match action {
-        ToggleManager | RefreshWorkspace | Cancel | ShowDesktop | NextSegmentation => 0,
-        MoveFocus(_) => 1,
-        Move(_) | Swap(_) | ToggleFloatingMode => 2,
-        CreateHorizontalPanel | CreateVerticalPanel | CreateStackPanel | PullWindowUp => 3,
-        IncreaseWidth | IncreaseHeight | DecreaseWidth | DecreaseHeight => 4,
-        SwitchToPreviousDesktop | SwitchToLeftDesktop | SwitchToRightDesktop | SwitchToDesktop(_) => 5,
-        MoveToPreviousDesktop | MoveToLeftDesktop | MoveToRightDesktop | MoveToDesktop(_) => 6,
-        SwitchToPreviousDisplay | SwitchToDisplay(_) => 7,
-        MoveToPreviousDisplay | MoveToDisplay(_) => 8,
-    }
-}
+/// Its lengths, in unscaled pixels, and the most each can be.
+const THEME_LENGTHS: [(&str, Length, i32); 3] = [
+    ("outline thickness (px)", |t| &mut t.focus_border_width, 64),
+    ("border thickness (px)", |t| &mut t.hint_border_width, theme::THICKEST_HINT_BORDER),
+    ("corner radius (px)", |t| &mut t.hint_radius, 64),
+];
 
 /// What a setting does, shown at the bottom while it is under the cursor: one short sentence.
 const HELP: &[(&str, &str)] = &[
-    ("Activation", "Press this, then a command key. Enter changes it, Del turns it off. Needs a modifier key."),
+    ("Activation", "Press this, then a command key. It needs a modifier key, like Ctrl or Alt."),
     ("ActivateOnCapsLock", "Tapping Caps Lock also starts a command."),
     ("Autostart", "Start tiler automatically when you sign in."),
     ("MultiMonitorSupport", "Turn this off to tile only your main display."),
     ("ModifierMoveWindow", "Hold Alt and drag anywhere in a window to move it."),
     ("ModifierMoveWindowAutoFocus", "Also focus the window when you move it this way."),
-    ("ShowContextHints", "After you press the hotkey, a popup lists the commands you can use."),
+    ("ShowCommandPrompt", "After you press the hotkey, a pop-up asks you to press a command key."),
+    ("ShowContextHints", "After you press the hotkey, a pop-up lists the commands you can use."),
     ("ShowStartupWindow", "Shows a reminder of the hotkey each time tiler starts."),
     ("SoundOnFailure", "Plays a beep when a command can't be done."),
     ("NotifyVirtualDesktopServiceIncompatibility", "Some versions of the system don't let tiler switch virtual desktops."),
-    ("AutoSplitCount", "Classic layout only. Once a panel has this many windows, the next one splits a window."),
-    ("AllocateNewPanelSpace", "New panels start with an empty slot for the next window you open."),
-    ("AutoCollapsePanels", "When a panel is down to one window, that window replaces the panel."),
-    ("DelayReposition", "Window: swap. Edge: beside. Bar: swap with the panel. Shift: tabs, or tiles a floating window."),
-    ("AutoFloatNewWindows", "New windows float until you tile them: drag to a screen edge or press the float key."),
-    ("FloatGames", "Games open floating, like dialogs. Press the float key if you want one tiled."),
+    ("AutoSplitCount", "Classic layout only. With this many windows in a row or column, the next splits a window."),
+    ("DelayReposition", "Shows where a dragged window will go. The others move when you drop it, not before."),
+    ("AutoFloatNewWindows", "New windows open floating. To tile one, drag it to a screen edge or press the float key."),
+    ("FloatGames", "Games and 3D apps open floating, like dialogs. Press the float key to tile one."),
     ("GroupSimilarWindows", "New windows open next to other windows from the same app."),
-    ("Grouping", "Put them side by side in one panel, or as tabs in one tile."),
     ("WindowPadding", "How much space to leave between windows."),
-    ("Theme", "Terminal looks like this window, System like the system itself. The rest are yours."),
-    ("ThemeText", "Everything this theme sets, as text you can change."),
+    ("Theme", "Terminal is dark and monospaced, System looks like the system itself. The rest are yours."),
+    ("ThemeText", "Opens everything this theme sets as text you can change."),
     ("ThemeFile", "Where this theme is kept. Click to show it in the file browser."),
-    ("NewTheme", "Makes a theme of your own that starts as a copy of this one."),
+    ("NewTheme", "Copies this theme to a new one of your own, and uses the copy."),
     ("ResetTheme", "Puts a built-in theme back as it came, or deletes one of yours. It asks first."),
-    ("Rules", "The rules this layout places new windows by, as text you can change."),
+    ("Rules", "Opens the rules this layout places new windows by, as text you can change."),
     ("LayoutFile", "Where this layout is kept. Click to show it in the file browser."),
-    ("NewLayout", "Makes a layout of your own that starts as a copy of this one."),
+    ("NewLayout", "Copies this layout to a new one of your own, and uses the copy."),
     ("ResetLayout", "Puts a built-in layout back as it came, or deletes one of yours. It asks first."),
-    ("Segmentation", "Fixed places that are there before their windows and stay, empty, when a window goes."),
-    ("SegmentEven", "Gives every column the same width, and the places of a column the same height."),
-    ("SegmentNew", "Adds a way to split the display up. The next segmentation key goes through them all."),
-    ("SegmentRemove", "Takes this one off the list. It asks first."),
-    ("Place", "Click a place in the picture, or go through them here. Drag one onto another to trade."),
-    ("PlaceColumn", "How much of the display its column takes. You can also drag the line beside it."),
-    ("PlaceRow", "How much of its column this place takes. You can also drag the line beside it."),
-    ("PlaceAddColumn", "Halves its column and puts a new one after it. A display has up to six."),
-    ("PlaceAddRow", "Halves this place and puts a new one after it. A column has up to four."),
-    ("PlaceRemove", "Takes this place away. The one before it gets its room."),
+    ("Grid", "The grid windows fill first on this display. An empty cell takes no room."),
+    ("Cell", "Click a cell to choose it, or go through them here. Right-click it for more."),
+    ("ColumnWidth", "Its column's share of the display's width. You can also drag the line beside it."),
+    ("CellHeight", "Its share of its column's height. You can also drag the line below it."),
+    ("RowHeight", "Its row's share of the display's height. You can also drag the line below it."),
+    ("CellWidth", "Its share of its row's width. You can also drag the line beside it."),
     ("Export", "Copies a code that holds your settings, your theme and your layout."),
     ("Clipboard", "The code found on the clipboard. Copy one anywhere, then click here to look again."),
     ("Import", "Takes this much of the code in place of what you have. It asks first."),
-    ("ThemeFont", "Click to choose the font of the tab titles and its size."),
     ("ThemeColor", "Click to pick a color."),
     ("ThemeLength", "In pixels, before the scaling of the display."),
-    ("AnimateWindowMovement", "Windows, outlines and tabs slide into place instead of jumping."),
+    ("AnimateWindowMovement", "Windows and outlines slide into place instead of jumping."),
     ("ShowFocus", "Draws an outline around the window you're working in."),
     ("ShowFocusDuringAction", "Shows the outline from the hotkey until you pick a command."),
-    ("ShowAffectedWindows", "Pause while dragging to see where the other windows will end up."),
-    ("ShowTiles", "While you drag, shows every tile and every empty space."),
-    ("PanelHeight", "Height of the tab strip above a panel. Set it to 0 to hide the tabs."),
-    ("OutlineCorners", "Match the window copies each window's corners. A theme's border-radius overrides this."),
-    ("SystemAccentColor", "It gets lightened where it would be too dark to read."),
-    ("OverrideAccentColor", "Uses your color instead of the system accent color."),
+    ("ShowAffectedWindows", "Pause while dragging to see where the other windows end up. A swap always shows both."),
+    ("ShowTiles", "While you drag, shows every tile."),
+    ("OutlineCorners", "Match the window copies each window's corners. A border-radius in the theme wins."),
+    ("AccentColor", "From the theme, the system, or the custom color below. Lightened if too dark to read."),
     ("CustomAccentColor", "Click to pick a color."),
+    ("NativeSnap", "Square corners and no gaps between tiles. The snap keys put a window on half the display."),
 ];
 
 /// What each layout that is built in does, in the order of `LAYOUTS`.
 const POLICY_HELP: [&str; 5] = [
-    "Picks for you: columns on wide or large displays, otherwise a main window and a stack.",
-    "New windows open beside the focused one. Full panels split.",
+    "Picks for you: columns on wide or large displays, else a main window and a column.",
+    "New windows open beside the focused one. Full rows and columns split.",
     "Fills the width with columns first, then adds rows inside them.",
     "Each new window takes half of the focused tile.",
-    "One big main window, with the others stacked next to it.",
+    "One big main window, with the others in a column next to it.",
 ];
 const OWN_LAYOUT_HELP: &str = "A layout of your own. Its rules are one row down.";
-const KEYS_HELP: &str = "Enter sets new keys, Del clears them. Direct means it works without the hotkey.";
-const IDLE: &str = "changes save automatically";
-/// Where the edit controls sit (search, processes, window classes), from the top.
-const EDIT_TOPS: [i32; 4] = [TOP + 5, TOP + ROW + 8, TOP + 2 * ROW + 176, EDITOR_TOP + 8];
+const KEYS_HELP: &str = "Keys marked direct work without pressing the hotkey first.";
+const IDLE: &str = "Changes save automatically.";
+/// What the pages without rows of their own say at the foot.
+const EXCLUSIONS_HELP: &str = "Never tiled. Regular expressions work. Pick a window adds the window you click next.";
+const GRID_HELP: &str = "Windows go in by number. Click a cell to choose it, or right-click it for more.";
+const NOT_TILED: &str = "Only the main display is tiled. Turn on tile on every display to tile this one too.";
+const SHARING_HELP: &str = "A code holds your settings, your theme and your layout. Only what you changed is in it.";
 /// How far the rows of a page travel when it is opened.
 const PAGE_SLIDE: f64 = 14.0;
-
-/// What the rows about a layout or a theme as a whole are about.
-#[derive(Clone, Copy, PartialEq)]
-enum Subject {
-    Layout,
-    Theme,
-}
-
-/// What a row edits.
-#[derive(Clone, Copy, PartialEq)]
-enum Field {
-    /// Nothing: the name of the section that follows.
-    Heading(&'static str),
-    Flag(usize),
-    Number(usize),
-    Autostart,
-    Activation,
-    Policy,
-    Grouping,
-    Corners,
-    Color(usize),
-    Binding(usize),
-    /// Which theme is in use, and what the one in use is made of (see `THEME_COLORS`, `THEME_LENGTHS`).
-    Theme,
-    ThemeFont,
-    ThemeColor(usize),
-    ThemeLength(usize),
-    /// Of the layout or the theme in use: its text in the editor, its file, a copy of it to make
-    /// one's own, and what was changed about it undone (or, if it is one's own, the whole of it).
-    Edit(Subject),
-    File(Subject),
-    New(Subject),
-    Reset(Subject),
-    /// The sharing page: the settings as a code, the code that is on the clipboard, and that code
-    /// taken in: all of it (0) or only the page before that number.
-    Export,
-    Clipboard,
-    Import(usize),
-    /// The segmentation page: which way of splitting the display up is in use, its places made
-    /// alike, another way like it, and it taken off the list. Then the place of it that is chosen:
-    /// which, the share its column has (0) and the share it has of its column (1), a column after
-    /// it (0) or a place after it in its column (1), and it taken away.
-    Segmentation,
-    SegmentEven,
-    SegmentNew,
-    SegmentRemove,
-    Place,
-    PlaceShare(usize),
-    PlaceAdd(usize),
-    PlaceRemove,
-}
-
-enum Value {
-    /// A heading has none.
-    None,
-    Toggle(bool),
-    /// One of several, or a number: shown between arrows.
-    Choice(String),
-    /// Something a click does, said on a button.
-    Button(String),
-    /// A path, or something else that is long: a click on it goes there.
-    Link(String),
-    Color(u32),
-    Keys { text: String, direct: bool },
-}
-
-struct Row {
-    field: Field,
-    label: String,
-    value: Value,
-    help: &'static str,
-    /// Listed under the setting it depends on, and greyed out unless that one lets it matter.
-    nested: bool,
-    enabled: bool,
-    /// Clicked once, and waiting to be clicked again before it does what cannot be undone.
-    armed: bool,
-}
-
-/// Something that can be clicked.
-#[derive(Clone, Copy, PartialEq)]
-enum Hit {
-    Nav(usize),
-    Row(usize),
-    Back(usize),
-    On(usize),
-    Clear(usize),
-    Direct(usize),
-    Reset,
-    /// The eyedropper of an ignore list.
-    Pick(usize),
-    /// A button of the editor (see `EV_EDIT`), and the path below it.
-    Edit(usize),
-    File,
-    /// In the picture of the segments: a place (its column and its row), and the line after a
-    /// column or after a row of it.
-    Place(usize, usize),
-    Line(usize, Option<usize>),
-}
-
-/// What the mouse holds in the picture of the segments.
-#[derive(Clone, Copy, PartialEq)]
-enum Grab {
-    /// The line after this column, or after this row of it.
-    Line(usize, Option<usize>),
-    /// A place: where the mouse took hold of it, and whether it has been carried off yet.
-    Place(usize, usize, (i32, i32), bool),
-}
-
-/// What the window procedure paints and interprets input against.
-#[derive(Default)]
-struct View {
-    scale: f64,
-    /// Regular and bold.
-    fonts: [isize; 2],
-    page: usize,
-    rows: Vec<Row>,
-    /// The row under the mouse or chosen with the arrow keys.
-    cursor: Option<usize>,
-    /// The first row shown, where there are more than fit; how far the rows are scrolled as drawn
-    /// now (unscaled pixels), which glides there; and what the wheel turned that was not yet a row.
-    scroll: usize,
-    scroll_y: f64,
-    wheel: i32,
-    /// The status has something to say about what was just done: it is shown in place of the help
-    /// of the row under the cursor, until the cursor moves on or something else is done.
-    notice: bool,
-    /// The row (a keybinding or the activation hotkey) waiting for its new keys.
-    capturing: Option<Field>,
-    status: String,
-    /// The width of a character, in pixels: the face is monospaced, so text can be measured by counting.
-    character: i32,
-    /// The marker of the page list and the highlight of the row under the cursor, as drawn now
-    /// (unscaled pixels from the top, and 0 to 255 for how visible the highlight is). Both glide.
-    marker_y: f64,
-    highlight_y: f64,
-    highlight_level: f64,
-    /// A page that was just opened arrives: its rows are this far (unscaled pixels) from where they
-    /// belong, and this visible (0 to 255). From the page above they come from above.
-    shift: f64,
-    fade: f64,
-    clock: Clock,
-    mouse: (i32, i32),
-    /// The ignore list (0: processes, 1: window classes) that gets the next window clicked, and the
-    /// window the eyedropper came back with.
-    picking: Option<usize>,
-    picked: isize,
-    /// The layout page or the appearance page shows its editor in place of its rows: what it is
-    /// editing, and the file that is kept in.
-    editing: bool,
-    editor_title: String,
-    editor_path: String,
-    /// "Reset to defaults" was clicked once, and waits to be clicked again.
-    reset_armed: bool,
-    /// The segmentation page draws the display as it is split up, to be clicked and dragged: the
-    /// size of the display and whether its columns are side by side; the way it is split up (while
-    /// a line is dragged, as that makes it) and its places in the order windows are put into them;
-    /// the place that is chosen; where the display is drawn; what the mouse holds; and what the
-    /// mouse made of the segments, for the application to take.
-    display: (i32, i32),
-    sideways: bool,
-    segments: Option<Segments>,
-    places: Vec<Place>,
-    selected: Option<(usize, usize)>,
-    picture: RECT,
-    grab: Option<Grab>,
-    edited: Option<Segments>,
-    /// Where things were painted last, topmost last.
-    hits: Vec<(RECT, Hit)>,
-}
 
 thread_local! {
     static VIEW: RefCell<View> = RefCell::new(View::default());
 }
 
-impl View {
-    /// The editor is open in place of the rows.
-    fn editor(&self) -> bool {
-        self.editing && (self.page == LAYOUTS_PAGE || self.page == THEME)
-    }
-
-    fn rows_top(&self) -> i32 {
-        match self.page {
-            KEYS => TOP + ROW + 12,
-            SEGMENTS => TOP + PICTURE + 10,
-            _ => TOP,
-        }
-    }
-
-    fn visible(&self) -> usize {
-        if self.editor() { 0 } else { ((FOOT - 6 - self.rows_top()) / ROW) as usize }
-    }
-
-    /// Where the highlight belongs: the top of the row under the cursor, if that row is in view.
-    fn highlight_goal(&self) -> Option<f64> {
-        let slot = self.cursor?.checked_sub(self.scroll).filter(|&slot| slot < self.visible())?;
-        Some((self.rows_top() + ROW * slot as i32) as f64)
-    }
-
-    /// Moves marker, page, rows and highlight a step towards where they belong; true once they are there.
-    fn step(&mut self, seconds: f64) -> bool {
-        let (marker, highlight, scroll) = ((NAV_TOP + ROW * self.page as i32) as f64, self.highlight_goal(), (ROW * self.scroll as i32) as f64);
-        self.marker_y = approach(self.marker_y, marker, seconds);
-        self.scroll_y = approach(self.scroll_y, scroll, seconds);
-        (self.shift, self.fade) = (approach(self.shift, 0.0, seconds), approach(self.fade, 255.0, seconds));
-        // Appearing, the highlight starts where it belongs; from row to row it travels.
-        if let Some(y) = highlight {
-            self.highlight_y = if self.highlight_level == 0.0 { y } else { approach(self.highlight_y, y, seconds) };
-        }
-        let level = if highlight.is_some() { 255.0 } else { 0.0 };
-        self.highlight_level = approach(self.highlight_level, level, seconds);
-        self.marker_y == marker && self.scroll_y == scroll && self.shift == 0.0 && self.fade == 255.0 && self.highlight_level == level && highlight.is_none_or(|y| self.highlight_y == y)
-    }
-
-    fn hit(&self, x: i32, y: i32) -> Option<Hit> {
-        self.hits.iter().rev().find(|(r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)).map(|h| h.1)
-    }
-
-    /// The mouse moved while it holds something in the picture of the segments: a line goes along,
-    /// a place is carried. False where it holds nothing.
-    fn carry(&mut self, x: i32, y: i32) -> bool {
-        let Some(grab) = self.grab else { return false };
-        self.mouse = (x, y);
-        match (grab, self.segments) {
-            (Grab::Line(column, row), Some(mut segments)) => {
-                // Where on the display the mouse is, along the way this line moves.
-                let (size, along_x) = ((self.picture.right - self.picture.left).max(1) as f64 / self.display.0.max(1) as f64, row.is_none() == self.sideways);
-                let at = if along_x { (x - self.picture.left) as f64 / size } else { (y - self.picture.top) as f64 / size };
-                // The two it runs between, from where the one starts to where the other ends.
-                let place = |column: usize, row: usize| self.places.iter().find(|place| (place.column, place.row) == (column, row)).map(|place| place.rect);
-                let pair = match row {
-                    None => place(column, 0).zip(place(column + 1, 0)),
-                    Some(row) => place(column, row).zip(place(column, row + 1)),
-                };
-                if let Some((first, second)) = pair {
-                    let (from, to) = if along_x { (first.left, second.right) } else { (first.top, second.bottom) };
-                    segments.divide(column, row, (at - from as f64) / (to - from).max(1) as f64);
-                    (self.segments, self.places) = (Some(segments), segments.preview(crate::geom::Rect::new(0, 0, self.display.0.max(1), self.display.1.max(1))));
-                }
-            }
-            (Grab::Place(column, row, from, carried), _) => {
-                // A few pixels are a click that was not quite still.
-                let off = (x - from.0).abs().max((y - from.1).abs()) > 4;
-                self.grab = Some(Grab::Place(column, row, from, carried || off));
-            }
-            _ => {}
-        }
-        true
-    }
-
-    /// The mouse let go of what it held in the picture. A line stays where it was taken to. A place
-    /// that was carried onto another trades places with it; one that was only clicked is the chosen one.
-    fn let_go(&mut self, x: i32, y: i32) {
-        match self.grab.take() {
-            Some(Grab::Line(..)) => self.edited = self.segments,
-            Some(Grab::Place(column, row, _, false)) => self.selected = Some((column, row)),
-            Some(Grab::Place(column, row, ..)) => {
-                let under = |r: &RECT| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
-                let onto = self.hits.iter().find_map(|(r, hit)| match *hit {
-                    Hit::Place(c, r2) if under(r) && (c, r2) != (column, row) => Some((c, r2)),
-                    _ => None,
-                });
-                if let (Some(onto), Some(mut segments)) = (onto, self.segments) {
-                    segments.trade((column, row), onto);
-                    // It is still the chosen one, where it is now.
-                    (self.edited, self.selected) = (Some(segments), Some(if onto.0 == column { onto } else { (onto.0, row) }));
-                }
-            }
-            None => {}
-        }
-    }
-
-    /// Puts the cursor on the row under the mouse: the one that is there once the rows have come to
-    /// rest, so that the highlight stays with the mouse while they scroll.
-    fn hover(&mut self) {
-        let (x, y) = ((self.mouse.0 as f64 / self.scale) as i32, (self.mouse.1 as f64 / self.scale) as i32);
-        let slot = (y - self.rows_top()).div_euclid(ROW);
-        let row = self.scroll + slot.max(0) as usize;
-        if (LEFT - 12..RIGHT + 12).contains(&x) && (0..self.visible() as i32).contains(&slot) && self.rows.get(row).is_some_and(|row| !matches!(row.field, Field::Heading(_))) {
-            self.notice &= self.cursor == Some(row);
-            self.cursor = Some(row);
-        }
-    }
-
-    /// Moves the row cursor (keyboard) and keeps it in view. Headings are passed over.
-    fn move_cursor(&mut self, by: isize) {
-        if self.visible() == 0 {
-            return; // the editor is open
-        }
-        let heading = |row: usize| matches!(self.rows.get(row), Some(Row { field: Field::Heading(_), .. }));
-        let direction = if self.cursor.is_none() || by > 0 { 1 } else { -1 };
-        let mut next = self.cursor.map_or(0, |c| c.saturating_add_signed(by)).min(self.rows.len().saturating_sub(1));
-        while heading(next) {
-            next = next.wrapping_add_signed(direction);
-        }
-        if next >= self.rows.len() {
-            return; // nothing but headings that way
-        }
-        (self.cursor, self.notice) = (Some(next), false);
-        // Along with its heading, where that is the row above.
-        let first = if next > 0 && heading(next - 1) { next - 1 } else { next };
-        self.scroll = self.scroll.clamp((next + 1).saturating_sub(self.visible()), first);
-    }
-}
-
-fn paint(view: &mut View, canvas: &mut Canvas) {
-    let (scale, mouse, [regular, bold]) = (view.scale, view.mouse, view.fonts);
-    let s = move |v: i32| (v as f64 * scale).round() as i32;
-    let rect = move |left: i32, top: i32, right: i32, bottom: i32| RECT { left: s(left), top: s(top), right: s(right), bottom: s(bottom) };
-    let over = move |r: &RECT| (r.left..r.right).contains(&mouse.0) && (r.top..r.bottom).contains(&mouse.1);
-    let lit = |r: &RECT, idle: u32, hot: u32| OPAQUE | if over(r) { hot } else { idle };
-    let line = s(1).max(1);
-    // The page itself, as opposed to what is around it: on its way in while it has just been opened.
-    let (dy, level) = (view.shift.round() as i32, (view.fade as u32).min(255));
-    let ink = move |color: u32| level << 24 | color;
-    let lit_ink = |r: &RECT, idle: u32, hot: u32| ink(if over(r) { hot } else { idle });
-    let mut hits = Vec::new();
-
-    canvas.rounded(rect(0, 0, WIDTH, HEIGHT), 0, 0, 0, OPAQUE | BG);
-    canvas.rounded(RECT { left: s(NAV), top: 0, right: s(NAV) + line, bottom: s(HEIGHT) }, 0, 0, 0, OPAQUE | RULE);
-    canvas.text(bold, "tiler", rect(28, TOP, NAV, TOP + ROW), OPAQUE | accent(), DT_VCENTER);
-    // The one accent mark: it travels to the page that is open.
-    let marker = view.marker_y.round() as i32;
-    canvas.rounded(rect(14, marker + 6, 17, marker + ROW - 6), line, 0, 0, OPAQUE | accent());
-    for (i, name) in PAGES.iter().enumerate() {
-        let y = NAV_TOP + ROW * i as i32;
-        let item = rect(0, y, NAV, y + ROW);
-        canvas.text(regular, name, rect(28, y, NAV, y + ROW), if i == view.page { OPAQUE | TEXT } else { lit(&item, MUTED, TEXT) }, DT_VCENTER);
-        hits.push((item, Hit::Nav(i)));
-    }
-    // What the keyboard does, where a terminal program would say it.
-    for (i, (key, does)) in [("\u{2191}\u{2193}", "move"), ("\u{2190}\u{2192}", "change"), ("tab", "next page"), ("esc", "close")].iter().enumerate() {
-        let y = HEIGHT - 20 - 22 * (4 - i as i32);
-        canvas.text(regular, key, rect(28, y, 68, y + 22), OPAQUE | MUTED, DT_VCENTER);
-        canvas.text(regular, does, rect(68, y, NAV, y + 22), OPAQUE | DIM, DT_VCENTER);
-    }
-
-    // The highlight is one thing that moves from row to row, not a state of each row.
-    if view.highlight_level > 0.0 {
-        let y = view.highlight_y.round() as i32 + dy;
-        canvas.rounded(rect(LEFT - 12, y + 1, RIGHT + 12, y + ROW - 1), s(5), 0, 0, (view.highlight_level as u32 * level / 255) << 24 | HOVER);
-    }
-    let (top, visible, character) = (view.rows_top() + dy, view.visible(), view.character.max(1));
-    let (bottom, scrolled) = (top + ROW * visible as i32, view.scroll_y.round() as i32);
-    for (index, row) in view.rows.iter().enumerate() {
-        let y = top + ROW * index as i32 - scrolled;
-        if y + ROW <= top || y >= bottom {
-            continue;
-        }
-        if let Field::Heading(title) = row.field {
-            // A section: its name, and a rule from there to the end of the row.
-            canvas.text(regular, title, rect(LEFT, y, RIGHT, y + ROW), ink(MUTED), DT_VCENTER);
-            let (start, middle) = (s(LEFT + 10) + title.chars().count() as i32 * character, s(y + ROW / 2));
-            canvas.rounded(RECT { left: start, top: middle, right: s(RIGHT), bottom: middle + line }, 0, 0, 0, ink(RULE));
-            continue;
-        }
-        hits.push((rect(LEFT - 12, y.max(top), RIGHT + 12, (y + ROW).min(bottom)), Hit::Row(index)));
-        // What depends on the setting above it stands under it, greyed out while it cannot be changed.
-        let (left, current) = (LEFT + if row.nested { 18 } else { 0 }, view.cursor == Some(index) && row.enabled);
-        let tone = |color: u32| ink(if row.enabled { color } else { DIM });
-        let value = rect(LEFT + 200, y, VALUE_END, y + ROW);
-        // The label gets what its value leaves.
-        let label_end = match &row.value {
-            Value::None | Value::Toggle(_) => VALUE_END - 40,
-            Value::Choice(text) | Value::Button(text) => VALUE_END - 40 - (text.chars().count() as f64 * character as f64 / scale) as i32,
-            Value::Link(_) => left + (row.label.chars().count() as f64 * character as f64 / scale) as i32 + 4,
-            Value::Color(_) => VALUE_END - 100,
-            Value::Keys { .. } => LEFT + 300,
-        };
-        canvas.text(regular, &row.label, rect(left, y, label_end, y + ROW), tone(if current { 0xFFFFFF } else { TEXT }), DT_VCENTER | DT_END_ELLIPSIS);
-        match &row.value {
-            Value::None => {}
-            Value::Toggle(on) => canvas.text(regular, if *on { "on" } else { "off" }, value, tone(if *on { accent() } else { DIM }), DT_RIGHT | DT_VCENTER),
-            Value::Choice(text) => {
-                canvas.text(regular, text, value, tone(TEXT), DT_RIGHT | DT_VCENTER);
-                if current {
-                    // Arrows only where they can be used: around the value of the row under the cursor.
-                    let start = value.right - text.chars().count() as i32 * character;
-                    let (back, on) = (RECT { left: start - s(22), right: start - s(2), ..value }, RECT { left: value.right + s(2), right: value.right + s(22), ..value });
-                    canvas.text(regular, "\u{2039}", back, lit_ink(&back, MUTED, accent()), DT_CENTER | DT_VCENTER);
-                    canvas.text(regular, "\u{203A}", on, lit_ink(&on, MUTED, accent()), DT_CENTER | DT_VCENTER);
-                    hits.extend([(back, Hit::Back(index)), (on, Hit::On(index))]);
-                }
-            }
-            Value::Button(label) => {
-                let width = (label.chars().count() as f64 * character as f64 / scale) as i32 + 26;
-                let chip = rect(VALUE_END - width, y + 4, VALUE_END, y + ROW - 4);
-                canvas.rounded(chip, s(5), line, ink(if row.armed { accent() } else { RULE }), ink(if current { BG } else { PANEL }));
-                canvas.text(regular, label, chip, if row.armed { ink(accent()) } else { tone(TEXT) }, DT_CENTER | DT_VCENTER);
-            }
-            Value::Link(text) => canvas.text(regular, text, RECT { left: s(label_end + 16), ..value }, tone(if current { TEXT } else { MUTED }), DT_RIGHT | DT_VCENTER | DT_PATH_ELLIPSIS),
-            Value::Color(color) => {
-                canvas.rounded(rect(VALUE_END - 80, y + 8, VALUE_END - 68, y + 20), s(3), line, ink(RULE), tone(*color));
-                canvas.text(regular, &format!("#{color:06x}"), value, tone(TEXT), DT_RIGHT | DT_VCENTER);
-            }
-            Value::Keys { text, direct } => {
-                let (keys, tag, clear) = (rect(LEFT + 300, y, VALUE_END - 90, y + ROW), rect(VALUE_END - 78, y, VALUE_END - 22, y + ROW), rect(VALUE_END - 16, y, VALUE_END + 6, y + ROW));
-                // Only a keybinding can be direct: the activation hotkey is what the others do without.
-                let binding = matches!(row.field, Field::Binding(_));
-                if view.capturing == Some(row.field) {
-                    canvas.text(regular, "press the new keys\u{2026}", keys, ink(accent()), DT_RIGHT | DT_VCENTER);
-                } else {
-                    let (text, color) = if text.is_empty() { ("none", DIM) } else { (text.as_str(), TEXT) };
-                    canvas.text(regular, text, keys, ink(color), DT_RIGHT | DT_VCENTER | DT_END_ELLIPSIS);
-                }
-                if binding && (*direct || current) {
-                    canvas.text(regular, "direct", tag, if *direct { ink(accent()) } else { lit_ink(&tag, DIM, TEXT) }, DT_CENTER | DT_VCENTER);
-                }
-                if current {
-                    canvas.text(regular, "\u{00D7}", clear, lit_ink(&clear, MUTED, TEXT), DT_CENTER | DT_VCENTER);
-                    hits.push((clear, Hit::Clear(index)));
-                    hits.extend(binding.then_some((tag, Hit::Direct(index))));
-                }
-            }
-        }
-    }
-    if view.rows.len() > visible {
-        let (track, count) = (ROW * visible as i32, view.rows.len() as i32);
-        let thumb = rect(RIGHT + 18, top + track * scrolled / (ROW * count), RIGHT + 21, top + track * (scrolled + ROW * visible as i32) / (ROW * count));
-        canvas.rounded(thumb, line, 0, 0, ink(DIM));
-    }
-
-    // Rows on their way into view or out of it are cut off where the list ends: what is above and
-    // below the list is painted after them.
-    for (from, to) in [(0, s(top)), (s(bottom), s(HEIGHT))] {
-        canvas.rounded(RECT { left: s(NAV) + line, top: from, right: s(WIDTH), bottom: to }, 0, 0, 0, OPAQUE | BG);
-    }
-
-    // The frames around the edit controls.
-    let frame = |canvas: &mut Canvas, r: RECT| canvas.rounded(r, s(6), line, ink(RULE), ink(PANEL));
-    match view.page {
-        LAYOUTS_PAGE | THEME if view.editing => {
-            // The editor: the buttons that end it, what is being edited, the box, and where the text is kept.
-            let (mut right, character) = (RIGHT + 12, view.character.max(1));
-            for (which, label) in [(2, "apply"), (1, "discard"), (0, "back")] {
-                let width = (label.len() as f64 * character as f64 / scale) as i32 + 26;
-                let chip = rect(right - width, TOP + 3 + dy, right, TOP + ROW - 3 + dy);
-                canvas.rounded(chip, s(5), line, ink(RULE), ink(if over(&chip) { HOVER } else { PANEL }));
-                canvas.text(regular, label, chip, ink(if which == 2 { accent() } else { TEXT }), DT_CENTER | DT_VCENTER);
-                hits.push((chip, Hit::Edit(which)));
-                right -= width + 8;
-            }
-            canvas.text(bold, &view.editor_title, rect(LEFT, TOP + dy, right, TOP + ROW + dy), ink(TEXT), DT_VCENTER | DT_END_ELLIPSIS);
-            frame(canvas, rect(LEFT - 12, EDITOR_TOP + dy, RIGHT + 12, EDITOR_BOTTOM + dy));
-            let path = rect(LEFT - 12, EDITOR_BOTTOM + 2 + dy, RIGHT + 12, EDITOR_BOTTOM + ROW - 2 + dy);
-            canvas.text(regular, &view.editor_path, RECT { left: s(LEFT), right: s(RIGHT), ..path }, lit_ink(&path, MUTED, TEXT), DT_VCENTER | DT_PATH_ELLIPSIS);
-            hits.push((path, Hit::File));
-        }
-        SEGMENTS => {
-            // The display, as large as fits above the rows, and the places it is split up into:
-            // numbered in the order windows are put into them, and there to be clicked and dragged.
-            frame(canvas, rect(LEFT - 12, TOP + dy, RIGHT + 12, TOP + PICTURE + dy));
-            let (wide, high) = (view.display.0.max(1), view.display.1.max(1));
-            let size = (s(RIGHT - LEFT) as f64 / wide as f64).min(s(PICTURE - 20) as f64 / high as f64);
-            let (width, height) = ((wide as f64 * size) as i32, (high as f64 * size) as i32);
-            let (left, top) = (s(LEFT) + (s(RIGHT - LEFT) - width) / 2, s(TOP + 10 + dy) + (s(PICTURE - 20) - height) / 2);
-            let picture = RECT { left, top, right: left + width, bottom: top + height };
-            let at = |along: i32| (along as f64 * size) as i32;
-            let on = |r: &crate::geom::Rect| RECT { left: left + at(r.left), top: top + at(r.top), right: left + at(r.right), bottom: top + at(r.bottom) };
-            let inset = |r: RECT, by: i32| RECT { left: r.left + by, top: r.top + by, right: r.right - by, bottom: r.bottom - by };
-            let carried = match view.grab {
-                Some(Grab::Place(column, row, from, true)) => Some((column, row, from)),
-                _ => None,
-            };
-            for (order, place) in view.places.iter().enumerate() {
-                let (whole, here) = (on(&place.rect), (place.column, place.row));
-                let (chosen, moving) = (view.selected == Some(here), carried.is_some_and(|(column, row, _)| (column, row) == here));
-                // What a carried place is over is where it would go; otherwise what the mouse is over can be taken.
-                let lit = over(&whole) && !moving && (carried.is_some() || view.grab.is_none());
-                let tile = inset(whole, s(3));
-                canvas.rounded(tile, s(4), if chosen { 2 * line } else { line }, ink(if chosen || lit && carried.is_some() { accent() } else { RULE }), ink(if lit { HOVER } else { BG }));
-                canvas.text(regular, &(order + 1).to_string(), tile, ink(if moving { DIM } else if chosen { accent() } else { MUTED }), DT_CENTER | DT_VCENTER);
-                hits.push((whole, Hit::Place(place.column, place.row)));
-            }
-            // The lines between the columns and between the rows of a column, above the places they run between.
-            let place = |column: usize, row: usize| view.places.iter().find(|place| (place.column, place.row) == (column, row)).map(|place| on(&place.rect));
-            let grip = s(4);
-            let columns = view.segments.map_or(Vec::new(), |segments| segments.columns().iter().map(|column| column.rows().len()).collect());
-            for (column, &rows) in columns.iter().enumerate() {
-                let mut lines: Vec<(RECT, Option<usize>)> = Vec::new();
-                if let Some(r) = place(column, 0).filter(|_| column + 1 < columns.len()) {
-                    lines.push((if view.sideways { RECT { left: r.right - grip, right: r.right + grip, top: picture.top, bottom: picture.bottom } } else { RECT { top: r.bottom - grip, bottom: r.bottom + grip, left: picture.left, right: picture.right } }, None));
-                }
-                for row in 0..rows.saturating_sub(1) {
-                    if let Some(r) = place(column, row) {
-                        lines.push((if view.sideways { RECT { top: r.bottom - grip, bottom: r.bottom + grip, ..r } } else { RECT { left: r.right - grip, right: r.right + grip, ..r } }, Some(row)));
-                    }
-                }
-                for (r, row) in lines {
-                    // Shown where the mouse can take it, and while it has.
-                    if view.grab == Some(Grab::Line(column, row)) || view.grab.is_none() && over(&r) {
-                        let along_x = row.is_none() == view.sideways;
-                        canvas.rounded(if along_x { RECT { left: r.left + grip - line, right: r.left + grip + line, ..r } } else { RECT { top: r.top + grip - line, bottom: r.top + grip + line, ..r } }, line, 0, 0, ink(accent()));
-                    }
-                    hits.push((r, Hit::Line(column, row)));
-                }
-            }
-            // A place that is carried goes with the mouse.
-            if let Some((column, row, from)) = carried {
-                if let Some(r) = place(column, row) {
-                    let (r, by) = (inset(r, s(3)), (mouse.0 - from.0, mouse.1 - from.1));
-                    canvas.rounded(RECT { left: r.left + by.0, top: r.top + by.1, right: r.right + by.0, bottom: r.bottom + by.1 }, s(4), 2 * line, ink(accent()), (level * 150 / 255) << 24 | HOVER);
-                }
-            }
-            if view.places.is_empty() {
-                canvas.text(regular, "not split up: tiles are made as windows come", picture, ink(DIM), DT_CENTER | DT_VCENTER);
-            }
-            view.picture = picture;
-        }
-        KEYS => frame(canvas, rect(LEFT - 12, TOP + dy, LEFT + 268, TOP + ROW + dy)),
-        EXCLUSIONS => {
-            canvas.text(regular, "processes", rect(LEFT, TOP + dy, RIGHT, TOP + ROW + dy), ink(MUTED), DT_VCENTER);
-            frame(canvas, rect(LEFT - 12, TOP + ROW + dy, RIGHT + 12, TOP + ROW + 156 + dy));
-            canvas.text(regular, "window classes", rect(LEFT, TOP + ROW + 168 + dy, RIGHT, TOP + 2 * ROW + 168 + dy), ink(MUTED), DT_VCENTER);
-            frame(canvas, rect(LEFT - 12, TOP + 2 * ROW + 168 + dy, RIGHT + 12, TOP + 2 * ROW + 324 + dy));
-            // The eyedroppers, one for each list.
-            for (list, top) in [TOP, TOP + ROW + 168].into_iter().enumerate() {
-                let link = rect(RIGHT - 130, top + dy, RIGHT + 12, top + ROW + dy);
-                let color = if view.picking == Some(list) { ink(accent()) } else { lit_ink(&link, MUTED, TEXT) };
-                canvas.text(regular, "pick a window", RECT { right: s(RIGHT), ..link }, color, DT_RIGHT | DT_VCENTER);
-                hits.push((link, Hit::Pick(list)));
-            }
-        }
-        _ => {}
-    }
-
-    canvas.rounded(RECT { left: s(LEFT - 12), top: s(FOOT), right: s(RIGHT + 12), bottom: s(FOOT) + line }, 0, 0, 0, OPAQUE | RULE);
-    let help = view.cursor.and_then(|c| view.rows.get(c)).map(|row| row.help).filter(|help| !help.is_empty() && !view.notice && !view.editor());
-    canvas.text(regular, help.unwrap_or(&view.status), rect(LEFT, FOOT + 10, RIGHT - 150, HEIGHT - 6), OPAQUE | MUTED, DT_WORDBREAK);
-    let reset = rect(RIGHT - 140, FOOT + 6, RIGHT + 12, FOOT + 28);
-    let (label, color) = if view.reset_armed { ("click again", OPAQUE | accent()) } else { ("reset to defaults", lit(&reset, DIM, TEXT)) };
-    canvas.text(regular, label, RECT { right: s(RIGHT), ..reset }, color, DT_RIGHT | DT_VCENTER);
-    hits.push((reset, Hit::Reset));
-    view.hits = hits;
+/// What is wrong with text in the editor, as a sentence at the foot of the window.
+fn sentence(problem: &str) -> String {
+    let mut letters = problem.chars();
+    letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect::<String>() + ".")
 }
 
 unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -783,13 +283,13 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 // Never painted while the state is being changed; skip the frame if it ever happens.
                 if let (Ok(mut view), Some(mut canvas)) = (view.try_borrow_mut(), Canvas::new(client.right, client.bottom)) {
                     paint(&mut view, &mut canvas);
-                    BitBlt(dc, 0, 0, client.right, client.bottom, canvas.dc, 0, 0, SRCCOPY);
+                    show(dc, &canvas, client);
                 }
             });
             EndPaint(hwnd, &ps);
         }
         WM_ERASEBKGND => return 1,
-        // What the mouse holds in the picture of the segments goes with it.
+        // What the mouse holds in the picture of the grid goes with it.
         WM_MOUSEMOVE if VIEW.with_borrow_mut(|view| view.carry(x, y)) => _ = InvalidateRect(hwnd, null(), 0),
         WM_MOUSEMOVE => {
             let changed = VIEW.with_borrow_mut(|view| {
@@ -797,6 +297,8 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 view.mouse = (x, y);
                 let (now, cursor) = (view.hit(x, y), view.cursor);
                 view.hover();
+                // A button that comes under the mouse says what it does, in place of what was just done.
+                view.notice &= before == now || !matches!(now, Some(Hit::Button(_)));
                 before != now || cursor != view.cursor
             });
             if changed {
@@ -811,11 +313,11 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_LBUTTONDOWN => {
             SetFocus(hwnd);
-            // A line or a place of the picture is taken hold of, wherever the mouse goes with it.
+            // A line or a cell of the picture is taken hold of, wherever the mouse goes with it.
             let held = VIEW.with_borrow_mut(|view| {
                 view.grab = match view.hit(x, y) {
                     Some(Hit::Line(column, row)) => Some(Grab::Line(column, row)),
-                    Some(Hit::Place(column, row)) => Some(Grab::Place(column, row, (x, y), false)),
+                    Some(Hit::Cell(column, row)) => Some(Grab::Cell(column, row, (x, y), false)),
                     _ => None,
                 };
                 view.grab.is_some()
@@ -828,12 +330,12 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         WM_LBUTTONUP if VIEW.with_borrow(|view| view.grab.is_some()) => {
             VIEW.with_borrow_mut(|view| view.let_go(x, y));
             ReleaseCapture();
-            event(EV_SEGMENTS, 0);
+            event(EV_GRID, 0);
         }
         // Taken from us in the middle of it (0x0215: WM_CAPTURECHANGED): nothing is held, nothing changed.
         0x0215 => {
             if VIEW.with_borrow_mut(|view| view.grab.take().is_some()) {
-                event(EV_SEGMENTS, 0);
+                event(EV_GRID, 0);
             }
         }
         // A line shows which way it goes.
@@ -863,8 +365,35 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             Some(Hit::Pick(list)) => event(EV_PICK, list),
             Some(Hit::Edit(which)) => event(EV_EDIT, which),
             Some(Hit::File) => event(EV_FILE, 0),
-            Some(Hit::Place(..) | Hit::Line(..)) | None => {}
+            Some(Hit::Display(display)) => event(EV_DISPLAY, display),
+            Some(Hit::Button(tool)) => event(EV_TOOL, tool),
+            Some(Hit::Cell(..) | Hit::Line(..)) | None => {}
         },
+        // The menu of the grid page: a right click on a cell, which is then the chosen one, or on the
+        // picture around the cells; or the menu key or Shift+F10 (-1), for the chosen cell.
+        WM_CONTEXTMENU => {
+            let which = VIEW.with_borrow_mut(|view| {
+                let mut at = POINT { x, y };
+                ScreenToClient(hwnd, &mut at);
+                let picture = view.picture;
+                match view.hit(at.x, at.y) {
+                    _ if view.page != GRID => None,
+                    _ if lparam == -1 => Some(2 | !view.cells.is_empty() as usize),
+                    Some(Hit::Cell(column, row)) => {
+                        view.selected = Some((column, row));
+                        Some(1)
+                    }
+                    _ => ((picture.left..picture.right).contains(&at.x) && (picture.top..picture.bottom).contains(&at.y)).then_some(0),
+                }
+            });
+            match which {
+                Some(which) => {
+                    InvalidateRect(hwnd, null(), 0);
+                    event(EV_MENU, which);
+                }
+                None => return DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
         WM_MOUSEWHEEL => {
             VIEW.with_borrow_mut(|view| {
                 // A notch of the wheel (120) is three rows. A touchpad sends it in small parts, which add up.
@@ -884,6 +413,12 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 (VK_ESCAPE, _) if VIEW.with_borrow(|view| view.editor()) => event(EV_EDIT, 0),
                 (VK_ESCAPE, _) => event(EV_CLOSE, 0),
                 (VK_TAB, _) => event(EV_NAV, (page + if GetKeyState(VK_SHIFT as i32) < 0 { PAGES.len() - 1 } else { 1 }) % PAGES.len()),
+                // On the grid page a digit chooses a display, the chosen cell goes, and what was changed
+                // there is taken back or done again.
+                (key @ 0x31..=0x39, _) if page == GRID => event(EV_DISPLAY, (key - 0x31) as usize),
+                (VK_DELETE | VK_BACK, _) if page == GRID => event(EV_TOOL, Tool::DeleteCell as usize),
+                (0x5A /* Z */, _) if page == GRID && GetKeyState(VK_CONTROL as i32) < 0 => event(EV_UNDO, (GetKeyState(VK_SHIFT as i32) < 0) as usize),
+                (0x59 /* Y */, _) if page == GRID && GetKeyState(VK_CONTROL as i32) < 0 => event(EV_UNDO, 1),
                 (VK_UP | VK_DOWN, _) => {
                     VIEW.with_borrow_mut(|view| view.move_cursor(if wparam as u16 == VK_UP { -1 } else { 1 }));
                     redraw();
@@ -902,9 +437,9 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         },
         WM_CTLCOLOREDIT => {
             let dc = wparam as HDC;
-            SetTextColor(dc, TEXT);
-            SetBkColor(dc, PANEL);
-            SetDCBrushColor(dc, PANEL);
+            SetTextColor(dc, colorref(text()));
+            SetBkColor(dc, colorref(surface()));
+            SetDCBrushColor(dc, colorref(surface()));
             return GetStockObject(DC_BRUSH) as LRESULT;
         }
         WM_CLOSE => event(EV_CLOSE, 0),
@@ -966,15 +501,22 @@ pub struct ConfigWindow {
     autostart: bool,
     saved_autostart: bool,
     custom_colors: [u32; 16],
+    /// The font of the edit controls, which are the system's and take one of its making.
+    font: std::cell::Cell<isize>,
+    /// Every display that is connected, as the commands number them.
+    displays: Vec<Display>,
+    /// What the grids were before each change made on the grid page, and after each that was taken back.
+    undo: Vec<Grids>,
+    redo: Vec<Grids>,
 }
 
 impl Drop for ConfigWindow {
     fn drop(&mut self) {
         keys::capture_keys(false);
-        let fonts = VIEW.with_borrow_mut(|view| std::mem::take(view).fonts);
+        VIEW.take();
         unsafe {
             DestroyWindow(self.hwnd);
-            fonts.iter().for_each(|&font| _ = DeleteObject(font as _));
+            DeleteObject(self.font.get() as _);
         }
     }
 }
@@ -982,6 +524,13 @@ impl Drop for ConfigWindow {
 impl ConfigWindow {
     /// `scale` is the DPI scaling of the display the window opens on.
     pub fn open(settings: &Settings, scale: f64) -> ConfigWindow {
+        let window = Self::hidden(settings, scale);
+        window.focus();
+        window
+    }
+
+    /// The window, made but not yet shown.
+    pub(super) fn hidden(settings: &Settings, scale: f64) -> ConfigWindow {
         let class_name = wide(CLASS_NAME);
         let s = |v: i32| (v as f64 * scale).round() as i32;
         let hwnd = unsafe {
@@ -996,25 +545,13 @@ impl ConfigWindow {
             AdjustWindowRectEx(&mut frame, style, 0, 0);
             let (width, height) = (frame.right - frame.left, frame.bottom - frame.top);
             let (x, y) = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2, (GetSystemMetrics(SM_CYSCREEN) - height) / 2);
-            let hwnd = CreateWindowExW(0, class_name.as_ptr(), wide("tiler").as_ptr(), style, x.max(0), y.max(0), width, height, null_mut(), null_mut(), null_mut(), null());
+            // A test's is a tool window: never on the taskbar, and nothing tiler would tile.
+            let hwnd = CreateWindowExW(if cfg!(test) { WS_EX_TOOLWINDOW } else { 0 }, class_name.as_ptr(), wide("tiler").as_ptr(), style, x.max(0), y.max(0), width, height, null_mut(), null_mut(), null_mut(), null());
             super::set_window_icon(hwnd); // not the class's: it is drawn again when the accent colour changes
-            // A dark title bar in the window's own colours, where the system can do that.
-            for (attribute, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, 1), (DWMWA_CAPTION_COLOR, BG), (DWMWA_TEXT_COLOR, MUTED), (DWMWA_BORDER_COLOR, RULE)] {
-                DwmSetWindowAttribute(hwnd, attribute as u32, &value as *const u32 as *const _, 4);
-            }
             hwnd
         };
-        // Greyscale smoothing (4), which is what `Canvas::text` needs.
-        let face = wide(if window::has_rounded_corners() { "Cascadia Mono" } else { "Consolas" });
-        let font = |weight| unsafe { CreateFontW(-s(13), 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, 4, 0, face.as_ptr()) } as isize;
-        let fonts = [font(400), font(700)];
-        let edit = |style: u32, x: i32, y: i32, width: i32, height: i32, id: usize| unsafe {
-            let style = WS_CHILD | WS_TABSTOP | style;
-            let control = CreateWindowExW(0, wide("EDIT").as_ptr(), null(), style, s(x), s(y), s(width), s(height), hwnd, id as HMENU, null_mut(), null());
-            SendMessageW(control, WM_SETFONT, fonts[0] as WPARAM, 1);
-            SetWindowTheme(control, wide("DarkMode_Explorer").as_ptr(), null()); // dark scroll bars
-            control
-        };
+        // Their font and colours are those of the theme (see `dress`).
+        let edit = |style: u32, x: i32, y: i32, width: i32, height: i32, id: usize| unsafe { CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_TABSTOP | style, s(x), s(y), s(width), s(height), hwnd, id as HMENU, null_mut(), null()) };
         const LINES: u32 = WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
         let edits = [
             edit(ES_AUTOHSCROLL as u32, LEFT, EDIT_TOPS[0], 256, 18, ID_SEARCH),
@@ -1026,20 +563,11 @@ impl ConfigWindow {
         // 0xC5: EM_SETLIMITTEXT. A code with a theme and a layout in it is longer than an edit control takes by default.
         unsafe { SendMessageW(edits[4], 0xC5, 0, 0) };
         unsafe { SendMessageW(edits[0], EM_SETCUEBANNER, 1, wide("search").as_ptr() as LPARAM) };
-        // The face is monospaced: one character's width measures everything.
-        let character = unsafe {
-            let dc = GetDC(hwnd);
-            let (old, mut size) = (SelectObject(dc, fonts[0] as HGDIOBJ), SIZE { cx: 0, cy: 0 });
-            GetTextExtentPoint32W(dc, wide("0").as_ptr(), 1, &mut size);
-            SelectObject(dc, old);
-            ReleaseDC(hwnd, dc);
-            size.cx
-        };
-        VIEW.with_borrow_mut(|view| *view = View { scale, fonts, character, status: IDLE.into(), mouse: (-1, -1), marker_y: NAV_TOP as f64, fade: 255.0, ..View::default() });
+        VIEW.with_borrow_mut(|view| *view = View { scale, status: IDLE.into(), mouse: (-1, -1), marker_y: NAV_TOP as f64, fade: 255.0, ..View::default() });
         let autostart = window::is_autostart_enabled();
-        let mut window = ConfigWindow { hwnd, edits, css: String::new(), rules: String::new(), theme_changed: false, armed: None, code: String::new(), shared: None, draft: Settings::default(), saved: Settings::default(), autostart, saved_autostart: autostart, custom_colors: [0xFFFFFF; 16] };
+        let mut window = ConfigWindow { hwnd, edits, css: String::new(), rules: String::new(), theme_changed: false, armed: None, code: String::new(), shared: None, draft: Settings::default(), saved: Settings::default(), autostart, saved_autostart: autostart, custom_colors: [0xFFFFFF; 16], font: std::cell::Cell::new(0), displays: Vec::new(), undo: Vec::new(), redo: Vec::new() };
+        window.read_displays();
         window.reload(settings);
-        window.focus();
         window
     }
 
@@ -1086,6 +614,8 @@ impl ConfigWindow {
     /// The settings changed behind the window's back (the file was edited).
     pub fn reload(&mut self, settings: &Settings) {
         (self.draft, self.saved) = (settings.clone(), settings.clone());
+        // What was done to the grids before is not what is there now.
+        (self.undo, self.redo) = (Vec::new(), Vec::new());
         self.read_css();
         self.read_rules();
         self.show_lists();
@@ -1126,27 +656,22 @@ impl ConfigWindow {
                 ("Activation", "activation hotkey".into(), Value::Keys { text, direct: false })
             }
             Field::Policy => ("Policy", "layout for new windows".into(), Value::Choice(lower(LAYOUTS.iter().find(|l| l.0 == draft.layout).map_or(draft.layout.as_str(), |l| l.1)))),
-            Field::Grouping => ("Grouping", "show the group".into(), Value::Choice(lower(GROUPINGS.iter().find(|g| g.0 == draft.group_mode).map_or("", |g| g.2)))),
             Field::Theme => ("Theme", "theme".into(), Value::Choice(lower(&draft.theme))),
-            Field::ThemeFont => {
-                let theme = self.theme();
-                let size = theme.font_size.unwrap_or(draft.panel_font_size);
-                ("ThemeFont", "tab font".into(), button(&format!("{} {size}", lower(theme.font.as_deref().unwrap_or(bar_face(theme.mono))))))
-            }
             Field::ThemeColor(i) => ("ThemeColor", THEME_COLORS[i].0.into(), Value::Color(*THEME_COLORS[i].1(&mut self.theme()))),
             Field::ThemeLength(i) => ("ThemeLength", THEME_LENGTHS[i].0.into(), Value::Choice(THEME_LENGTHS[i].1(&mut self.theme()).to_string())),
             Field::Corners => ("OutlineCorners", "outline corners".into(), Value::Choice(lower(CORNERS.iter().find(|c| c.0 == draft.outline_corners).map_or("", |c| c.2)))),
+            Field::Accent => ("AccentColor", "accent color".into(), Value::Choice(ACCENTS[accent(&draft)].0.into())),
             Field::Color(i) => (COLORS[i].0, lower(COLORS[i].1), Value::Color(*COLORS[i].2(&mut draft))),
             Field::Binding(i) => {
                 let binding = draft.keybindings[i].1.as_ref();
                 let value = Value::Keys { text: binding.map_or(String::new(), |b| lower(&keys::keys_label(&b.keys))), direct: binding.is_some_and(|b| b.is_direct_mode) };
                 ("", lower(&Action::all()[i].label), value)
             }
-            Field::Edit(Subject::Layout) => ("Rules", "its rules".into(), button("edit")),
-            Field::Edit(Subject::Theme) => ("ThemeText", "the theme as text".into(), button("edit")),
-            Field::File(subject) => (if subject == Subject::Layout { "LayoutFile" } else { "ThemeFile" }, "its file".into(), Value::Link(self.file(subject).display().to_string())),
-            Field::New(Subject::Layout) => ("NewLayout", "a layout of your own from it".into(), button("new")),
-            Field::New(Subject::Theme) => ("NewTheme", "a theme of your own from it".into(), button("new")),
+            Field::Edit(Subject::Layout) => ("Rules", "rules".into(), button("edit")),
+            Field::Edit(Subject::Theme) => ("ThemeText", "theme as text".into(), button("edit")),
+            Field::File(subject) => (if subject == Subject::Layout { "LayoutFile" } else { "ThemeFile" }, "file".into(), Value::Link(self.file(subject).display().to_string())),
+            Field::New(Subject::Layout) => ("NewLayout", "copy it to a layout of your own".into(), button("copy")),
+            Field::New(Subject::Theme) => ("NewTheme", "copy it to a theme of your own".into(), button("copy")),
             Field::Reset(subject) => {
                 let (name, what) = if subject == Subject::Layout { ("ResetLayout", "layout") } else { ("ResetTheme", "theme") };
                 let own = self.own(subject);
@@ -1157,21 +682,25 @@ impl ConfigWindow {
                 let found = self.shared.as_ref().map(|_| format!("{}\u{2026}", &self.code[..self.code.len().min(22)]));
                 ("Clipboard", "code on the clipboard".into(), Value::Link(found.unwrap_or("none found".into())))
             }
-            Field::Segmentation => ("Segmentation", "split the display up".into(), Value::Choice(draft.segments().map_or("not at all".into(), |segments| segments.label()))),
-            Field::SegmentEven => ("SegmentEven", "every place the same size".into(), button("even")),
-            Field::SegmentNew => ("SegmentNew", "another way to split it up".into(), button("new")),
-            Field::SegmentRemove => ("SegmentRemove", "remove this one".into(), sure("remove")),
-            Field::Place => {
-                let places = self.places();
-                let at = self.chosen().and_then(|(_, column, row)| places.iter().position(|place| (place.column, place.row) == (column, row)));
-                ("Place", "place".into(), Value::Choice(at.map_or("none".into(), |at| format!("{} of {}", at + 1, places.len()))))
+            Field::Grid => {
+                // Grids that are alike are told apart by their places on the list.
+                let (number, upright) = (self.draft.grid_number(&self.display().id), !self.sideways());
+                let label = self.grid().map(|grid| grid.label(upright));
+                let alike = self.draft.grids.iter().filter(|grid| Some(grid.label(upright)) == label).count() > 1;
+                let shown = label.map_or("none".into(), |label| if alike { format!("grid {number} \u{00B7} {label}") } else { label });
+                ("Grid", "grid on this display".into(), Value::Choice(shown))
             }
-            Field::PlaceShare(part) => {
-                let share = self.chosen().map_or(0, |(segments, column, row)| segments.share(column, (part == 1).then_some(row)));
-                (["PlaceColumn", "PlaceRow"][part.min(1)], ["its column's share of the display", "its share of its column"][part.min(1)].into(), Value::Choice(format!("{share}%")))
+            Field::Cell => {
+                let cells = self.cells();
+                let at = self.chosen().and_then(|(_, column, row)| cells.iter().position(|cell| (cell.column, cell.row) == (column, row)));
+                ("Cell", "cell".into(), Value::Choice(at.map_or("none".into(), |at| format!("{} of {}", at + 1, cells.len()))))
             }
-            Field::PlaceAdd(part) => (["PlaceAddColumn", "PlaceAddRow"][part.min(1)], ["a column after it", "a place after it in its column"][part.min(1)].into(), button("add")),
-            Field::PlaceRemove => ("PlaceRemove", "remove this place".into(), button("remove")),
+            Field::CellShare(part) => {
+                let share = self.chosen().map_or(0, |(grid, column, row)| grid.share(column, (part == 1).then_some(row)));
+                // Named for what is seen: on an upright display the columns are rows.
+                let names = if self.sideways() { [("ColumnWidth", "column width"), ("CellHeight", "cell height")] } else { [("RowHeight", "row height"), ("CellWidth", "cell width")] };
+                (names[part.min(1)].0, names[part.min(1)].1.into(), Value::Choice(format!("{share}%")))
+            }
             Field::Import(0) => ("Import", "everything in it".into(), sure("import")),
             Field::Import(part) => ("Import", format!("only {}", PAGES[(part - 1).min(PAGES.len() - 1)]), sure("import")),
         };
@@ -1181,27 +710,19 @@ impl ConfigWindow {
             _ => HELP.iter().find(|h| h.0 == name).map_or("", |h| h.1),
         };
         let depends = DEPENDS.iter().find(|depends| depends.0 == name);
-        let mut row = Row { field, label, value, help, nested: depends.is_some(), enabled: depends.is_none_or(|depends| depends.1(&draft)), armed };
+        let mut row = Row { field, label, value, help, nested: depends.is_some_and(|depends| depends.0 != "WindowPadding"), enabled: depends.is_none_or(|depends| depends.1(&draft)), armed };
         // What is about the layout, the theme or the code as a whole stands under the row that names it.
         match field {
             Field::Edit(_) | Field::File(_) | Field::New(_) => row.nested = true,
             // Nothing to undo about what is as it came, and nothing to import where no code is.
             Field::Reset(subject) => (row.nested, row.enabled) = (true, self.changed(subject)),
             Field::Import(_) => (row.nested, row.enabled) = (true, self.shared.is_some()),
-            // What is done to a way of splitting the display up needs one in use, and what is done to
-            // a place of it needs the place: more than one of what is to be shared out or taken away,
-            // and room for what is to be added.
-            Field::SegmentEven => (row.nested, row.enabled) = (true, self.draft.segments().is_some()),
-            Field::SegmentNew => (row.nested, row.enabled) = (true, self.draft.segmentations.len() < settings::MOST_SEGMENTATIONS),
-            Field::SegmentRemove => (row.nested, row.enabled) = (true, self.draft.segments().is_some()),
-            Field::Place => row.enabled = self.draft.segments().is_some(),
-            Field::PlaceShare(part) | Field::PlaceAdd(part) => {
-                let counts = self.chosen().map(|(segments, column, _)| (segments.columns().len(), segments.columns()[column].rows().len()));
-                let count = counts.map(|(columns, rows)| if part == 0 { columns } else { rows });
-                let most = if part == 0 { MOST_COLUMNS } else { MOST_ROWS };
-                (row.nested, row.enabled) = (true, count.is_some_and(|count| if matches!(field, Field::PlaceAdd(_)) { count < most } else { count > 1 }));
+            // A cell needs a grid, and a share of it more than one to share it out among.
+            Field::Cell => row.enabled = self.grid().is_some(),
+            Field::CellShare(part) => {
+                let counts = self.chosen().map(|(grid, column, _)| (grid.columns().len(), grid.columns()[column].rows().len()));
+                (row.nested, row.enabled) = (true, counts.is_some_and(|(columns, rows)| if part == 0 { columns } else { rows } > 1));
             }
-            Field::PlaceRemove => (row.nested, row.enabled) = (true, self.chosen().is_some_and(|_| self.places().len() > 1)),
             _ => {}
         }
         row
@@ -1214,10 +735,9 @@ impl ConfigWindow {
                 "Autostart" => Some(Field::Autostart),
                 "Activation" => Some(Field::Activation),
                 "Policy" => Some(Field::Policy),
-                "Grouping" => Some(Field::Grouping),
                 "OutlineCorners" => Some(Field::Corners),
+                "AccentColor" => Some(Field::Accent),
                 "Theme" => Some(Field::Theme),
-                "ThemeFont" => Some(Field::ThemeFont),
                 "Rules" => Some(Field::Edit(Subject::Layout)),
                 "LayoutFile" => Some(Field::File(Subject::Layout)),
                 "NewLayout" => Some(Field::New(Subject::Layout)),
@@ -1241,19 +761,17 @@ impl ConfigWindow {
             0 => named(GENERAL),
             LAYOUTS_PAGE => named(LAYOUT),
             THEME => named(APPEARANCE),
-            SEGMENTS => {
-                let fields = [Field::Segmentation, Field::SegmentEven, Field::SegmentNew, Field::SegmentRemove, Field::Place, Field::PlaceShare(0), Field::PlaceShare(1), Field::PlaceAdd(0), Field::PlaceAdd(1), Field::PlaceRemove];
-                fields.into_iter().map(|field| self.row(field)).collect()
-            }
+            EXPERIMENTS => named(EXPERIMENTAL),
+            GRID => named(GRID_SETTINGS).into_iter().chain([Field::Grid, Field::Cell, Field::CellShare(0), Field::CellShare(1)].map(|field| self.row(field))).collect(),
             SHARING => {
                 let fields = [Field::Heading("export"), Field::Export, Field::Heading("import"), Field::Clipboard].into_iter().chain((0..PAGES.len()).map(Field::Import));
                 fields.map(|field| self.row(field)).collect()
             }
             KEYS => {
                 let mut rows = named(ACTIVATION);
-                for (index, title) in SECTIONS.into_iter().enumerate() {
+                for (index, title) in keys::SECTIONS.into_iter().enumerate() {
                     rows.push(self.row(Field::Heading(title)));
-                    let bindings = Action::all().iter().enumerate().filter(|(_, info)| section(info.action) == index);
+                    let bindings = Action::all().iter().enumerate().filter(|(_, info)| info.action.section() == index);
                     rows.extend(bindings.map(|(i, _)| self.row(Field::Binding(i))));
                 }
                 let filter = self.text(self.edits[0]).trim().to_lowercase();
@@ -1273,22 +791,59 @@ impl ConfigWindow {
         }
     }
 
+    /// Dresses the window in the theme of the draft, which it previews: its palette, which the title
+    /// bar and the edit controls take too (light or dark), and its font.
+    fn dress(&self) {
+        let draft = self.theme();
+        let family = draft.text_font.clone().unwrap_or_else(|| window::font_family(draft.mono).to_string());
+        theme::ink::set(&draft.palette);
+        let (scale, dressed) = VIEW.with_borrow(|view| (view.scale, view.palette == draft.palette && view.family == family));
+        if dressed {
+            return;
+        }
+        // Greyscale smoothing (4), as the text painted around them has.
+        let font = unsafe { CreateFontW(-((13.0 * scale).round() as i32), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 4, 0, wide(&family).as_ptr()) } as isize;
+        VIEW.with_borrow_mut(|view| (view.palette, view.family) = (draft.palette, family));
+        let dark = !theme::ink::light(bg());
+        unsafe {
+            for (attribute, value) in [(DWMWA_USE_IMMERSIVE_DARK_MODE, dark as u32), (DWMWA_CAPTION_COLOR, colorref(bg())), (DWMWA_TEXT_COLOR, colorref(muted())), (DWMWA_BORDER_COLOR, colorref(rule()))] {
+                DwmSetWindowAttribute(self.hwnd, attribute as u32, &value as *const u32 as *const _, 4);
+            }
+            for edit in self.edits {
+                SendMessageW(edit, WM_SETFONT, font as WPARAM, 1);
+                // Scroll bars to go with it.
+                SetWindowTheme(edit, wide(if dark { "DarkMode_Explorer" } else { "Explorer" }).as_ptr(), null());
+            }
+            DeleteObject(self.font.replace(font) as _);
+        }
+    }
+
     /// Brings what is shown up to date with the draft.
     fn refresh(&self) {
+        self.dress();
         let (page, editor) = VIEW.with_borrow(|view| (view.page, view.editor()));
         let subject = Self::subject(page);
-        // The segments as they are drawn, for the main display as it is. One of their places is the
-        // chosen one: the first to take a window, until another is clicked. (Not while the mouse
+        // The grid of the chosen display as it is drawn, for that display as it is. One of its cells is
+        // the chosen one: the first to take a window, until another is clicked. (Not while the mouse
         // holds something there: what it holds is what is drawn.)
-        let (display, places) = (Self::display(), if page == SEGMENTS { self.places() } else { Vec::new() });
+        let area = self.display().work_area;
+        let (display, last) = ((area.width().max(1), area.height().max(1)), self.displays.len() - 1);
+        let (grid, cells) = if page == GRID { (self.grid(), self.cells()) } else { (None, Vec::new()) };
         VIEW.with_borrow_mut(|view| {
-            (view.display, view.sideways) = (display, display.0 >= display.1);
+            (view.display, view.sideways, view.screen) = (display, display.0 >= display.1, view.screen.min(last));
             if view.grab.is_none() {
-                let there = |at: &(usize, usize)| places.iter().any(|place| (place.column, place.row) == *at);
-                view.selected = view.selected.filter(there).or(places.first().map(|place| (place.column, place.row)));
-                (view.segments, view.places) = (self.draft.segments().filter(|_| page == SEGMENTS), places);
+                let there = |at: &(usize, usize)| cells.iter().any(|cell| (cell.column, cell.row) == *at);
+                view.selected = view.selected.filter(there).or(cells.first().map(|cell| (cell.column, cell.row)));
+                (view.grid, view.cells) = (grid, cells);
             }
         });
+        // Every display with the lines of its grid, and the buttons, greyed where they cannot be used.
+        let screens = self.displays.iter().filter(|_| page == GRID).map(|d| {
+            let cells = self.draft.grid_for(&d.id).map_or(Vec::new(), |grid| grid.preview(d.work_area).into_iter().map(|cell| cell.rect).collect());
+            Screen { bounds: d.bounds, cells, label: d.label.to_lowercase(), tiled: self.tiled(d) }
+        });
+        let (screens, buttons) = (screens.collect(), if page == GRID { TOOLS.map(|tool| self.button(tool)).into() } else { Vec::new() });
+        VIEW.with_borrow_mut(|view| (view.screens, view.buttons) = (screens, buttons));
         let (rows, title, path) = (self.rows(page), self.editor_title(subject), self.file(subject).display().to_string());
         VIEW.with_borrow_mut(|view| {
             (view.editor_title, view.editor_path, view.reset_armed) = (title, path, self.armed == Some(Armed::Everything));
@@ -1317,17 +872,17 @@ impl ConfigWindow {
     }
 
     /// Writes settings.json and the autostart entry. Tests must never touch the user's real ones.
-    fn persist(&self) -> bool {
+    fn persist(&self) -> std::io::Result<()> {
         if cfg!(test) {
-            return true;
+            return Ok(());
         }
-        if self.draft != self.saved && self.draft.save().is_err() {
-            return false;
+        if self.draft != self.saved {
+            self.draft.save()?;
         }
         if self.autostart != self.saved_autostart {
             window::set_autostart(self.autostart);
         }
-        true
+        Ok(())
     }
 
     /// Saves what changed since the last time; `Some` with the settings to put into effect.
@@ -1338,12 +893,12 @@ impl ConfigWindow {
         if self.draft == self.saved && self.autostart == self.saved_autostart {
             return None;
         }
-        if !self.persist() {
-            self.status("couldn't save settings.json");
+        if let Err(error) = self.persist() {
+            self.status(&format!("Couldn't save settings.json: {error}"));
             return None;
         }
         (self.saved, self.saved_autostart) = (self.draft.clone(), self.autostart);
-        self.status("saved");
+        self.status("Saved.");
         Some(self.draft.clone())
     }
 
@@ -1360,38 +915,9 @@ impl ConfigWindow {
         (unsafe { ChooseColorW(&mut choice) } != 0).then(|| swap(choice.rgbResult))
     }
 
-    /// Asks for the font of the tab titles and its size, in the system's dialog.
-    fn pick_font(&mut self) {
-        let mut theme = self.theme();
-        let dpi = unsafe {
-            let dc = GetDC(self.hwnd);
-            let dpi = GetDeviceCaps(dc, LOGPIXELSY as i32);
-            ReleaseDC(self.hwnd, dc);
-            dpi
-        };
-        let mut font: LOGFONTW = unsafe { std::mem::zeroed() };
-        font.lfHeight = -(theme.font_size.unwrap_or(self.draft.panel_font_size) * dpi / 96);
-        // 32 characters, the last of them the end of the name.
-        for (to, from) in font.lfFaceName.iter_mut().take(31).zip(wide(theme.font.as_deref().unwrap_or(bar_face(theme.mono)))) {
-            *to = from;
-        }
-        let mut choice: CHOOSEFONTW = unsafe { std::mem::zeroed() };
-        choice.lStructSize = size_of::<CHOOSEFONTW>() as u32;
-        choice.hwndOwner = self.hwnd;
-        choice.lpLogFont = &mut font;
-        choice.Flags = CF_SCREENFONTS | CF_INITTOLOGFONTSTRUCT | CF_NOVERTFONTS;
-        if unsafe { ChooseFontW(&mut choice) } != 0 {
-            let name = &font.lfFaceName;
-            theme.font = Some(String::from_utf16_lossy(&name[..name.iter().position(|&c| c == 0).unwrap_or(name.len())]));
-            // Tenths of a point to unscaled pixels.
-            theme.font_size = Some((choice.iPointSize * 96 / 720).clamp(6, 64));
-            self.store_theme(&theme);
-        }
-    }
-
     /// The theme of the draft before its style sheet is applied.
     fn base_theme(&self) -> Theme {
-        Theme::from_settings(&self.draft, theme::accent_of(&self.draft, window::accent_color()), window::is_dark_mode(), window::has_rounded_corners(), window::text_scale())
+        Theme::from_settings(&self.draft, theme::accent_of(&self.draft, window::accent_color()), window::is_dark_mode(), theme::rounded(&self.draft, window::has_rounded_corners()))
     }
 
     /// The theme of the draft: what the rows of the theme page show and change.
@@ -1413,27 +939,220 @@ impl ConfigWindow {
         }
     }
 
-    /// The work area of the main display, which the segments are drawn for.
-    fn display() -> (i32, i32) {
-        window::displays().iter().find(|display| display.primary).map_or((1920, 1080), |display| (display.work_area.width().max(1), display.work_area.height().max(1)))
+    /// Every display that is connected; one of the usual size where the system names none.
+    fn read_displays(&mut self) {
+        self.displays = window::displays();
+        if self.displays.is_empty() {
+            let area = Rect::new(0, 0, 1920, 1080);
+            self.displays.push(Display { name: String::new(), id: String::new(), label: String::new(), bounds: area, work_area: area, scaling: 1.0, refresh_rate: 60, primary: true });
+        }
     }
 
-    /// The places of the way the display is split up, in the order windows are put into them.
-    fn places(&self) -> Vec<Place> {
-        let display = Self::display();
-        self.draft.segments().map_or(Vec::new(), |segments| segments.preview(crate::geom::Rect::new(0, 0, display.0, display.1)))
+    /// The display whose grid the grid page shows.
+    fn display(&self) -> &Display {
+        &self.displays[VIEW.with_borrow(|view| view.screen).min(self.displays.len() - 1)]
     }
 
-    /// The way the display is split up, and the place of it that is chosen in the picture.
-    fn chosen(&self) -> Option<(Segments, usize, usize)> {
-        let (segments, (column, row)) = (self.draft.segments()?, VIEW.with_borrow(|view| view.selected)?);
-        (row < segments.columns().get(column)?.rows().len()).then_some((segments, column, row))
+    /// The display the settings window is on, else the main one.
+    fn window_display(&self) -> usize {
+        let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetWindowRect(self.hwnd, &mut r) };
+        let center = Point::new((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        self.displays.iter().position(|d| d.bounds.contains(center)).or(self.displays.iter().position(|d| d.primary)).unwrap_or(0)
     }
 
-    /// Changes the way of splitting the display up that is in use.
-    fn segment(&mut self, change: impl FnOnce(&mut Segments)) {
-        if let Some(segments) = self.draft.segmentations.get_mut((self.draft.segmentation as usize).wrapping_sub(1)) {
-            change(segments);
+    /// Whether windows are tiled on this display.
+    fn tiled(&self, display: &Display) -> bool {
+        self.draft.multi_monitor_support || display.primary
+    }
+
+    /// What the foot of the window says of the page while there is nothing else to say.
+    fn idle(&self) -> &'static str {
+        match VIEW.with_borrow(|view| view.page) {
+            EXCLUSIONS => EXCLUSIONS_HELP,
+            GRID if !self.tiled(self.display()) => NOT_TILED,
+            GRID => GRID_HELP,
+            SHARING => SHARING_HELP,
+            _ => IDLE,
+        }
+    }
+
+    /// Whether the chosen display is wider than it is high: its columns are side by side.
+    fn sideways(&self) -> bool {
+        let area = self.display().work_area;
+        area.width() >= area.height()
+    }
+
+    /// The grid the chosen display uses, if it uses one.
+    fn grid(&self) -> Option<Grid> {
+        self.draft.grid_for(&self.display().id)
+    }
+
+    /// The cells of the chosen display's grid, in the order windows are put into them.
+    fn cells(&self) -> Vec<Cell> {
+        let area = self.display().work_area;
+        self.grid().map_or(Vec::new(), |grid| grid.preview(Rect::new(0, 0, area.width().max(1), area.height().max(1))))
+    }
+
+    /// The chosen display's grid, and the cell of it that is chosen in the picture.
+    fn chosen(&self) -> Option<(Grid, usize, usize)> {
+        let (grid, (column, row)) = (self.grid()?, VIEW.with_borrow(|view| view.selected)?);
+        (row < grid.columns().get(column)?.rows().len()).then_some((grid, column, row))
+    }
+
+    /// Changes the chosen display's grid, wherever else it is used.
+    fn edit_grid(&mut self, change: impl FnOnce(&mut Grid)) {
+        let at = (self.draft.grid_number(&self.display().id) as usize).wrapping_sub(1);
+        if let Some(grid) = self.draft.grids.get_mut(at) {
+            change(grid);
+        }
+    }
+
+    /// What a button of the grid page says, and what the foot of the window says of it.
+    fn tool_text(&self, tool: Tool) -> (&'static str, &'static str) {
+        let sideways = self.sideways();
+        let alone = self.chosen().is_none_or(|(grid, column, _)| grid.columns()[column].rows().len() == 1);
+        match tool {
+            Tool::SplitAcross | Tool::SplitDown if (tool == Tool::SplitAcross) == sideways && !alone => if sideways { ADD_COLUMN } else { ADD_ROW },
+            Tool::SplitAcross => SPLIT_ACROSS,
+            Tool::SplitDown => SPLIT_DOWN,
+            Tool::DeleteCell => DELETE_CELL,
+            Tool::NewGrid if self.grid().is_none() => FIRST_GRID[!sideways as usize],
+            Tool::NewGrid => NEW_GRID,
+            Tool::EvenOut => EVEN_OUT,
+            Tool::DeleteGrid => DELETE_GRID,
+        }
+    }
+
+    /// A button of the grid page as it is shown: greyed, and saying why, where it cannot be used now.
+    fn button(&self, tool: Tool) -> Button {
+        let (label, help) = self.tool_text(tool);
+        let tried = self.work(tool, &mut self.draft.clone(), &mut VIEW.with_borrow(|view| view.selected));
+        Button { label: label.into(), help: tried.err().unwrap_or(help).into(), enabled: tried.is_ok() }
+    }
+
+    /// Does what a button of the grid page does to `draft`, with `selected` the chosen cell: what there
+    /// is to say about it, or why it cannot be done. Whether it can is known by trying it on copies.
+    fn work(&self, tool: Tool, draft: &mut Settings, selected: &mut Option<(usize, usize)>) -> Result<Option<&'static str>, &'static str> {
+        let display = self.display();
+        let at = (draft.grid_number(&display.id) as usize).wrapping_sub(1);
+        match tool {
+            Tool::NewGrid if draft.grids.len() >= settings::MOST_GRIDS => return Err(ALL_GRIDS),
+            Tool::NewGrid => {
+                draft.grids.push(draft.grids.get(at).copied().unwrap_or_else(usual_grid));
+                self.choose(draft, draft.grids.len() as i32);
+                return Ok(Some(NEW_GRID_NOTE));
+            }
+            Tool::DeleteGrid if at < draft.grids.len() => {
+                draft.remove_grid(at);
+                return Ok(Some(DELETED_GRID));
+            }
+            _ => {}
+        }
+        let grid = draft.grids.get_mut(at).ok_or(NO_GRID)?;
+        if tool == Tool::EvenOut {
+            grid.even();
+            return Ok(None);
+        }
+        let (column, row) = selected.filter(|&(column, row)| grid.columns().get(column).is_some_and(|c| row < c.rows().len())).ok_or(NO_CELL)?;
+        let (sideways, columns, rows) = (self.sideways(), grid.columns().len(), grid.columns()[column].rows().len());
+        let most = |of_cells: bool| MOST[of_cells as usize + if sideways { 0 } else { 2 }];
+        match tool {
+            // Across the columns: a column after this one, which this cell's half is where it stands alone.
+            Tool::SplitAcross | Tool::SplitDown if (tool == Tool::SplitAcross) == sideways => {
+                if !grid.add_column(column) {
+                    return Err(if columns >= MOST_COLUMNS { most(false) } else { TOO_SMALL });
+                }
+                *selected = Some((column + 1, 0));
+                Ok(None)
+            }
+            Tool::SplitAcross | Tool::SplitDown => {
+                if !grid.add_row(column, row) {
+                    return Err(if rows >= MOST_ROWS { most(true) } else { TOO_SMALL });
+                }
+                *selected = Some((column, row + 1));
+                Ok(None)
+            }
+            _ => {
+                if !grid.remove(column, row) {
+                    return Err(LAST_CELL);
+                }
+                // The one that got its room is the chosen one now.
+                *selected = Some(if rows == 1 { (column.saturating_sub(1), 0) } else { (column, row.saturating_sub(1)) });
+                Ok(Some(DELETED_CELL))
+            }
+        }
+    }
+
+    /// Uses a button of the grid page, whichever way in it was asked for: what there is to say about it.
+    fn use_tool(&mut self, tool: Tool) -> Option<String> {
+        let (mut draft, mut selected) = (self.draft.clone(), VIEW.with_borrow(|view| view.selected));
+        match self.work(tool, &mut draft, &mut selected) {
+            Ok(note) => {
+                self.draft = draft;
+                VIEW.with_borrow_mut(|view| view.selected = selected);
+                note.map(String::from)
+            }
+            Err(why) => Some(why.into()),
+        }
+    }
+
+    /// The menu of the grid page: the chosen cell's tools and the grid's, or the grid's alone, greyed
+    /// as the buttons are; their ids are one past their places in `TOOLS`.
+    fn menu_items(&self, cell: bool) -> Vec<(usize, String, bool)> {
+        let tools = TOOLS.iter().enumerate().skip(if cell { 0 } else { 3 });
+        tools.map(|(at, &tool)| {
+            let button = self.button(tool);
+            let mut label = button.label;
+            label.replace_range(..1, &label[..1].to_uppercase());
+            (at + 1, if tool == Tool::DeleteCell { label + "\tDel" } else { label }, button.enabled)
+        }).collect()
+    }
+
+    /// Shows the menu of the grid page, at the mouse or at the chosen cell, and uses what is chosen from it.
+    fn menu(&mut self, which: u32) -> Option<String> {
+        let cell = which & 1 != 0;
+        let items = self.menu_items(cell);
+        let mut menu: Vec<MenuItem> = items.iter().map(|(id, label, enabled)| Some((*id, label.as_str(), false, *enabled))).collect();
+        if cell {
+            menu.insert(3, None);
+        }
+        let mut at = POINT { x: 0, y: 0 };
+        unsafe {
+            if which & 2 != 0 {
+                let place = VIEW.with_borrow(|view| view.hits.iter().find(|hit| view.selected.is_some_and(|(column, row)| hit.1 == Hit::Cell(column, row))).map_or(view.picture, |hit| hit.0));
+                at = POINT { x: place.center().x, y: place.center().y };
+                ClientToScreen(self.hwnd, &mut at);
+            } else {
+                GetCursorPos(&mut at);
+            }
+        }
+        TOOLS.get(super::menu(self.hwnd, &menu, at).wrapping_sub(1)).and_then(|&tool| self.use_tool(tool))
+    }
+
+    /// Puts the chosen display on a grid. The other displays keep theirs, though they had the main
+    /// display's until now: only a display that has not been seen yet starts with that.
+    fn choose(&self, draft: &mut Settings, number: i32) {
+        for other in self.displays.iter().filter(|other| !other.id.is_empty()) {
+            draft.display_grids.entry(other.id.clone()).or_insert(draft.grid);
+        }
+        let display = self.display();
+        draft.choose_grid(&display.id, display.primary, number);
+    }
+
+    /// The grids as they are: what Ctrl+Z on the grid page goes back to.
+    fn grids(&self) -> Grids {
+        (self.draft.grids.clone(), self.draft.grid, self.draft.display_grids.clone())
+    }
+
+    /// "Also used on display 1.": the other displays that use the chosen one's grid, if any do.
+    fn also_used(&self) -> Option<String> {
+        let (id, number) = (&self.display().id, self.draft.grid_number(&self.display().id));
+        let others: Vec<String> = self.displays.iter().enumerate().filter(|(_, d)| d.id != *id && number > 0 && self.draft.grid_number(&d.id) == number).map(|(at, _)| (at + 1).to_string()).collect();
+        match others.as_slice() {
+            [] => None,
+            [one] => Some(format!("Also used on display {one}.")),
+            [first @ .., last] => Some(format!("Also used on displays {} and {last}.", first.join(", "))),
         }
     }
 
@@ -1514,21 +1233,20 @@ impl ConfigWindow {
                 self.store_rules(self.rules.clone());
             }
             Subject::Theme => {
-                // All of it, said outright: the font and the colour of the bar too.
+                // All of it, said outright: the font too.
                 let mut theme = self.theme();
-                theme.font.get_or_insert_with(|| bar_face(theme.mono).to_string());
-                theme.bar_backdrop = false;
+                theme.text_font.get_or_insert_with(|| window::font_family(theme.mono).to_string());
                 self.draft.theme = name.clone();
                 self.store_theme(&theme);
             }
         }
-        format!("made \"{name}\". to rename it, rename its file")
+        format!("Copied to \"{name}\", in use now. To rename it, rename its file.")
     }
 
     /// Undoes what was changed about a layout or a theme that is built in; deletes one of the user's own.
     fn undo(&mut self, subject: Subject) -> String {
         let (own, name) = (self.own(subject), if subject == Subject::Layout { self.draft.layout.clone() } else { self.draft.theme.clone() });
-        Self::keep(self.file(subject), "");
+        let _ = Self::keep(self.file(subject), "");
         match subject {
             Subject::Layout => {
                 if own {
@@ -1545,7 +1263,7 @@ impl ConfigWindow {
             }
         }
         self.theme_changed = true;
-        if own { format!("deleted \"{name}\"") } else { format!("{} is as it came", name.to_lowercase()) }
+        if own { format!("Deleted \"{name}\".") } else { format!("{name} is as it came.") }
     }
 
     /// The settings as a code, on the clipboard. What is the user's own goes along: the sheet of
@@ -1567,7 +1285,7 @@ impl ConfigWindow {
             }
         }
         self.look_at_clipboard();
-        format!("copied a code of {} characters. paste it to someone, or import it in another tiler", code.len())
+        format!("Copied a code of {} characters. Paste it to someone, or import it in another tiler.", code.len())
     }
 
     /// Reads the clipboard (by way of an edit control, which knows how) and what it holds, if that is a code.
@@ -1586,26 +1304,26 @@ impl ConfigWindow {
     /// before `part` shows. A theme and a layout that come with it replace those of the same names.
     fn import(&mut self, part: usize) -> String {
         self.look_at_clipboard();
-        let Some((mut from, sheet, rules)) = self.shared.clone() else { return "there is no tiler code on the clipboard any more".into() };
+        let Some((mut from, sheet, rules)) = self.shared.clone() else { return "There's no tiler code on the clipboard any more.".into() };
         let page = part.wrapping_sub(1);
         if part == 0 {
             self.draft = from.clone();
         } else {
             // What the page lists, and the settings its rows stand in for.
-            let names: &[&str] = [GENERAL, LAYOUT, &[], APPEARANCE, ACTIVATION, &[]][page.min(5)];
+            let names: &[&str] = [GENERAL, LAYOUT, GRID_SETTINGS, APPEARANCE, ACTIVATION, &[], EXPERIMENTAL][page.min(EXPERIMENTS)];
             let listed = |name: &str| names.contains(&name) || page == THEME && BEHIND_THE_THEME.contains(&name);
             FLAGS.iter().filter(|flag| listed(flag.0)).for_each(|flag| *flag.2(&mut self.draft) = *flag.2(&mut from));
             NUMBERS.iter().filter(|number| listed(number.0)).for_each(|number| *number.2(&mut self.draft) = *number.2(&mut from));
             COLORS.iter().filter(|color| listed(color.0)).for_each(|color| *color.2(&mut self.draft) = *color.2(&mut from));
         }
         if part == 0 || page == LAYOUTS_PAGE {
-            (self.draft.layout, self.draft.group_mode) = (from.layout.clone(), from.group_mode);
+            self.draft.layout = from.layout.clone();
             // Rules that cannot be read are left behind: the layout is then as it is here.
             match rules.filter(|rules| layout::Rules::parse(rules, &Self::other_layout).is_ok()) {
                 Some(rules) => self.store_rules(rules),
                 None => {
                     if !self.own(Subject::Layout) {
-                        Self::keep(layout::path(&self.draft.layout), "");
+                        let _ = Self::keep(layout::path(&self.draft.layout), "");
                     }
                     self.read_rules();
                 }
@@ -1615,18 +1333,19 @@ impl ConfigWindow {
             (self.draft.theme, self.draft.outline_corners) = (from.theme.clone(), from.outline_corners);
             match sheet {
                 Some(sheet) => {
-                    Self::keep(theme::path(&self.draft.theme), &sheet);
+                    let _ = Self::keep(theme::path(&self.draft.theme), &sheet);
                     self.css = sheet;
                 }
                 None if !self.own_theme() => {
-                    Self::keep(theme::path(&self.draft.theme), "");
+                    let _ = Self::keep(theme::path(&self.draft.theme), "");
                     self.css.clear();
                 }
                 None => self.read_css(),
             }
         }
-        if page == SEGMENTS {
-            (self.draft.segmentations, self.draft.segmentation) = (from.segmentations.clone(), from.segmentation);
+        if page == GRID {
+            // What the displays here chose was chosen from the list there was.
+            (self.draft.grids, self.draft.grid, self.draft.display_grids) = (from.grids.clone(), from.grid, Default::default());
         }
         if part == 0 || page == KEYS {
             (self.draft.activation_hotkey, self.draft.keybindings) = (from.activation_hotkey.clone(), from.keybindings.clone());
@@ -1636,7 +1355,7 @@ impl ConfigWindow {
             self.show_lists();
         }
         self.theme_changed = true;
-        if part == 0 { "imported everything".into() } else { format!("imported the {} settings", PAGES[page.min(PAGES.len() - 1)]) }
+        if part == 0 { "Imported everything.".into() } else { format!("Imported the {} settings.", PAGES[page.min(PAGES.len() - 1)]) }
     }
 
     /// The rules of another layout, for one that uses it. Tests never look at the user's.
@@ -1651,16 +1370,15 @@ impl ConfigWindow {
     }
 
     /// Writes a file of the user's (a theme, a layout), or removes it where there is nothing to keep. Not in tests.
-    fn keep(path: std::path::PathBuf, text: &str) -> bool {
+    fn keep(path: std::path::PathBuf, text: &str) -> std::io::Result<()> {
         let gone = |e: std::io::Error| if e.kind() == std::io::ErrorKind::NotFound { Ok(()) } else { Err(e) };
-        let kept = if cfg!(test) {
+        if cfg!(test) {
             Ok(())
         } else if text.is_empty() {
             std::fs::remove_file(&path).or_else(gone)
         } else {
             std::fs::create_dir_all(path.parent().unwrap_or(&path)).and_then(|_| std::fs::write(&path, text))
-        };
-        kept.is_ok()
+        }
     }
 
     /// Makes `rules` (which were read without fault) the rules of the draft's layout and stores them: a layout
@@ -1669,7 +1387,7 @@ impl ConfigWindow {
         let as_built = layout::built_in(&self.draft.layout).is_some_and(|built_in| built_in.trim() == rules.trim());
         let stored = Self::keep(layout::path(&self.draft.layout), if as_built { "" } else { &rules });
         (self.rules, self.theme_changed) = (rules, true);
-        self.status(if stored { "saved" } else { "couldn't save the layout" });
+        self.status(&stored.map_or_else(|error| format!("Couldn't save the layout: {error}"), |_| "Saved.".into()));
         self.show_source();
     }
 
@@ -1682,7 +1400,7 @@ impl ConfigWindow {
         self.css = theme.to_css(if self.own_theme() { None } else { Some(&base) });
         self.theme_changed = true;
         let stored = Self::keep(theme::path(&self.draft.theme), &self.css);
-        self.status(if stored { "saved" } else { "couldn't save the theme" });
+        self.status(&stored.map_or_else(|error| format!("Couldn't save the theme: {error}"), |_| "Saved.".into()));
         self.show_source();
     }
 
@@ -1704,15 +1422,24 @@ impl ConfigWindow {
             ShowWindow(picker, SW_SHOW);
             SetForegroundWindow(picker);
         }
-        self.status("click the window you want to exclude. right-click or press any key to cancel");
+        self.status("Click the window to add. Right-click or press any key to cancel.");
     }
 
     /// The eyedropper is back, with a window or without: its process or its window class goes onto the list.
     pub(super) fn picked(&mut self, list: usize, hwnd: isize) {
         let name = if list == 0 { window::process_name(hwnd) } else { window::class_name(hwnd) };
         // Nothing where there was no window or no telling whose it is, and never tiler itself.
-        if hwnd == 0 || name.is_empty() || window::is_own(hwnd) {
-            return self.status("nothing was picked");
+        let nothing = if hwnd == 0 {
+            Some("Cancelled: nothing was added.")
+        } else if window::is_own(hwnd) {
+            Some("That's tiler's own window, which is never tiled anyway.")
+        } else if name.is_empty() {
+            Some(if list == 0 { "Couldn't tell which app that window belongs to, so nothing was added." } else { "Couldn't read that window's class name, so nothing was added." })
+        } else {
+            None
+        };
+        if let Some(nothing) = nothing {
+            return self.status(nothing);
         }
         let edit = self.edits[1 + list.min(1)];
         let text = self.text(edit);
@@ -1742,45 +1469,49 @@ impl ConfigWindow {
                 self.draft.layout = names[turn(names.iter().position(|name| *name == self.draft.layout).unwrap_or(0), names.len())].clone();
                 self.read_rules();
             }
-            Field::Grouping => self.draft.group_mode = GROUPINGS[turn(GROUPINGS.iter().position(|g| g.0 == self.draft.group_mode).unwrap_or(0), GROUPINGS.len())].0,
             Field::Theme => {
                 let names = theme::names();
                 self.draft.theme = names[turn(names.iter().position(|name| *name == self.draft.theme).unwrap_or(0), names.len())].clone();
                 self.read_css();
                 self.show_source();
             }
-            Field::ThemeFont if step == 0 => self.pick_font(),
             Field::ThemeColor(i) if step == 0 => {
                 let mut theme = self.theme();
                 if let Some(color) = self.pick_color(*THEME_COLORS[i].1(&mut theme)) {
                     *THEME_COLORS[i].1(&mut theme) = color;
-                    // A bar with a colour of its own is no longer drawn on the system's backdrop.
-                    theme.bar_backdrop &= i != 0;
                     self.store_theme(&theme);
                 }
             }
             Field::ThemeLength(i) => {
                 let mut theme = self.theme();
                 let length = THEME_LENGTHS[i].1(&mut theme);
-                *length = (*length + if step < 0 { -1 } else { 1 }).clamp(0, 64);
+                *length = (*length + if step < 0 { -1 } else { 1 }).clamp(0, THEME_LENGTHS[i].2);
                 self.store_theme(&theme);
             }
-            Field::Segmentation => self.draft.segmentation = turn(self.draft.segmentation as usize, self.draft.segmentations.len() + 1) as i32,
-            Field::Place => {
-                // Through the places, in the order windows are put into them.
-                let places = self.places();
-                let at = self.chosen().and_then(|(_, column, row)| places.iter().position(|place| (place.column, place.row) == (column, row)));
-                if let Some(next) = places.get(at.map_or(0, |at| turn(at, places.len().max(1)))) {
+            Field::Grid => {
+                let (mut draft, number) = (self.draft.clone(), turn(self.draft.grid_number(&self.display().id) as usize, self.draft.grids.len() + 1));
+                self.choose(&mut draft, number as i32);
+                self.draft = draft;
+            }
+            Field::Cell => {
+                // Through the cells, in the order windows are put into them.
+                let cells = self.cells();
+                let at = self.chosen().and_then(|(_, column, row)| cells.iter().position(|cell| (cell.column, cell.row) == (column, row)));
+                if let Some(next) = cells.get(at.map_or(0, |at| turn(at, cells.len().max(1)))) {
                     VIEW.with_borrow_mut(|view| view.selected = Some((next.column, next.row)));
                 }
             }
-            Field::PlaceShare(part) => {
+            Field::CellShare(part) => {
                 // A hundredth of the whole at a time.
                 if let Some((_, column, row)) = self.chosen() {
-                    self.segment(|segments| segments.nudge(column, (part == 1).then_some(row), 10 * step as i64));
+                    self.edit_grid(|grid| grid.nudge(column, (part == 1).then_some(row), 10 * step as i64));
                 }
             }
             Field::Corners => self.draft.outline_corners = CORNERS[turn(CORNERS.iter().position(|c| c.0 == self.draft.outline_corners).unwrap_or(0), CORNERS.len())].0,
+            Field::Accent => {
+                let (_, system, custom) = ACCENTS[turn(accent(&self.draft), ACCENTS.len())];
+                (self.draft.system_accent_color, self.draft.override_accent_color) = (system, custom);
+            }
             Field::Color(color) if step == 0 => {
                 let now = *COLORS[color].2(&mut self.draft);
                 if let Some(picked) = self.pick_color(now) {
@@ -1815,67 +1546,58 @@ impl ConfigWindow {
         }
         // What was clicked once and waits to be clicked again waits no longer, unless this is that click.
         let armed = self.armed.take();
+        // Coming back to the window, the displays may be others.
+        if event == EV_LOOK && !cfg!(test) {
+            self.read_displays();
+        }
+        let (before, display) = (self.grids(), self.display().id.clone());
         // Something to say about what was done, in place of "saved".
         let mut note: Option<String> = None;
         match (event, field) {
             // What cannot be undone is done at the second click.
-            (EV_PRIMARY, Some(field @ (Field::Reset(_) | Field::Import(_) | Field::SegmentRemove))) if armed != Some(Armed::Row(field)) => {
+            (EV_PRIMARY, Some(field @ (Field::Reset(_) | Field::Import(_)))) if armed != Some(Armed::Row(field)) => {
                 self.armed = Some(Armed::Row(field));
                 note = Some(match field {
-                    Field::Reset(subject) if self.own(subject) => "click again to delete it. that can't be undone".to_string(),
-                    Field::Reset(_) => "click again to undo everything you changed about it".to_string(),
-                    Field::SegmentRemove => "click again to take it off the list".to_string(),
-                    Field::Import(0) => "click again to replace all your settings with what the code holds".to_string(),
-                    Field::Import(part) => format!("click again to replace your {} settings with what the code holds", PAGES[(part - 1).min(PAGES.len() - 1)]),
+                    Field::Reset(subject) if self.own(subject) => "Click again to delete it. This can't be undone.".to_string(),
+                    Field::Reset(_) => "Click again to undo everything you changed about it.".to_string(),
+                    Field::Import(0) => "Click again to replace all your settings with what the code holds.".to_string(),
+                    Field::Import(part) => format!("Click again to replace your {} settings with what the code holds.", PAGES[(part - 1).min(PAGES.len() - 1)]),
                     _ => String::new(),
                 });
             }
             (EV_PRIMARY, Some(Field::Reset(subject))) => note = Some(self.undo(subject)),
             (EV_PRIMARY, Some(Field::Import(part))) => note = Some(self.import(part)),
-            // A place was chosen in the picture, or the segments were given another shape there.
-            (EV_SEGMENTS, _) => {
+            // A cell was chosen in the picture, or the grid was given another shape there.
+            (EV_GRID, _) => {
                 if let Some(edited) = VIEW.with_borrow_mut(|view| view.edited.take()) {
-                    self.segment(|segments| *segments = edited);
+                    self.edit_grid(|grid| *grid = edited);
                 }
             }
-            (EV_PRIMARY, Some(Field::SegmentEven)) => self.segment(Segments::even),
-            (EV_PRIMARY, Some(Field::PlaceAdd(part))) => {
-                if let Some((_, column, row)) = self.chosen() {
-                    let mut added = false;
-                    self.segment(|segments| added = if part == 0 { segments.add_column(column) } else { segments.add_row(column, row) });
-                    // The new one is the chosen one, to be given its size.
-                    match added {
-                        true => VIEW.with_borrow_mut(|view| view.selected = Some(if part == 0 { (column + 1, 0) } else { (column, row + 1) })),
-                        false => note = Some("half of this would be too small for another one".to_string()),
+            (EV_TOOL, _) => note = TOOLS.get(argument as usize).and_then(|&tool| self.use_tool(tool)),
+            (EV_MENU, _) => note = self.menu(argument),
+            (EV_DISPLAY, _) if (argument as usize) < self.displays.len() => {
+                VIEW.with_borrow_mut(|view| (view.screen, view.selected) = (argument as usize, None));
+                self.status(self.idle());
+            }
+            (EV_UNDO, _) => {
+                let redoing = argument == 1;
+                let state = if redoing { self.redo.pop() } else { self.undo.pop() };
+                note = Some(match state {
+                    Some(state) => {
+                        let now = self.grids();
+                        (self.draft.grids, self.draft.grid, self.draft.display_grids) = state;
+                        if redoing { self.undo.push(now) } else { self.redo.push(now) }
+                        if redoing { "Redone. Ctrl+Z undoes it again." } else { "Undone. Ctrl+Y redoes it." }
                     }
+                    None if redoing => "Nothing to redo.",
+                    None => "Nothing to undo.",
                 }
-            }
-            (EV_PRIMARY, Some(Field::PlaceRemove)) => {
-                if let Some((segments, column, row)) = self.chosen() {
-                    self.segment(|segments| _ = segments.remove(column, row));
-                    // The one that got its room is the chosen one now.
-                    let alone = segments.columns()[column].rows().len() == 1;
-                    VIEW.with_borrow_mut(|view| view.selected = Some(if alone { (column.saturating_sub(1), 0) } else { (column, row.saturating_sub(1)) }));
-                }
-            }
-            (EV_PRIMARY, Some(Field::SegmentNew)) => {
-                // Like the one in use, where one is; and in use itself, to be given its shape.
-                self.draft.segmentations.push(self.draft.segments().unwrap_or_else(usual_segments));
-                self.draft.segmentation = self.draft.segmentations.len() as i32;
-                note = Some("added, and in use. give it its shape in the picture".to_string());
-            }
-            (EV_PRIMARY, Some(Field::SegmentRemove)) => {
-                let at = (self.draft.segmentation as usize).wrapping_sub(1);
-                if at < self.draft.segmentations.len() {
-                    self.draft.segmentations.remove(at);
-                    self.draft.segmentation = 0;
-                    note = Some("removed. the display is not split up now".to_string());
-                }
+                .to_string());
             }
             (EV_PRIMARY, Some(Field::Export)) => note = Some(self.export()),
             (EV_PRIMARY, Some(Field::Clipboard)) => {
                 self.look_at_clipboard();
-                note = Some(if self.shared.is_some() { "found a code. choose what to take from it" } else { "no tiler code there. copy one, then click again" }.to_string());
+                note = Some(if self.shared.is_some() { "Found a code. Choose what to take from it." } else { "There's no tiler code on the clipboard. Copy one, then click here again." }.to_string());
             }
             (EV_LOOK, _) if page == SHARING => self.look_at_clipboard(),
             (EV_PRIMARY, Some(Field::New(subject))) => note = Some(self.copy_as_new(subject)).filter(|note| !note.is_empty()),
@@ -1885,11 +1607,11 @@ impl ConfigWindow {
                 VIEW.with_borrow_mut(|view| view.editing = true);
                 self.show_source();
                 unsafe { SetFocus(self.edits[3]) };
-                note = Some("change the text, then apply. back also applies; discard puts back what was there".to_string());
+                note = Some("Change the text, then apply. Back also applies; discard puts back what was there.".to_string());
             }
             (EV_EDIT, _) if editing && argument == 1 => {
                 self.show_source();
-                note = Some("put back as it was".to_string());
+                note = Some("Put back what was there.".to_string());
             }
             // Apply, and back, which applies as well: what cannot be read keeps the editor open.
             (EV_EDIT, _) if editing => match self.apply_text(subject) {
@@ -1898,19 +1620,24 @@ impl ConfigWindow {
                         VIEW.with_borrow_mut(|view| view.editing = false);
                         unsafe { SetFocus(self.hwnd) };
                     }
-                    note = applied.then(|| "applied".to_string());
+                    note = applied.then(|| "Applied.".to_string());
                 }
-                Err(problem) => note = Some(problem),
+                Err(problem) => note = Some(sentence(&problem)),
             },
             (EV_NAV, _) => {
                 // Leaving the editor is going back from it: what cannot be read keeps the page.
                 let stays = editing.then(|| self.apply_text(subject).err()).flatten();
-                note = stays.as_ref().map(|problem| format!("{problem}. put it right or discard it first"));
+                note = stays.as_ref().map(|problem| format!("{} Put it right or discard it first.", sentence(problem)));
                 let page = if stays.is_some() { page } else { (argument as usize).min(PAGES.len() - 1) };
                 if page == SHARING {
                     self.look_at_clipboard();
                 }
+                // The grid page opens on the display the window is on.
+                let here = self.window_display();
                 VIEW.with_borrow_mut(|view| {
+                    if page == GRID && view.page != GRID {
+                        (view.screen, view.selected) = (here, None);
+                    }
                     if page != view.page {
                         // The page comes in from the side of the list it was chosen on.
                         (view.shift, view.fade) = (if page > view.page { PAGE_SLIDE } else { -PAGE_SLIDE }, 0.0);
@@ -1918,14 +1645,8 @@ impl ConfigWindow {
                         (view.cursor, view.scroll, view.scroll_y, view.editing) = (None, 0, 0.0, false);
                     }
                     view.page = page;
-                    view.status = match view.page {
-                        EXCLUSIONS => "windows listed here are never tiled. one per line, regular expressions work",
-                        SEGMENTS => "windows go in by number. click a place to choose it, drag a line or a place to shape it",
-                        SHARING => "a code holds your settings, your theme and your layout. only what you changed is in it",
-                        _ => IDLE,
-                    }
-                    .into();
                 });
+                self.status(self.idle());
             }
             (EV_PRIMARY, Some(field)) => self.change(field, 0),
             (EV_BACK, Some(field)) => self.change(field, -1),
@@ -1944,14 +1665,14 @@ impl ConfigWindow {
             }
             (EV_RESET, _) if armed != Some(Armed::Everything) => {
                 self.armed = Some(Armed::Everything);
-                note = Some("click again to put every setting and key back as it came. your themes and layouts stay".to_string());
+                note = Some("Click again to reset every setting and key. Your themes and layouts stay.".to_string());
             }
             (EV_RESET, _) => {
                 self.draft = Settings::default();
                 self.read_css();
                 self.read_rules();
                 self.show_lists();
-                note = Some("every setting is as it came".to_string());
+                note = Some("Every setting and key is as it came.".to_string());
             }
             (EV_CLOSE, _) => {
                 // What is in the editor is taken along if it can be read.
@@ -1965,8 +1686,26 @@ impl ConfigWindow {
             }
             _ => {} // the search box or a list changed, the window came to the front, or the row is gone
         }
+        // A change made to the grids on their page can be taken back; one made elsewhere (a reset, an
+        // import) starts afresh. The list is shared: a grid that is changed is changed wherever it is used.
+        let after = self.grids();
+        if after != before && event != EV_UNDO {
+            if page == GRID {
+                let at = (self.draft.grid_number(&display) as usize).wrapping_sub(1);
+                let reshaped = before.0.len() == after.0.len() && before.0.get(at) != after.0.get(at) && self.display().id == display;
+                if let Some(also) = self.also_used().filter(|_| reshaped) {
+                    note = Some(note.map_or(also.clone(), |note| format!("{note} {also}")));
+                }
+                self.undo.push(before);
+                self.redo.clear();
+            } else {
+                (self.undo, self.redo) = (Vec::new(), Vec::new());
+            }
+        }
         // A theme or a layout that changed is put into effect like settings that did.
         let settings = self.apply().or(std::mem::take(&mut self.theme_changed).then(|| self.draft.clone()));
+        // That the display shown is not tiled says more than that a change was saved.
+        let note = note.or_else(|| (self.idle() == NOT_TILED).then(|| NOT_TILED.into()));
         if let Some(note) = note {
             self.status(&note);
             VIEW.with_borrow_mut(|view| view.notice = true);
@@ -1983,7 +1722,7 @@ impl ConfigWindow {
                 let is_direct_mode = self.draft.keybindings[action].1.as_ref().is_some_and(|b| b.is_direct_mode);
                 self.draft.keybindings[action].1 = Some(Keybinding { keys, is_direct_mode });
                 let conflicts = self.conflicts(action);
-                note = (!conflicts.is_empty()).then(|| format!("saved, but these use the same keys: {}", conflicts.join(", ")));
+                note = (!conflicts.is_empty()).then(|| format!("Saved. These use the same keys: {}.", conflicts.join(", ")));
             }
             Some(Field::Activation) => {
                 // Either side will do for a modifier.
@@ -1991,7 +1730,7 @@ impl ConfigWindow {
                 if settings::is_activation(&keys) {
                     self.draft.activation_hotkey = Some(keys);
                 } else {
-                    note = Some(format!("not changed. use ctrl, alt, shift or {}, plus at most one other key", super::SUPER_KEY.to_lowercase()));
+                    note = Some(format!("The hotkey didn't change: it needs Ctrl, Alt, Shift or {} together with one other key.", super::SUPER_KEY));
                 }
             }
             _ => return ConfigOutcome::Nothing,
@@ -2003,6 +1742,27 @@ impl ConfigWindow {
         }
         self.refresh();
         outcome
+    }
+
+    /// The window as it is painted, edit controls and all, though it is not on screen.
+    #[cfg(test)]
+    pub(super) fn picture(&self) -> Option<Bitmap> {
+        let mut client = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        unsafe { GetClientRect(self.hwnd, &mut client) };
+        let mut canvas = Canvas::new(client.right, client.bottom)?;
+        VIEW.with_borrow_mut(|view| paint(view, &mut canvas));
+        let canvas = Bitmap::of(&canvas)?;
+        for &edit in self.edits.iter().filter(|&&edit| unsafe { GetWindowLongW(edit, GWL_STYLE) } as u32 & WS_VISIBLE != 0) {
+            unsafe {
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                GetWindowRect(edit, &mut r);
+                MapWindowPoints(null_mut(), self.hwnd, &mut r as *mut RECT as *mut POINT, 2);
+                SetViewportOrgEx(canvas.dc, r.left, r.top, null_mut());
+                SendMessageW(edit, WM_PRINT, canvas.dc as WPARAM, (PRF_CLIENT | PRF_NONCLIENT | PRF_ERASEBKGND) as LPARAM);
+                SetViewportOrgEx(canvas.dc, 0, 0, null_mut());
+            }
+        }
+        Some(canvas)
     }
 
     /// What the editor holds.
@@ -2026,13 +1786,31 @@ impl ConfigWindow {
         })
     }
 
-    /// Where in the window a place of the picture of the segments is (or, with no row, the line
+    /// Where in the window a cell of the picture of the grid is (or, with no row, the line
     /// after a column), as a mouse message says it.
     #[cfg(test)]
     pub(super) fn spot(&self, column: usize, row: Option<usize>) -> LPARAM {
-        let wanted = row.map_or(Hit::Line(column, None), |row| Hit::Place(column, row));
-        let r = VIEW.with_borrow(|view| view.hits.iter().find(|hit| hit.1 == wanted).map(|hit| hit.0)).expect("it is in the picture");
+        self.spot_of(row.map_or(Hit::Line(column, None), |row| Hit::Cell(column, row)))
+    }
+
+    /// Where in the window something that can be clicked is, as a mouse message says it.
+    #[cfg(test)]
+    pub(super) fn spot_of(&self, wanted: Hit) -> LPARAM {
+        let r = VIEW.with_borrow(|view| view.hits.iter().find(|hit| hit.1 == wanted).map(|hit| hit.0)).expect("it is in the window");
         ((((r.top + r.bottom) / 2) << 16) | ((r.left + r.right) / 2)) as LPARAM
+    }
+
+    /// The id of the display the grid page shows.
+    #[cfg(test)]
+    pub(super) fn shown(&self) -> String {
+        self.display().id.clone()
+    }
+
+    /// Puts these displays in place of those that are connected.
+    #[cfg(test)]
+    pub(super) fn set_displays(&mut self, displays: Vec<Display>) {
+        self.displays = displays;
+        self.refresh();
     }
 
     /// What is said at the foot of the window.
@@ -2051,42 +1829,226 @@ impl ConfigWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::settings::{FOOT, HELP_END};
+
+    /// The accent colour row offers one choice for each way the two settings behind it can be: each pair
+    /// of them reads as the choice that gives the same colour, and each choice writes a pair that reads
+    /// back as itself.
+    #[test]
+    fn the_accent_choice_follows_its_settings() {
+        let with = |(system, custom)| Settings { system_accent_color: system, override_accent_color: custom, custom_accent_color: 0x654321, ..Settings::default() };
+        for flags in [(false, false), (true, false), (false, true), (true, true)] {
+            let (_, system, custom) = ACCENTS[accent(&with(flags))];
+            assert_eq!(theme::accent_of(&with(flags), Some(0x123456)), theme::accent_of(&with((system, custom)), Some(0x123456)), "{flags:?}");
+        }
+        for (i, &(_, system, custom)) in ACCENTS.iter().enumerate() {
+            assert_eq!(i, accent(&with((system, custom))));
+        }
+        // The three give three different colours where the theme does not use the system's.
+        let colors: std::collections::BTreeSet<u32> = ACCENTS.iter().map(|&(_, system, custom)| theme::accent_of(&with((system, custom)), Some(0x123456))).collect();
+        assert_eq!(3, colors.len());
+    }
 
     /// The foot of the window has room for two lines of about fifty characters.
     #[test]
     fn help_fits_its_place() {
-        let texts = HELP.iter().map(|help| help.1).chain(POLICY_HELP).chain([KEYS_HELP, OWN_LAYOUT_HELP, IDLE]);
-        assert_eq!(None, texts.filter(|text| text.chars().count() > 96).max_by_key(|text| text.len()));
+        let tools = [SPLIT_ACROSS, SPLIT_DOWN, ADD_COLUMN, ADD_ROW, DELETE_CELL, NEW_GRID, FIRST_GRID[0], FIRST_GRID[1], EVEN_OUT, DELETE_GRID].map(|tool| tool.1);
+        let notes = [NO_GRID, NO_CELL, LAST_CELL, TOO_SMALL, ALL_GRIDS, NEW_GRID_NOTE, DELETED_CELL, DELETED_GRID, "Deleted the cell. Ctrl+Z brings it back. Also used on displays 1, 3 and 4."];
+        let texts = HELP.iter().map(|help| help.1).chain(POLICY_HELP).chain([KEYS_HELP, OWN_LAYOUT_HELP, IDLE, EXCLUSIONS_HELP, GRID_HELP, NOT_TILED, SHARING_HELP]).chain(tools).chain(notes).chain(MOST);
+        assert_eq!(None, texts.clone().filter(|text| text.chars().count() > 96).max_by_key(|text| text.len()));
+        // Two lines as they are drawn, in the system's text and monospaced fonts at the usual scales.
+        let mut over = Vec::new();
+        for (mono, scale) in [false, true].into_iter().flat_map(|mono| [1.0, 1.25, 1.5].map(|scale| (mono, scale))) {
+            let font = crate::render::Font { family: window::font_family(mono).into(), size: (13.0f64 * scale).round() as f32, bold: false };
+            let at = |x: i32| (x as f64 * scale).round() as i32;
+            for text in texts.clone() {
+                let (lines, apart) = crate::render::wrapped(&font, text, at(HELP_END) - at(LEFT));
+                if lines > 2 || lines as i32 * apart > at(HEIGHT - 6) - at(FOOT + 10) {
+                    over.push(format!("{} x{scale}: {text}", font.family));
+                }
+            }
+        }
+        assert!(over.is_empty(), "{over:#?}");
         // And every row that is listed has one.
-        for name in GENERAL.iter().chain(LAYOUT).chain(APPEARANCE).chain(ACTIVATION).filter(|name| **name != "Policy" && !name.starts_with('#')) {
+        for name in GENERAL.iter().chain(LAYOUT).chain(GRID_SETTINGS).chain(APPEARANCE).chain(ACTIVATION).chain(EXPERIMENTAL).filter(|name| **name != "Policy" && !name.starts_with('#')) {
             // The colours and lengths of a theme are numbered, and share what is said about them.
             assert!(HELP.iter().any(|help| help.0 == name.trim_end_matches(char::is_numeric)), "{name}");
         }
-        // What depends on another setting is listed under one: not first on its page, nor right under a heading.
-        for (name, _) in DEPENDS {
+        // What depends on another setting is listed under one: not first on its page, nor right under a
+        // heading. The gap between windows hangs on one on another page, and is not indented.
+        for (name, _) in DEPENDS.iter().filter(|depends| depends.0 != "WindowPadding") {
             let follows = |page: &&[&str]| page.windows(2).any(|pair| pair[1] == *name && !pair[0].starts_with('#'));
             assert!([GENERAL, LAYOUT, APPEARANCE].iter().any(follows), "{name}");
         }
     }
 
-    /// The rows glide to where they are scrolled to, and are there when the animation is over.
-    #[test]
-    fn scrolling_glides() {
-        let mut view = View { scroll: 5, fade: 255.0, ..View::default() };
-        assert!(!view.step(0.016) && view.scroll_y > 0.0 && view.scroll_y < (5 * ROW) as f64, "{}", view.scroll_y);
-        assert!(view.step(f64::INFINITY) && view.scroll_y == (5 * ROW) as f64);
+    /// Displays as a test has them: the first is the main one.
+    fn displays(bounds: &[Rect]) -> Vec<Display> {
+        let display = |(at, &bounds): (usize, &Rect)| Display { name: format!("\\\\.\\DISPLAY{}", at + 1), id: format!("display {}", at + 1), label: String::new(), bounds, work_area: bounds, scaling: 1.0, refresh_rate: 60, primary: at == 0 };
+        bounds.iter().enumerate().map(display).collect()
     }
 
-    /// The arrow keys go from setting to setting: past the headings, and no further than the last one.
+    /// The settings window (made, never shown) on the grid page, with these displays, the first chosen.
+    fn grid_page(settings: &Settings, bounds: &[Rect]) -> ConfigWindow {
+        let mut config = ConfigWindow::hidden(settings, 1.0);
+        config.set_displays(displays(bounds));
+        config.on_event(EV_NAV, GRID as u32);
+        config.on_event(EV_DISPLAY, 0);
+        config
+    }
+
+    /// The buttons as they are shown: what they say, and whether they can be used.
+    fn buttons() -> Vec<(String, bool)> {
+        VIEW.with_borrow(|view| view.buttons.iter().map(|button| (button.label.clone(), button.enabled)).collect())
+    }
+
+    const WIDE: Rect = Rect::new(0, 0, 1920, 1080);
+    const UPRIGHT: Rect = Rect::new(1920, 0, 3000, 1920);
+
+    /// Each button of the grid page does what it says, and so do its menu item and its key, which come
+    /// the same way: the menu offers the same, greyed the same, by their places among the buttons.
     #[test]
-    fn the_cursor_passes_over_headings() {
-        let row = |field| Row { field, label: String::new(), value: Value::None, help: "", nested: false, enabled: true, armed: false };
-        let rows = vec![row(Field::Heading("a")), row(Field::Autostart), row(Field::Heading("b")), row(Field::Theme), row(Field::Heading("c"))];
-        let mut view = View { rows, ..View::default() };
-        let mut press = |by| {
-            view.move_cursor(by);
-            view.cursor
+    fn the_grid_tools_do_what_they_say() {
+        let settings = Settings { grid: 1, grids: vec![Grid::regular(2, 1, Wide::None, 50)], ..Settings::default() };
+        let mut config = grid_page(&settings, &[WIDE, UPRIGHT]);
+        let columns = |config: &ConfigWindow| config.draft.grid_for("display 1").map(|grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>());
+        let menu = config.menu_items(true);
+        assert_eq!(buttons().iter().map(|button| button.1).collect::<Vec<_>>(), menu.iter().map(|item| item.2).collect::<Vec<_>>());
+        assert_eq!(vec![1, 2, 3, 4, 5, 6], menu.iter().map(|item| item.0).collect::<Vec<_>>());
+        assert_eq!(vec!["New grid", "Even out", "Delete grid"], config.menu_items(false).iter().map(|item| item.1.as_str()).collect::<Vec<_>>());
+        assert_eq!("Delete cell\tDel", menu[2].1);
+        // A cell alone in its column splits left / right into two columns, and top / bottom into two cells.
+        VIEW.with_borrow_mut(|view| view.selected = Some((0, 0)));
+        config.on_event(EV_TOOL, Tool::SplitAcross as u32);
+        assert_eq!((Some(vec![1, 1, 1]), Some((1, 0))), (columns(&config), VIEW.with_borrow(|view| view.selected)));
+        config.on_event(EV_TOOL, Tool::SplitDown as u32);
+        assert_eq!((Some(vec![1, 2, 1]), Some((1, 1))), (columns(&config), VIEW.with_borrow(|view| view.selected)));
+        // One that shares its column cannot be split left / right: a column is added beside its own.
+        assert_eq!(("add a column".to_string(), true), buttons()[0]);
+        config.on_event(EV_TOOL, Tool::SplitAcross as u32);
+        assert_eq!(Some(vec![1, 2, 1, 1]), columns(&config));
+        // Delete, as the key has it; the cell beside takes its room.
+        unsafe { SendMessageW(config.hwnd, WM_KEYDOWN, VK_DELETE as WPARAM, 0) };
+        let events: Vec<UiEvent> = super::super::QUEUE.with_borrow_mut(|queue| queue.drain(..).filter_map(|msg| if let Msg::Ui(event) = msg { Some(event) } else { None }).collect());
+        let [UiEvent::Config(EV_TOOL, tool)] = events[..] else { panic!("{events:?}") };
+        config.on_event(EV_TOOL, tool);
+        // Display 2 uses the main display's grid: it changes there too, and the note says so.
+        assert_eq!((Some(vec![1, 2, 1]), format!("{DELETED_CELL} Also used on display 2.")), (columns(&config), config.said()));
+        config.on_event(EV_TOOL, Tool::EvenOut as u32);
+        let grid = config.draft.grid_for("display 1").unwrap();
+        assert_eq!([33, 33, 33, 50], [grid.share(0, None), grid.share(1, None), grid.share(2, None), grid.share(1, Some(0))]);
+        // A grid of its own, on the main display: what a display not yet seen starts with too.
+        // A display the window has not seen yet starts with it; display 2 keeps the one it had.
+        config.on_event(EV_TOOL, Tool::NewGrid as u32);
+        assert_eq!((2, 2, 2, Some(grid)), (config.draft.grids.len(), config.draft.grid_number("display 1"), config.draft.grid, config.draft.grid_for("display 1")));
+        assert_eq!((1, 2), (config.draft.grid_number("display 2"), config.draft.grid_number("not seen yet")));
+        config.on_event(EV_TOOL, Tool::DeleteGrid as u32);
+        assert_eq!((1, 0, 0), (config.draft.grids.len(), config.draft.grid_number("display 1"), config.draft.grid));
+        // With no grid, only a new one can be made, and the others say why not.
+        assert_eq!(vec![false, false, false, true, false, false], buttons().iter().map(|button| button.1).collect::<Vec<_>>());
+        assert!(VIEW.with_borrow(|view| view.buttons[0].help == NO_GRID));
+        // On an upright display, left / right is across its columns' cells: the cell is split side by side.
+        config.on_event(EV_DISPLAY, 1);
+        VIEW.with_borrow_mut(|view| view.selected = Some((0, 0)));
+        config.on_event(EV_TOOL, Tool::SplitAcross as u32);
+        assert_eq!(Some(vec![2, 2, 1]), config.draft.grid_for("display 2").map(|grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>()));
+        assert_eq!("add a row", buttons()[1].0);
+        // Its grid is named as it is seen there.
+        assert_eq!("3 rows, 2 columns, tall bottom", config.value_of("grid on this display"));
+    }
+
+    /// What cannot be done is greyed, says why, and is not done when it is asked for anyway.
+    #[test]
+    fn the_grid_tools_are_greyed_where_they_cannot_be_used() {
+        let at = |grid: Grid, selected| {
+            let mut settings = Settings { grid: 1, grids: vec![grid], ..Settings::default() };
+            if selected == (9, 9) {
+                settings.grids = vec![grid; settings::MOST_GRIDS];
+            }
+            let config = grid_page(&settings, &[WIDE]);
+            VIEW.with_borrow_mut(|view| view.selected = Some(selected).filter(|at| *at != (9, 9)));
+            config.refresh();
+            (config, VIEW.with_borrow(|view| view.buttons.iter().map(|button| (button.enabled, button.help.clone())).collect::<Vec<_>>()))
         };
-        assert_eq!([Some(1), Some(3), Some(3), Some(1), Some(1)], [press(1), press(1), press(1), press(-1), press(-1)]);
+        // The last cell stays; Delete says to delete the grid instead.
+        let (mut config, last) = at(Grid::regular(1, 1, Wide::None, 50), (0, 0));
+        assert_eq!((false, LAST_CELL.to_string()), last[2]);
+        config.on_event(EV_TOOL, Tool::DeleteCell as u32);
+        assert_eq!((LAST_CELL.to_string(), 1), (config.said(), config.draft.grids[0].columns().len()));
+        // Six columns, four cells in a column, twelve grids: no more.
+        assert_eq!((false, MOST[0].to_string()), at(Grid::regular(6, 1, Wide::None, 50), (0, 0)).1[0]);
+        assert_eq!((false, MOST[1].to_string()), at(Grid::regular(2, 4, Wide::None, 50), (0, 0)).1[1]);
+        assert_eq!((false, ALL_GRIDS.to_string()), at(Grid::regular(2, 1, Wide::None, 50), (9, 9)).1[3]);
+        // Halves of what is already small would be too small.
+        let thin = Grid::of(&[(60, vec![1]), (940, vec![1])]);
+        assert_eq!((false, TOO_SMALL.to_string()), at(thin, (0, 0)).1[0]);
+    }
+
+    /// Every change made to the grids on their page is taken back by Ctrl+Z, one at a time, a display's
+    /// choice too, and done again by Ctrl+Y; a change made after taking some back leaves nothing to do again.
+    #[test]
+    fn every_change_to_the_grids_can_be_undone() {
+        let mut config = grid_page(&Settings::default(), &[WIDE, UPRIGHT]);
+        config.on_event(EV_DISPLAY, 1);
+        let mut states = vec![config.grids()];
+        let mut change = |config: &mut ConfigWindow, event: usize, argument: u32| {
+            config.on_event(event, argument);
+            assert!(states.last() != Some(&config.grids()), "nothing changed");
+            states.push(config.grids());
+        };
+        let choice = config.row_of("grid on this display");
+        change(&mut config, EV_ON, choice);
+        change(&mut config, EV_TOOL, Tool::SplitAcross as u32);
+        change(&mut config, EV_TOOL, Tool::SplitDown as u32);
+        let share = config.row_of("row height");
+        change(&mut config, EV_ON, share);
+        VIEW.with_borrow_mut(|view| view.edited = Some(Grid::regular(2, 2, Wide::None, 50)));
+        change(&mut config, EV_GRID, 0);
+        change(&mut config, EV_TOOL, Tool::DeleteCell as u32);
+        change(&mut config, EV_TOOL, Tool::EvenOut as u32);
+        change(&mut config, EV_TOOL, Tool::NewGrid as u32);
+        change(&mut config, EV_TOOL, Tool::DeleteGrid as u32);
+        for state in states.iter().rev().skip(1) {
+            config.on_event(EV_UNDO, 0);
+            assert!(*state == config.grids());
+        }
+        config.on_event(EV_UNDO, 0);
+        assert_eq!("Nothing to undo.", config.said());
+        for state in states.iter().skip(1) {
+            config.on_event(EV_UNDO, 1);
+            assert!(*state == config.grids());
+        }
+        config.on_event(EV_UNDO, 0);
+        config.on_event(EV_TOOL, Tool::NewGrid as u32);
+        config.on_event(EV_UNDO, 1);
+        assert_eq!("Nothing to redo.", config.said());
+    }
+
+    /// A display that is not tiled says so, and what tiles it; its grid can be shaped all the same.
+    #[test]
+    fn a_display_that_is_not_tiled_says_so() {
+        let mut config = grid_page(&Settings { grid: 1, multi_monitor_support: false, ..Settings::default() }, &[WIDE, UPRIGHT]);
+        assert_eq!(GRID_HELP, config.said());
+        config.on_event(EV_DISPLAY, 1);
+        assert_eq!((NOT_TILED, vec![true, false]), (config.said().as_str(), VIEW.with_borrow(|view| view.screens.iter().map(|screen| screen.tiled).collect::<Vec<_>>())));
+        assert!(buttons()[0].1, "the buttons work there too");
+        // Turned on, it is tiled; turned off again, the foot says so in place of "Saved.".
+        let every = config.row_of("tile on every display");
+        config.on_event(EV_ON, every);
+        assert_eq!("Saved.", config.said());
+        config.on_event(EV_ON, every);
+        assert_eq!(NOT_TILED, config.said());
+    }
+
+    /// A grid that other displays use too says so when it is changed: the change is theirs as well.
+    #[test]
+    fn a_shared_grid_says_so() {
+        let mut config = grid_page(&Settings { grid: 1, ..Settings::default() }, &[WIDE, UPRIGHT, Rect::new(0, -1080, 1920, 0)]);
+        config.on_event(EV_TOOL, Tool::SplitDown as u32);
+        assert_eq!("Also used on displays 2 and 3.", config.said());
+        config.on_event(EV_TOOL, Tool::NewGrid as u32);
+        assert_eq!(NEW_GRID_NOTE, config.said());
+        config.on_event(EV_TOOL, Tool::SplitDown as u32);
+        assert!(!config.said().contains("Also"), "{}", config.said());
     }
 }
