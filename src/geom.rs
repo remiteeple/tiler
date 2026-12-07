@@ -73,9 +73,10 @@ impl RectF {
     pub fn pad(&self, p: RectF) -> Self {
         Self::new(self.left + p.left, self.top + p.top, self.right - p.right, self.bottom - p.bottom)
     }
-    /// Truncates toward zero, like the C# `(int)` casts.
+    /// Rounds down, as the C# `(int)` casts did for the main display. Cut toward zero instead, a rect
+    /// across zero (on a display left of or above the main one) would lose a pixel at each edge.
     pub fn to_rect(self) -> Rect {
-        Rect::new(self.left as i32, self.top as i32, self.right as i32, self.bottom as i32)
+        Rect::new(self.left.floor() as i32, self.top.floor() as i32, self.right.floor() as i32, self.bottom.floor() as i32)
     }
 }
 

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use crate::flex::{Grow, Unsatisfiable};
 use crate::layout::{self, Area, Hints, Placement, Rules};
 use crate::geom::{Point, Rect};
-use crate::segments::Segments;
+use crate::grid::Grid;
 use crate::tree::{Direction, WindowId, Kind, NodeId, Orientation, Tree};
 
 /// A virtual desktop GUID.
@@ -13,31 +13,61 @@ pub type DesktopId = u128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TilingError {
-    Failed,
     MissingTarget,
-    InvalidTarget,
+    /// A window is focused, but it floats: what works on tiles has nothing to work on.
+    NotTiled,
     MissingAdjacentWindow,
-    CausesRecursiveNesting,
-    ModifiesTopLevelPanel,
+    ModifiesTopLevel,
     NoValidPlacementExists,
     TargetCannotFit,
-    PullsBeyondTopLevelPanel,
-    NestingInStackPanel,
+    AlreadyAtTopLevel,
+    /// The tree would not take the window where it was to go, for no reason it can tell.
+    MoveFailed,
+    /// Tiling is off on the display: what works on tiles would change nothing there.
+    Paused,
+    NoDisplay,
+    OffDisplay,
+    CannotSwitchDesktops,
+    NoSuchDesktop,
+    NoDesktopThatWay,
+    NoPreviousDesktop,
+    AlreadyOnDesktop,
+    /// The system was asked and said no, without saying why.
+    DesktopSwitchFailed,
+    DesktopMoveFailed,
+    OnlyOneDisplay,
+    NoSuchDisplay,
+    NoPreviousDisplay,
+    AlreadyOnDisplay,
+    NoWindowOnDisplay,
 }
 
 impl TilingError {
     pub fn text(self) -> &'static str {
         match self {
-            TilingError::Failed => "That didn't work",
             TilingError::MissingTarget => "No window is focused",
-            TilingError::InvalidTarget => "That can't be done here",
+            TilingError::NotTiled => "The focused window isn't tiled",
             TilingError::MissingAdjacentWindow => "There's no window in that direction",
-            TilingError::CausesRecursiveNesting => "A panel can't be moved into itself",
-            TilingError::ModifiesTopLevelPanel => "The top-level panel can't be changed",
+            TilingError::ModifiesTopLevel => "That can't be done to the whole display",
             TilingError::NoValidPlacementExists => "The window can't shrink enough to fit, so it's floating now",
             TilingError::TargetCannotFit => "The window doesn't fit there",
-            TilingError::PullsBeyondTopLevelPanel => "The window is already at the top level",
-            TilingError::NestingInStackPanel => "A panel can't go inside a tab stack",
+            TilingError::AlreadyAtTopLevel => "There's no row or column to take the window out of",
+            TilingError::MoveFailed => "Tiler couldn't move the window there",
+            TilingError::Paused => "Tiling is paused",
+            TilingError::NoDisplay => "Tiler can't find a display to tile",
+            TilingError::OffDisplay => "The window isn't on any display",
+            TilingError::CannotSwitchDesktops => "Tiler can't switch virtual desktops on this version of the system",
+            TilingError::NoSuchDesktop => "There's no desktop with that number",
+            TilingError::NoDesktopThatWay => "There's no desktop in that direction",
+            TilingError::NoPreviousDesktop => "There's no desktop to go back to",
+            TilingError::AlreadyOnDesktop => "The window is already on that desktop",
+            TilingError::DesktopSwitchFailed => "The system didn't switch to that desktop",
+            TilingError::DesktopMoveFailed => "The system didn't move the window to that desktop",
+            TilingError::OnlyOneDisplay => "There's only one display",
+            TilingError::NoSuchDisplay => "There's no display with that number",
+            TilingError::NoPreviousDisplay => "There's no display to go back to",
+            TilingError::AlreadyOnDisplay => "The window is already on that display",
+            TilingError::NoWindowOnDisplay => "There's no window on that display to focus",
         }
     }
 }
@@ -45,7 +75,7 @@ impl TilingError {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Tiling(TilingError),
-    /// NoValidPlacementExistsException: the window does not fit into the chosen panel.
+    /// NoValidPlacementExistsException: the window does not fit into the chosen group.
     NoPlacement,
     AlreadyRegistered,
     /// The window is not on any registered desktop.
@@ -70,29 +100,30 @@ impl From<Unsatisfiable> for Error {
 pub struct DesktopState {
     pub tree: Tree,
     pub focused: Option<NodeId>,
+    /// Where the next window tiled here opens (see `open_next`).
+    pub next: Option<(NodeId, Orientation)>,
 }
 
 pub struct TilingWorkspace {
     states: Vec<(DesktopId, DesktopState)>,
     original_positions: HashMap<WindowId, Rect>,
     min_size: fn(WindowId) -> Option<Point>,
-    pub auto_collapse: bool,
-    /// Where on a window something is dropped decides how the two are tiled (see `drop_on_window`).
+    /// Where on a window something is dropped decides how the two are tiled (see `drop_on`).
     pub drop_zones: bool,
     /// How new windows are placed: what the display suggests, and the rules of the layout.
     pub layout: Hints,
     pub rules: Rules,
     /// The scaling of the display, which how far the edge of a window reaches depends on.
     pub scale: f64,
-    /// How a desktop is split up into fixed places when its first window comes, if it is.
-    pub segments: Option<Segments>,
+    /// The grid a desktop is split up into when its first window comes, if it is.
+    pub grid: Option<Grid>,
 }
 
 impl TilingWorkspace {
     /// `min_size` reports a window's minimum tracking size, if it declares one.
     pub fn new(min_size: fn(WindowId) -> Option<Point>) -> Self {
         let (layout, rules) = (Hints::for_display(Rect::default(), 1.0), Rules::built_in("Classic"));
-        Self { states: Vec::new(), original_positions: HashMap::new(), min_size, auto_collapse: false, drop_zones: false, layout, rules, scale: 1.0, segments: None }
+        Self { states: Vec::new(), original_positions: HashMap::new(), min_size, drop_zones: false, layout, rules, scale: 1.0, grid: None }
     }
 
     pub fn trees_mut(&mut self) -> impl Iterator<Item = &mut Tree> {
@@ -108,8 +139,8 @@ impl TilingWorkspace {
             return Err(Error::Argument);
         }
         let mut tree = Tree::new(orientation, work_area);
-        tree.segments = self.segments;
-        self.states.push((desktop, DesktopState { tree, focused: None }));
+        tree.grid = self.grid;
+        self.states.push((desktop, DesktopState { tree, focused: None, next: None }));
         Ok(())
     }
 
@@ -134,11 +165,6 @@ impl TilingWorkspace {
         self.state_mut(desktop).map(|s| &mut s.tree)
     }
 
-    /// Whether any tree knows `node`.
-    pub fn contains(&self, node: NodeId) -> bool {
-        self.states.iter().any(|(_, s)| s.tree.contains(node))
-    }
-
     pub fn tree_of(&mut self, node: NodeId) -> Option<&mut Tree> {
         self.state_of(node).map(|s| &mut s.tree)
     }
@@ -157,34 +183,46 @@ impl TilingWorkspace {
 
     /// Registers a window next to the focused window of `desktop` (the desktop the window is on).
     pub fn register_window(&mut self, hwnd: WindowId, desktop: Option<DesktopId>, position: Rect, max_tree_width: usize) -> Result<NodeId, Error> {
-        let (auto_collapse, min_size, hints) = (self.auto_collapse, self.min_size, self.layout);
-        let state = desktop.and_then(|d| self.state(d)).ok_or(Error::InvalidWindow)?;
+        let (min_size, hints) = (self.min_size, self.layout);
+        let state = desktop.and_then(|d| self.state_mut(d)).ok_or(Error::InvalidWindow)?;
         if state.tree.find_node(hwnd).is_some() {
             return Err(Error::AlreadyRegistered);
         }
-        // A desktop that is split up has its segments before its first window.
-        if let (Some(segments), true) = (state.tree.segments, state.tree.children(state.tree.root).is_empty()) {
+        // Where the user asked for it with the window that was focused, once; if it does not fit
+        // there, as it would have been otherwise.
+        if let Some((anchor, along)) = state.next.take().filter(|&(anchor, _)| state.tree.is_attached(anchor) && state.tree.is_window(anchor)) {
+            let mut test = state.tree.clone();
+            let (root, node) = (test.root, test.new_node(Kind::Window(hwnd)));
+            test.attach(root, node);
+            if drop_on(&mut test, node, anchor, Some((along, 1)), min_size).is_ok() {
+                state.tree = test;
+                self.original_positions.insert(hwnd, position);
+                return Ok(node);
+            }
+        }
+        let state = desktop.and_then(|d| self.state(d)).ok_or(Error::InvalidWindow)?;
+        // A desktop that is split up has its cells before its first window.
+        if let (Some(grid), true) = (state.tree.grid, state.tree.children(state.tree.root).is_empty()) {
             let tree = &mut desktop.and_then(|d| self.state_mut(d)).ok_or(Error::InvalidWindow)?.tree;
-            segments.lay_out(tree, &min_size);
+            grid.lay_out(tree, &min_size);
         }
         let state = desktop.and_then(|d| self.state(d)).ok_or(Error::InvalidWindow)?;
         let (placement, main_share) = layout::place(&state.tree, state.focused, &hints, &self.rules, max_tree_width);
         let tree = &mut desktop.and_then(|d| self.state_mut(d)).ok_or(Error::InvalidWindow)?.tree;
         let parent = match placement {
-            Placement::Fill(slot) => {
+            Placement::Fill(cell) => {
                 let node = tree.new_node(Kind::Window(hwnd));
-                tree.replace(slot, node);
+                tree.replace(cell, node);
                 self.original_positions.insert(hwnd, position);
                 return Ok(node);
             }
-            Placement::Into(panel) => panel,
+            Placement::Into(group) => group,
             Placement::Split(to_split, orientation) => {
-                wrap_in_split_panel(tree, to_split, orientation == Orientation::Vertical, auto_collapse)?;
-                let panel = tree.parent(to_split).ok_or(Error::Argument)?;
-                tree.node_mut(panel).transient = true;
-                // Not if the newcomer would not fit into the new panel.
-                if tree.arrange().is_err() || !can_fit_lossy_window(tree, panel, hwnd, min_size) {
-                    tree.collapse_if_single(panel);
+                wrap_in_split(tree, to_split, orientation == Orientation::Vertical)?;
+                let group = tree.parent(to_split).ok_or(Error::Argument)?;
+                // Not if the newcomer would not fit into the new row or column.
+                if tree.arrange().is_err() || !can_fit_lossy_window(tree, group, hwnd, min_size) {
+                    tree.collapse_if_single(group);
                 }
                 tree.parent(to_split).ok_or(Error::Argument)?
             }
@@ -202,44 +240,32 @@ impl TilingWorkspace {
         Ok(node)
     }
 
-    /// Registers a window with the window `like`, which is of its kind. `stacked`: as a tab of the
-    /// same tile, in a stack made for the two if need be. Otherwise beside it, in the panel it is in;
-    /// at the top level a panel is made for the two, split the way that suits the tile. A stack that
-    /// `like` is already in is joined either way. Changes nothing if the window does not fit, or if
-    /// the tiles beside it would become cramped.
-    pub fn register_window_with(&mut self, hwnd: WindowId, like: NodeId, stacked: bool, position: Rect) -> Result<NodeId, Error> {
-        let (auto_collapse, min_size, hints) = (self.auto_collapse, self.min_size, self.layout);
+    /// Registers a window with the window `like`, which is of its kind: beside it, in the row or column
+    /// it is in; at the top level a row or column is made for the two, the way that suits the tile.
+    /// Changes nothing if the window does not fit, or if the tiles beside it would become cramped.
+    pub fn register_window_with(&mut self, hwnd: WindowId, like: NodeId, position: Rect) -> Result<NodeId, Error> {
+        let (min_size, hints) = (self.min_size, self.layout);
         let tree = self.tree_of(like).ok_or(Error::Argument)?;
         let saved = tree.clone();
-        let panel = (|| {
-            let parent = tree.parent(like).ok_or(Error::Argument)?;
-            let made = if stacked && !tree.is_stack(parent) {
-                let is_only_child = prepare_wrap(tree, like)?;
-                wrap(tree, like, Kind::Stack, is_only_child, auto_collapse)?;
-                true
-            } else if !stacked && parent == tree.root {
+        let group = (|| {
+            if tree.parent(like).ok_or(Error::Argument)? == tree.root {
                 let tile = Some(tree.computed_rect(like)).filter(|r| r.width() > 0 && r.height() > 0).unwrap_or(tree.work_area);
-                wrap_in_split_panel(tree, like, !layout::side_by_side(tile, &hints), auto_collapse)?;
-                true
-            } else {
-                false
-            };
-            let panel = tree.parent(like).ok_or(Error::Argument)?;
-            tree.node_mut(panel).transient |= made;
-            Ok(panel)
+                wrap_in_split(tree, like, !layout::side_by_side(tile, &hints))?;
+            }
+            tree.parent(like).ok_or(Error::Argument)
         })();
-        let result = panel.and_then(|panel| Ok((panel, self.register_window_in(hwnd, panel, position)?))).and_then(|(panel, node)| {
+        let result = group.and_then(|group| Ok((group, self.register_window_in(hwnd, group, position)?))).and_then(|(group, node)| {
             let tree = self.tree_of(node).ok_or(Error::Argument)?;
             // Right after the one it is like.
-            let (from, beside) = (tree.index_of(panel, node), tree.index_of(panel, like));
-            tree.move_child(panel, from, if from > beside { beside + 1 } else { beside });
+            let (from, beside) = (tree.index_of(group, node), tree.index_of(group, like));
+            tree.move_child(group, from, if from > beside { beside + 1 } else { beside });
             tree.measure(&min_size);
             tree.arrange().map_err(|_| Error::NoPlacement)?;
             let roomy = |child: &NodeId| {
                 let size = tree.computed_rect(*child).size();
-                tree.is_stack(panel) || if tree.can_resize_in(panel, Orientation::Horizontal) { size.x >= hints.min_tile.x } else { size.y >= hints.min_tile.y }
+                if tree.can_resize_in(group, Orientation::Horizontal) { size.x >= hints.min_tile.x } else { size.y >= hints.min_tile.y }
             };
-            tree.children(panel).iter().all(roomy).then_some(node).ok_or(Error::NoPlacement)
+            tree.children(group).iter().all(roomy).then_some(node).ok_or(Error::NoPlacement)
         });
         if result.is_err() {
             self.original_positions.remove(&hwnd);
@@ -253,7 +279,7 @@ impl TilingWorkspace {
     /// For when tiling begins with windows already open. Once they are tiled, tiles trade places
     /// until every window is as near as it can be to where it is on screen (`at`): which window
     /// sits where changes, the shape of the layout does not, and nothing is carried across the
-    /// display for no reason. Windows for which `together` holds stay in one panel, which moves as one.
+    /// display for no reason. Windows for which `together` holds stay in one group, which moves as one.
     pub fn settle_near(&mut self, desktop: DesktopId, at: &dyn Fn(WindowId) -> Rect, together: &dyn Fn(WindowId, WindowId) -> bool) {
         let min_size = self.min_size;
         let Some(tree) = self.tree_mut(desktop) else { return };
@@ -265,7 +291,7 @@ impl TilingWorkspace {
         // Then the windows of each group, which are alike, among themselves.
         let mut fits = tree.arrange().is_ok();
         for &group in units.iter().filter(|_| fits) {
-            if tree.is_panel(group) {
+            if tree.is_split(group) {
                 let windows = tree.windows(group);
                 trade_places(tree, &windows, at);
             }
@@ -285,44 +311,42 @@ impl TilingWorkspace {
         let tree = self.tree_of(parent).ok_or(Error::Argument)?;
         let node = tree.new_node(Kind::Window(hwnd));
         tree.measure_node(node, &min_size);
-        if !tree.is_stack(parent) && !can_fit_lossy(tree, parent, node) {
+        if !can_fit_lossy(tree, parent, node) {
             return Err(Error::NoPlacement);
         }
-        // A slot kept free in the panel is what the window is for.
-        match tree.children(parent).iter().copied().find(|&c| tree.is_placeholder(c)) {
-            Some(slot) => tree.replace(slot, node),
+        // An empty cell of the grid is what the window is for.
+        match tree.children(parent).iter().copied().find(|&c| tree.is_empty_cell(c)) {
+            Some(cell) => tree.replace(cell, node),
             None => tree.attach(parent, node),
         }
         self.original_positions.insert(hwnd, position);
         Ok(node)
     }
 
-    /// Takes a window out of its tree. Not `for_good` when it was only minimised or maximised: a
-    /// panel that was made for it and one other window then waits for it.
+    /// Takes a window out of its tree. Not `for_good` when it was only minimised or maximised: what
+    /// was made of a grid then stays, for it to come back to.
     pub fn unregister_window(&mut self, hwnd: WindowId, for_good: bool) -> Result<(), Error> {
-        let auto_collapse = self.auto_collapse;
         let (desktop, node) = self.find_window(hwnd).ok_or(Error::Argument)?;
         let state = self.state_mut(desktop).ok_or(Error::Argument)?;
         if state.focused == Some(node) {
             state.focused = None;
         }
-        if for_good {
-            state.tree.remove(node, true, auto_collapse);
-        } else {
-            state.tree.set_aside(node, auto_collapse);
+        if state.next.is_some_and(|(anchor, _)| anchor == node) {
+            state.next = None;
         }
-        // The last window of a desktop that is split up is gone: whatever was made of its segments
+        state.tree.remove(node);
+        // The last window of a desktop that is split up is gone: whatever was made of its cells
         // meanwhile, the next window finds them as they are meant to be.
         let tree = &mut state.tree;
-        if for_good && tree.segments.is_some() && tree.windows(tree.root).is_empty() {
+        if for_good && tree.grid.is_some() && tree.windows(tree.root).is_empty() {
             tree.children(tree.root).to_vec().into_iter().for_each(|child| tree.detach(tree.root, child));
         }
         Ok(())
     }
 
     /// Splits a desktop up this way (none: not at all, and tiles are made as windows come) and puts
-    /// its windows into the segments afresh, the focused one first.
-    pub fn segment(&mut self, desktop: DesktopId, segments: Option<Segments>, max_tree_width: usize) {
+    /// its windows into the cells afresh, the focused one first.
+    pub fn set_grid(&mut self, desktop: DesktopId, grid: Option<Grid>, max_tree_width: usize) {
         let Some(state) = self.state_mut(desktop) else { return };
         let tree = &mut state.tree;
         let focused = state.focused.filter(|&node| tree.contains(node)).and_then(|node| tree.hwnd(node));
@@ -330,21 +354,13 @@ impl TilingWorkspace {
         windows.sort_by_key(|&hwnd| Some(hwnd) != focused);
         tree.children(tree.root).to_vec().into_iter().for_each(|child| tree.detach(tree.root, child));
         tree.gc();
-        (tree.segments, state.focused) = (segments, None);
+        (tree.grid, state.focused) = (grid, None);
         for (i, hwnd) in windows.into_iter().enumerate() {
             let position = self.original_positions.get(&hwnd).copied().unwrap_or_default();
             // One that no longer fits is left out: whoever tiles the windows sees that it is not tiled.
             if let (Ok(node), 0) = (self.register_window(hwnd, Some(desktop), position, max_tree_width), i) {
                 self.set_focus(node);
             }
-        }
-    }
-
-    /// The window a panel was kept for is not coming back.
-    pub fn tidy(&mut self, panel: NodeId) {
-        let auto_collapse = self.auto_collapse;
-        if let Some(tree) = self.tree_of(panel).filter(|tree| tree.is_attached(panel)) {
-            tree.cleanup(panel, auto_collapse);
         }
     }
 
@@ -358,29 +374,26 @@ impl TilingWorkspace {
         self.states.retain(|(desktop, state)| live.contains(desktop) || !state.tree.windows(state.tree.root).is_empty());
     }
 
-    /// Drops `node` at `pt`: beside what is there, in its place, or as a tab of it (see `move_node`).
-    pub fn move_node(&mut self, node: NodeId, pt: Point, plain: bool) -> Result<(), Error> {
-        let (auto_collapse, zones, min_size) = (self.auto_collapse, self.drop_zones.then_some(self.scale), self.min_size);
+    /// Drops `node` at `pt`: beside what is there or in its place, alone or with the rest of its row or
+    /// column (`whole`, see `move_node`).
+    pub fn move_node(&mut self, node: NodeId, pt: Point, whole: bool) -> Result<(), Error> {
+        let (zones, min_size) = (self.drop_zones.then_some(self.scale), self.min_size);
         let tree = self.tree_of(node).ok_or(Error::Argument)?;
-        move_node(tree, node, pt, plain, zones, auto_collapse, min_size)
+        move_node(tree, node, pt, whole, zones, min_size)
     }
 
     /// What would happen if the window were dropped at `pt`.
-    pub fn preview_move(&self, hwnd: WindowId, pt: Point, plain: bool) -> Option<Preview> {
-        self.preview_move_node(self.find_window(hwnd)?.1, pt, plain)
+    pub fn preview_move(&self, hwnd: WindowId, pt: Point, whole: bool) -> Option<Preview> {
+        self.preview_move_node(self.find_window(hwnd)?.1, pt, whole)
     }
 
-    pub fn preview_move_node(&self, node: NodeId, pt: Point, plain: bool) -> Option<Preview> {
+    pub fn preview_move_node(&self, node: NodeId, pt: Point, whole: bool) -> Option<Preview> {
         let before = self.states.iter().map(|(_, s)| &s.tree).find(|t| t.contains(node))?;
         let mut tree = before.clone();
-        match move_node(&mut tree, node, pt, plain, self.drop_zones.then_some(self.scale), self.auto_collapse, self.min_size) {
-            // A panel held over its own windows goes nowhere, and that is what there is to show.
-            Ok(()) | Err(Error::Tiling(TilingError::CausesRecursiveNesting)) => {}
-            Err(_) => return None,
-        }
+        move_node(&mut tree, node, pt, whole, self.drop_zones.then_some(self.scale), self.min_size).ok()?;
         tree.measure(&self.min_size);
         tree.arrange().ok()?;
-        Some(preview(before, &tree, node))
+        Some(preview(before, &tree, node, if whole { group_of(before, node) } else { node }))
     }
 
     /// Tiles a window that was not, where it is dropped (see `preview_join`).
@@ -388,9 +401,9 @@ impl TilingWorkspace {
         if self.has_window(hwnd) {
             return Err(Error::AlreadyRegistered);
         }
-        let (scale, auto_collapse, min_size) = (self.scale, self.auto_collapse, self.min_size);
+        let (scale, min_size) = (self.scale, self.min_size);
         let tree = self.tree_mut(desktop).ok_or(Error::InvalidWindow)?;
-        let node = join(tree, hwnd, pt, scale, auto_collapse, min_size)?;
+        let node = join(tree, hwnd, pt, scale, min_size)?;
         self.original_positions.insert(hwnd, position);
         Ok(node)
     }
@@ -400,95 +413,59 @@ impl TilingWorkspace {
     pub fn preview_join(&self, hwnd: WindowId, desktop: DesktopId, pt: Point) -> Option<Preview> {
         let before = self.tree(desktop).filter(|_| self.drop_zones)?;
         let mut tree = before.clone();
-        let node = join(&mut tree, hwnd, pt, self.scale, self.auto_collapse, self.min_size).ok()?;
-        Some(preview(before, &tree, node))
+        let node = join(&mut tree, hwnd, pt, self.scale, self.min_size).ok()?;
+        Some(preview(before, &tree, node, node))
     }
 
-    pub fn move_window(&mut self, hwnd: WindowId, pt: Point, plain: bool) -> Result<(), Error> {
+    pub fn move_window(&mut self, hwnd: WindowId, pt: Point, whole: bool) -> Result<(), Error> {
         let (_, node) = self.find_window(hwnd).ok_or(Error::Argument)?;
-        self.move_node(node, pt, plain)
+        self.move_node(node, pt, whole)
     }
 
-    /// Gives `node` the place of the tab at `index` of its panel's bar (which has a tab for every child
-    /// that is not a free slot); the tabs in between move up.
-    pub fn reorder(&mut self, node: NodeId, index: usize) -> Result<(), Error> {
-        let tree = self.tree_of(node).ok_or(Error::Argument)?;
-        reorder(tree, node, index).ok_or(Error::Argument)
-    }
-
-    /// What `reorder` would do.
-    pub fn preview_reorder(&self, node: NodeId, index: usize) -> Option<Preview> {
-        let before = self.states.iter().map(|(_, s)| &s.tree).find(|t| t.contains(node))?;
-        let mut tree = before.clone();
-        reorder(&mut tree, node, index)?;
-        tree.measure(&self.min_size);
-        tree.arrange().ok()?;
-        Some(preview(before, &tree, node))
-    }
-
-    /// Whether a window dropped at `pt` lands on nothing: not on a tile, and not back on its own.
-    pub fn over_free_space(&self, hwnd: WindowId, pt: Point) -> bool {
-        let found = self.states.iter().find_map(|(_, s)| s.tree.find_node(hwnd).map(|node| (&s.tree, node)));
-        found.is_some_and(|(tree, node)| drop_target(tree, node, pt).is_none() && !tree.computed_rect(node).contains(pt))
-    }
-
-    /// The tree as it would be with the window snapped to `area`, arranged.
-    fn snapped(&self, hwnd: WindowId, area: Area) -> Result<Tree, Error> {
+    /// The tree as it would be with the window, or the `whole` row or column it is in, snapped to
+    /// `area`, arranged; and what was snapped.
+    fn snapped(&self, hwnd: WindowId, area: Area, whole: bool) -> Result<(Tree, NodeId), Error> {
         let (tree, node) = self.states.iter().find_map(|(_, s)| s.tree.find_node(hwnd).map(|node| (&s.tree, node))).ok_or(Error::Argument)?;
+        let node = if whole { group_of(tree, node) } else { node };
         let mut tree = tree.clone();
-        let half = snap_node(&mut tree, node, area, self.auto_collapse);
+        let (node, half) = snap_node(&mut tree, node, area).map_err(|_| TilingError::TargetCannotFit)?;
         tree.measure(&self.min_size);
         tree.arrange().map_err(|_| TilingError::TargetCannotFit)?;
-        if let Some(tile) = half {
-            let root = tree.root;
-            match tree.children(root) {
-                // Alone in the middle: the same free space on both sides.
-                &[before, _, after] if area == Area::Middle && tree.is_placeholder(before) && tree.is_placeholder(after) => tree.set_shares(root, &[0.25, 0.5, 0.25]),
-                _ => tree.set_share(root, tile, 0.5),
-            }
+        if let Some((group, tile)) = half {
+            tree.set_share(group, tile, 0.5);
             tree.arrange().map_err(|_| TilingError::TargetCannotFit)?;
         }
-        Ok(tree)
+        Ok((tree, node))
     }
 
-    /// Tiles the window at a side of the whole area, the way windows are snapped to screen edges.
-    pub fn snap_window(&mut self, hwnd: WindowId, area: Area) -> Result<(), Error> {
-        let snapped = self.snapped(hwnd, area)?;
+    /// Tiles the window, or the `whole` row or column it is in, at a side of the whole area, the way
+    /// windows are snapped to screen edges.
+    pub fn snap_window(&mut self, hwnd: WindowId, area: Area, whole: bool) -> Result<(), Error> {
+        let (snapped, _) = self.snapped(hwnd, area, whole)?;
         let (_, node) = self.find_window(hwnd).ok_or(Error::Argument)?;
         *self.tree_of(node).ok_or(Error::Argument)? = snapped;
         Ok(())
     }
 
-    /// What snapping the (tiled) window to `area` would do.
-    pub fn preview_snap(&self, hwnd: WindowId, area: Area) -> Option<Preview> {
-        let tree = self.snapped(hwnd, area).ok()?;
+    /// What snapping the (tiled) window, or the `whole` row or column it is in, to `area` would do.
+    pub fn preview_snap(&self, hwnd: WindowId, area: Area, whole: bool) -> Option<Preview> {
+        let (tree, carried) = self.snapped(hwnd, area, whole).ok()?;
         let before = self.states.iter().map(|(_, s)| &s.tree).find(|t| t.find_node(hwnd).is_some())?;
-        Some(preview(before, &tree, tree.find_node(hwnd)?))
+        Some(preview(before, &tree, tree.find_node(hwnd)?, carried))
     }
 
-    /// Gives up all free space on a desktop: the tiles fill the area again.
-    pub fn fill_free_space(&mut self, desktop: DesktopId) {
-        let auto_collapse = self.auto_collapse;
-        if let Some(tree) = self.tree_mut(desktop) {
-            tree.give_up_free_space(auto_collapse);
+    /// Where the next window tiled on the desktop of the window `node` opens: beside it, after it
+    /// `along` that way. Nothing moves until then; asked again, the last wish counts, and it is
+    /// forgotten when `node` goes.
+    pub fn open_next(&mut self, node: NodeId, along: Orientation) {
+        if let Some(state) = self.state_of(node) {
+            state.next = Some((node, along));
         }
     }
 
-    pub fn wrap_in_split_panel(&mut self, node: NodeId, vertical: bool) -> Result<(), Error> {
-        let auto_collapse = self.auto_collapse;
-        let tree = self.tree_of(node).ok_or(Error::Argument)?;
-        Ok(wrap_in_split_panel(tree, node, vertical, auto_collapse)?)
-    }
-
-    pub fn wrap_in_stack_panel(&mut self, node: NodeId) -> Result<(), Error> {
-        let auto_collapse = self.auto_collapse;
-        let tree = self.tree_of(node).ok_or(Error::Argument)?;
-        let is_only_child = prepare_wrap(tree, node)?;
-        // Also as the only child of its panel: that panel would become the stack, with a panel in it.
-        if tree.nodes(node).iter().any(|&x| !tree.is_window(x)) {
-            return Err(TilingError::NestingInStackPanel.into());
-        }
-        Ok(wrap(tree, node, Kind::Stack, is_only_child, auto_collapse)?)
+    /// Whether a wish waits for the next window on `desktop` (see `open_next`).
+    pub fn wishes(&self, desktop: DesktopId) -> bool {
+        self.state(desktop).is_some_and(|state| state.next.is_some())
     }
 
     pub fn move_before(&mut self, node: NodeId, anchor: NodeId) -> Result<(), Error> {
@@ -500,7 +477,6 @@ impl TilingWorkspace {
     }
 
     fn move_to(&mut self, node: NodeId, anchor: NodeId, before: bool) -> Result<(), Error> {
-        let auto_collapse = self.auto_collapse;
         let tree = self.tree_of(node).ok_or(Error::Argument)?;
         if !tree.contains(anchor) {
             return Err(Error::Argument);
@@ -513,16 +489,12 @@ impl TilingWorkspace {
         if old_parent == anchor_parent || tree.path_to_root(node).contains(&anchor) || tree.path_to_root(anchor).contains(&node) {
             return Err(Error::Argument);
         }
-        if tree.is_stack(anchor_parent) && !tree.is_window(node) {
-            return Err(TilingError::NestingInStackPanel.into());
-        }
         tree.vacate(node);
-        tree.cleanup(old_parent, auto_collapse);
-        // Cleanup may have collapsed the anchor's panel or removed a sibling before the anchor.
+        tree.cleanup(old_parent);
+        // Cleanup may have collapsed the anchor's group or removed a sibling before the anchor.
         let anchor_parent = tree.parent(anchor).ok_or(Error::Argument)?;
         let index = tree.index_of(anchor_parent, anchor);
-        tree.attach_at(anchor_parent, if before { index } else { index + 1 }, node);
-        tree.consume_slots(anchor_parent);
+        tree.insert(anchor_parent, if before { index } else { index + 1 }, node);
         Ok(())
     }
 
@@ -531,6 +503,13 @@ impl TilingWorkspace {
         let (_, node) = self.find_window(hwnd).ok_or(Error::Argument)?;
         let tree = self.tree_of(node).ok_or(Error::Argument)?;
         Ok(resize_node(tree, node, new, old))
+    }
+
+    /// Which edges of a tiled window (left, top, right, bottom) are seams: `resize_window` has something
+    /// on the other side of each to trade space with.
+    pub fn seams(&self, hwnd: WindowId) -> [bool; 4] {
+        let Some((tree, node)) = self.find_window(hwnd).and_then(|(desktop, node)| Some((self.tree(desktop)?, node))) else { return [false; 4] };
+        [Direction::Left, Direction::Up, Direction::Right, Direction::Down].map(|side| has_neighbour(tree, node, side))
     }
 
     /// The focused node of a desktop, if it still exists.
@@ -558,55 +537,63 @@ impl TilingWorkspace {
         }
     }
 
-    /// Moves `node` out of its panel into the nearest enclosing panel that can hold it.
-    pub fn pull_up(&mut self, node: NodeId) -> Result<(), Error> {
-        let (auto_collapse, min_size) = (self.auto_collapse, self.min_size);
-        let tree = self.tree_of(node).ok_or(TilingError::InvalidTarget)?;
-        let parent = tree.parent(node).ok_or(TilingError::InvalidTarget)?;
+    /// Moves `node` out of its group into the nearest enclosing row or column that can hold it.
+    pub fn move_out_of_group(&mut self, node: NodeId) -> Result<(), Error> {
+        let min_size = self.min_size;
+        let tree = self.tree_of(node).ok_or(TilingError::MissingTarget)?;
+        // Without a parent it is in no row or column at all.
+        let parent = tree.parent(node).ok_or(TilingError::AlreadyAtTopLevel)?;
         if tree.parent(parent).is_none() {
-            return Err(TilingError::PullsBeyondTopLevelPanel.into());
+            return Err(TilingError::AlreadyAtTopLevel.into());
         }
         let target = tree
             .ancestors(parent)
             .into_iter()
-            .find(|&x| move_node_test(tree, node, x, Point::default(), auto_collapse, min_size).is_ok())
+            .find(|&x| move_node_test(tree, node, x, Point::default(), min_size).is_ok())
             .ok_or(TilingError::TargetCannotFit)?;
         let index = tree.index_of(target, parent);
         tree.vacate(node);
-        tree.attach_at(target, index, node);
-        tree.cleanup(parent, auto_collapse);
+        tree.insert(target, index, node);
+        tree.cleanup(parent);
         Ok(())
     }
 }
 
-/// What a drop would do: where what is dropped lands, and where the windows it displaces end up.
+/// What a drop would do: where the window that is dragged lands, where the rest of its row or column
+/// lands if that is carried along, and where the windows it displaces end up.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Preview {
     pub rect: Rect,
-    pub others: Vec<Rect>,
+    pub window: Option<WindowId>,
+    /// Each with its window.
+    pub carried: Vec<(Rect, WindowId)>,
+    pub others: Vec<(Rect, WindowId)>,
+    /// All it displaces goes where it came from: the two trade places.
+    pub swap: bool,
 }
 
-fn preview(before: &Tree, after: &Tree, node: NodeId) -> Preview {
-    let own = after.nodes(node);
-    let displaced = |n: &NodeId| after.is_window(*n) && !own.contains(n) && before.contains(*n) && before.computed_rect(*n) != after.computed_rect(*n);
-    let mut others: Vec<Rect> = after.nodes(after.root).into_iter().filter(displaced).map(|n| after.computed_rect(n)).collect();
-    others.dedup(); // the windows of a stack share one rectangle
-    Preview { rect: outer_rect(after, node), others }
+/// `dragged` was dropped, and `carried` with it: itself, or the row or column it is in.
+fn preview(before: &Tree, after: &Tree, dragged: NodeId, carried: NodeId) -> Preview {
+    let (own, landed) = (after.nodes(carried), |n: NodeId| Some((after.computed_rect(n), after.hwnd(n)?)));
+    let mates = after.windows(carried).into_iter().filter(|n| !after.nodes(dragged).contains(n)).filter_map(landed).collect();
+    let displaced = |n: &NodeId| !own.contains(n) && before.contains(*n) && before.computed_rect(*n) != after.computed_rect(*n);
+    let others: Vec<(Rect, WindowId)> = after.windows(after.root).into_iter().filter(displaced).filter_map(landed).collect();
+    let inside = |r: &Rect, of: Rect| of.left <= r.left && r.right <= of.right && of.top <= r.top && r.bottom <= of.bottom;
+    let swap = !others.is_empty() && before.contains(carried) && others.iter().all(|(r, _)| inside(r, outer_rect(before, carried)));
+    let window = after.windows(dragged).first().and_then(|&w| after.hwnd(w));
+    Preview { rect: outer_rect(after, dragged), window, carried: mates, others, swap }
 }
 
-/// What a node takes up on screen: for a nested panel that includes the strip its bar is on.
+/// What a node takes up on screen: a row or column lines up with the windows in it, which keep half
+/// the spacing to themselves.
 fn outer_rect(tree: &Tree, node: NodeId) -> Rect {
-    let (r, n) = (tree.computed_rect(node), tree.node(node));
-    if node == tree.root || !tree.is_panel(node) {
-        return r;
-    }
-    // Windows keep half the spacing to themselves; so does this, to line up with them.
-    let (p, inset) = (n.padding, n.spacing / 2);
-    Rect::new(r.left - p.left + inset, r.top - p.top + inset, r.right + p.right - inset, r.bottom + p.bottom - inset)
+    let r = tree.computed_rect(node);
+    let inset = if node == tree.root || tree.is_window(node) { 0 } else { tree.node(node).spacing / 2 };
+    Rect::new(r.left + inset, r.top + inset, r.right - inset, r.bottom - inset)
 }
 
 /// The parts of a layout that trade places as wholes when it settles near where the windows are:
-/// every window, except that a panel whose windows belong `together` is one.
+/// every window, except that a group whose windows belong `together` is one.
 fn units_of(tree: &Tree, node: NodeId, together: &dyn Fn(WindowId, WindowId) -> bool, units: &mut Vec<NodeId>) {
     let windows: Vec<WindowId> = tree.windows(node).into_iter().filter_map(|n| tree.hwnd(n)).collect();
     if tree.is_window(node) || windows.len() > 1 && windows.windows(2).all(|pair| together(pair[0], pair[1])) {
@@ -616,13 +603,13 @@ fn units_of(tree: &Tree, node: NodeId, together: &dyn Fn(WindowId, WindowId) -> 
     }
 }
 
-/// Two of `nodes` trade places (each takes the other's slot, and its size) whenever that brings
+/// Two of `nodes` trade places (each takes the other's place, and its size) whenever that brings
 /// what they hold nearer to where it is on screen, until no trade does.
 fn trade_places(tree: &mut Tree, nodes: &[NodeId], at: &dyn Fn(WindowId) -> Rect) {
     let around = |a: Rect, b: Rect| Rect::new(a.left.min(b.left), a.top.min(b.top), a.right.max(b.right), a.bottom.max(b.bottom));
-    // A panel is where its windows are, taken together.
+    // A group is where its windows are, taken together.
     let now: Vec<Rect> = nodes.iter().map(|&n| tree.windows(n).into_iter().filter_map(|w| tree.hwnd(w)).map(at).reduce(around).unwrap_or_default()).collect();
-    let mut slots: Vec<Rect> = nodes.iter().map(|&n| outer_rect(tree, n)).collect();
+    let mut places: Vec<Rect> = nodes.iter().map(|&n| outer_rect(tree, n)).collect();
     // How far a rectangle is from another: every edge counts, so that size matters as well as place.
     let far = |a: Rect, b: Rect| ((a.left - b.left).abs() + (a.top - b.top).abs() + (a.right - b.right).abs() + (a.bottom - b.bottom).abs()) as i64;
     // shortcut: pairwise trades stop at an arrangement no single trade improves, which is not always
@@ -632,9 +619,9 @@ fn trade_places(tree: &mut Tree, nodes: &[NodeId], at: &dyn Fn(WindowId) -> Rect
         improved = false;
         for i in 0..nodes.len() {
             for j in i + 1..nodes.len() {
-                if far(now[i], slots[j]) + far(now[j], slots[i]) < far(now[i], slots[i]) + far(now[j], slots[j]) {
+                if far(now[i], places[j]) + far(now[j], places[i]) < far(now[i], places[i]) + far(now[j], places[j]) {
                     tree.swap(nodes[i], nodes[j]);
-                    slots.swap(i, j);
+                    places.swap(i, j);
                     improved = true;
                 }
             }
@@ -642,66 +629,61 @@ fn trade_places(tree: &mut Tree, nodes: &[NodeId], at: &dyn Fn(WindowId) -> Rect
     }
 }
 
+/// What Shift carries of `node`, or aims at: the row or column it is in, below the top level (a
+/// column of a grid is one); at the top level it is one by itself.
+fn group_of(tree: &Tree, node: NodeId) -> NodeId {
+    tree.parent(node).filter(|&parent| parent != tree.root).unwrap_or(node)
+}
+
 /// `zones`: where on its target something is dropped decides how the two are tiled; with it comes
-/// the scaling of the display, which the reach of an edge depends on. `plain`: no modifier key is
-/// held. Shift makes tabs of what is dropped and what it is dropped on; without zones, it swaps the two.
-fn move_node(tree: &mut Tree, node: NodeId, pt: Point, plain: bool, zones: Option<f64>, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
-    let parent = tree.parent(node).ok_or(Error::Argument)?;
+/// the scaling of the display, which the reach of an edge depends on. `whole` (Shift): what moves is
+/// the row or column `node` is in, and what it is dropped on is the one under `pt` (see `group_of`);
+/// without zones the two trade places.
+fn move_node(tree: &mut Tree, node: NodeId, pt: Point, whole: bool, zones: Option<f64>, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
     if !tree.is_attached(node) {
         return Err(Error::Argument);
     }
-    let Some(target) = drop_target(tree, node, pt) else { return Ok(()) };
+    let node = if whole { group_of(tree, node) } else { node };
+    let parent = tree.parent(node).ok_or(Error::Argument)?;
+    let Some(window) = drop_target(tree, node, pt) else { return Ok(()) };
+    // The row or column there, unless that holds what is carried: then the window alone.
+    let target = Some(group_of(tree, window)).filter(|&group| whole && !tree.path_to_root(node).contains(&group)).unwrap_or(window);
     let Some(target_parent) = tree.parent(target) else { return Ok(()) };
-    let target_path = tree.path_to_root(target);
-    if target_path.contains(&node) {
-        return Err(TilingError::CausesRecursiveNesting.into());
+    if let Some(scale) = zones {
+        // The tile it is carried from, if it has one: a window that is being tiled has none.
+        let (r, from) = (outer_rect(tree, target), Some(outer_rect(tree, node)).filter(|from| from.height() > 0));
+        let edge = edge_at(r, pt, scale, from.is_some_and(|from| (r.top - from.top).abs() <= 1));
+        let mut test = tree.clone();
+        drop_on(&mut test, node, target, edge, min_size)?;
+        // A drop that would leave every window where it is would show nothing: the two trade places instead.
+        if edge.is_some() && from.is_some() && same_places(tree, &test, min_size) {
+            return drop_on(tree, node, target, None, min_size);
+        }
+        *tree = test;
+        return Ok(());
     }
-    if let Some(scale) = zones.filter(|_| tree.is_window(target)) {
-        let edge = edge_at(tree.computed_rect(target), pt, scale);
-        return drop_on_window(tree, node, target, edge, !plain, auto_collapse, min_size);
-    }
-    // A stack holds windows only, and is one tile: a panel that cannot go into it trades places with it.
-    if let Some(stack) = target_path.iter().copied().find(|&x| tree.is_stack(x)).filter(|_| !tree.is_window(node)) {
-        return trade_places_of(tree, node, stack, min_size);
-    }
-
-    if tree.is_placeholder(target) && (parent == tree.root && target_parent == tree.root || tree.keeps_slots(parent)) {
-        // A tile of the top level and free space there, which is the user's doing: the two trade
-        // places. So does what leaves a segment for a free one, and its own is then the free one.
-        tree.swap(node, target);
-    } else if tree.is_placeholder(target) {
-        tree.detach(parent, node);
-        tree.replace(target, node);
-        tree.cleanup(parent, auto_collapse);
-    } else if zones.is_some() && tree.is_panel(target) || !plain {
-        // The bar of a panel stands for all of it, dropped on as well as dragged: the two trade places.
-        // (What is in that panel stays put, and so does a tab, whose place no panel can take: see `Tree::swap`.)
+    if whole {
         return trade_places_of(tree, node, target, min_size);
     } else if parent != target_parent {
         // Moved over a node that is NOT a sibling
-        match move_node_test(tree, node, target_parent, pt, auto_collapse, min_size) {
+        match move_node_test(tree, node, target_parent, pt, min_size) {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             Err(Unsatisfiable) => return Err(TilingError::TargetCannotFit.into()),
         }
         tree.vacate(node);
         let mut index = tree.index_of(target_parent, target);
-        let (r, count) = (tree.computed_rect(target), tree.children(target_parent).len());
-        if tree.is_stack(target_parent) {
-            index = count;
-        } else if tree.can_resize_in(target_parent, Orientation::Horizontal) {
+        let r = tree.computed_rect(target);
+        if tree.can_resize_in(target_parent, Orientation::Horizontal) {
             if r.left + r.width() / 2 < pt.x {
-                index += 1; // right half of the target in a horizontal panel
+                index += 1; // right half of the target in a row
             }
         } else if r.top + r.height() / 2 < pt.y {
-            index += 1; // lower half of the target in a vertical panel
+            index += 1; // lower half of the target in a column
         }
-        tree.attach_at(target_parent, index, node);
-        tree.cleanup(parent, auto_collapse);
-        if let Some(p) = tree.parent(node) {
-            tree.consume_slots(p);
-        }
-    } else if !tree.is_stack(parent) {
+        tree.insert(target_parent, index, node);
+        tree.cleanup(parent);
+    } else {
         // Moved over a sibling: reorder once the node's centre would land on the cursor.
         let (a, c) = (tree.computed_rect(node), tree.computed_rect(target).center());
         let landed = Rect::new(c.x - a.width() / 2, c.y - a.height() / 2, c.x + a.width() / 2, c.y + a.height() / 2);
@@ -710,6 +692,17 @@ fn move_node(tree: &mut Tree, node: NodeId, pt: Point, plain: bool, zones: Optio
         }
     }
     Ok(())
+}
+
+/// Whether every window of `a` is where it is in `b`, once both are laid out.
+fn same_places(a: &Tree, b: &Tree, min_size: fn(WindowId) -> Option<Point>) -> bool {
+    let laid_out = |tree: &Tree| {
+        let mut tree = tree.clone();
+        tree.measure(&min_size);
+        tree.arrange().is_ok().then_some(tree)
+    };
+    let (Some(a), Some(b)) = (laid_out(a), laid_out(b)) else { return false };
+    a.windows(a.root).into_iter().all(|w| b.contains(w) && a.computed_rect(w) == b.computed_rect(w))
 }
 
 /// The two trade places, unless one of them does not fit where the other was: then nothing changes.
@@ -722,17 +715,31 @@ fn trade_places_of(tree: &mut Tree, a: NodeId, b: NodeId, min_size: fn(WindowId)
     Ok(())
 }
 
-/// Tiles a window that was not tiled at `pt`: beside the window there or, in its middle, as a tab of
-/// it. On a copy, so that nothing changes if there is nothing at `pt` to join or no room for it.
-fn join(tree: &mut Tree, hwnd: WindowId, pt: Point, scale: f64, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<NodeId, Error> {
+/// Tiles a window that was not tiled at `pt`: beside the window there or, in its middle, in the half of
+/// it nearer `pt`, along its longer side. On a copy, so that nothing changes if there is nothing at
+/// `pt` to join or no room for it.
+fn join(tree: &mut Tree, hwnd: WindowId, pt: Point, scale: f64, min_size: fn(WindowId) -> Option<Point>) -> Result<NodeId, Error> {
+    use Orientation::{Horizontal, Vertical};
     let mut test = tree.clone();
     let (root, node) = (test.root, test.new_node(Kind::Window(hwnd)));
     test.measure_node(node, &min_size);
     test.attach(root, node);
-    drop_target(&test, node, pt).ok_or(Error::NoPlacement)?;
-    move_node(&mut test, node, pt, false, Some(scale), auto_collapse, min_size)?;
+    let target = drop_target(&test, node, pt).ok_or(Error::NoPlacement)?;
+    let (r, parent) = (test.computed_rect(target), tree.parent(target).ok_or(Error::NoPlacement)?);
+    let edge = edge_at(r, pt, scale, false);
+    let half = if r.width() >= r.height() { (Horizontal, (pt.x > r.center().x) as usize) } else { (Vertical, (pt.y > r.center().y) as usize) };
+    drop_on(&mut test, node, target, Some(edge.unwrap_or(half)), min_size)?;
     test.measure(&min_size);
     test.arrange().map_err(|_| TilingError::TargetCannotFit)?;
+    // A tile split in two is halved as it is; in a row or column that runs that way, the others keep their lengths.
+    if let (None, Kind::Split { flex, .. }, true) = (edge, &tree.node(parent).kind, tree.can_resize_in(parent, half.0)) {
+        let widths: Vec<f64> = flex.items().iter().map(|item| item.width).collect();
+        let width = |n: NodeId| widths.get(tree.index_of(parent, if n == node { target } else { n })).map_or(0.0, |&w| if n == node || n == target { w / 2.0 } else { w });
+        let lengths: Vec<f64> = test.children(parent).iter().map(|&n| width(n)).collect();
+        let total: f64 = lengths.iter().sum();
+        test.set_shares(parent, &lengths.iter().map(|length| length / total).collect::<Vec<f64>>());
+        test.arrange().map_err(|_| TilingError::TargetCannotFit)?;
+    }
     *tree = test;
     Ok(node)
 }
@@ -751,68 +758,34 @@ fn can_fit_lossy_window(tree: &mut Tree, parent: NodeId, hwnd: WindowId, min_siz
     can_fit_lossy(tree, parent, probe)
 }
 
-/// Shared preconditions of the wrap operations; returns whether `node` is its panel's only child.
-fn prepare_wrap(tree: &mut Tree, node: NodeId) -> Result<bool, TilingError> {
-    let parent = tree.parent(node).ok_or(TilingError::ModifiesTopLevelPanel)?;
-    tree.consume_slots(parent);
-    let is_only_child = tree.parent(parent).is_some() && tree.children(parent).len() == 1;
-    if !is_only_child && tree.ancestors(node).iter().any(|&x| tree.is_stack(x)) {
-        return Err(TilingError::NestingInStackPanel);
-    }
-    Ok(is_only_child)
-}
-
-fn wrap(tree: &mut Tree, node: NodeId, kind: Kind, is_only_child: bool, auto_collapse: bool) -> Result<(), TilingError> {
-    let panel = tree.new_node(kind);
-    match tree.parent(node) {
-        // The only child of a nested panel: change the kind of that panel instead of nesting deeper.
-        Some(parent) if is_only_child => swap_panels(tree, parent, panel, auto_collapse),
-        _ => {
-            tree.embed(node, panel);
-            Ok(())
-        }
-    }
-}
-
-fn wrap_in_split_panel(tree: &mut Tree, node: NodeId, vertical: bool, auto_collapse: bool) -> Result<(), TilingError> {
-    let is_only_child = prepare_wrap(tree, node)?;
-    let orientation = if vertical { Orientation::Vertical } else { Orientation::Horizontal };
-    wrap(tree, node, Kind::split(orientation), is_only_child, auto_collapse)
-}
-
-/// Replaces `panel` with the empty, detached `new_panel`, moving the children over.
-fn swap_panels(tree: &mut Tree, panel: NodeId, new_panel: NodeId, auto_collapse: bool) -> Result<(), TilingError> {
-    let grandparent = tree.parent(panel).ok_or(TilingError::ModifiesTopLevelPanel)?;
-    tree.attach(grandparent, new_panel);
-    tree.swap(panel, new_panel);
-    for child in tree.children(panel).to_vec() {
-        tree.detach(panel, child);
-        tree.attach(new_panel, child);
-    }
-    tree.cleanup(panel, auto_collapse);
+/// Puts `node` into a new row or column, where it was, for something to join it there.
+fn wrap_in_split(tree: &mut Tree, node: NodeId, vertical: bool) -> Result<(), TilingError> {
+    tree.parent(node).ok_or(TilingError::ModifiesTopLevel)?;
+    let group = tree.new_node(Kind::split(if vertical { Orientation::Vertical } else { Orientation::Horizontal }));
+    tree.embed(node, group);
     Ok(())
 }
 
 /// Tries the move on a copy of the tree: does everything still fit, and does the new parent end up under `pt`?
-fn move_node_test(tree: &Tree, node: NodeId, new_parent: NodeId, pt: Point, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<bool, Unsatisfiable> {
+fn move_node_test(tree: &Tree, node: NodeId, new_parent: NodeId, pt: Point, min_size: fn(WindowId) -> Option<Point>) -> Result<bool, Unsatisfiable> {
     let mut test = tree.clone();
     let Some(parent) = test.parent(node) else { return Ok(false) };
     let new_parent_is_ancestor = test.ancestors(parent).contains(&new_parent);
     test.vacate(node);
-    test.cleanup(parent, auto_collapse);
+    test.cleanup(parent);
     if !test.is_attached(new_parent) {
-        // The new parent was an ancestor in a chain of single-child panels and got cleaned up.
+        // The new parent was an ancestor that gave way to its last child.
         return Ok(new_parent_is_ancestor);
     }
     test.attach(new_parent, node);
-    test.consume_slots(new_parent);
     test.measure(&min_size);
     test.arrange()?;
     Ok(test.computed_rect(new_parent).contains(pt))
 }
 
-/// Translates a window resize from `old` to `new` into panel weight changes. Returns how far the dragged
-/// edges are beyond what the layout allows, in screen direction (x > 0: too far to the right).
+/// Translates a window resize from `old` to `new` into changes of the weights in rows and columns.
+/// Returns how far the dragged edges are beyond what the layout allows, in screen direction (x > 0:
+/// too far to the right).
 fn resize_node(tree: &mut Tree, node: NodeId, new: Rect, old: Rect) -> Point {
     Point::new(resize_axis(tree, node, new, old, Orientation::Horizontal), resize_axis(tree, node, new, old, Orientation::Vertical))
 }
@@ -834,16 +807,16 @@ fn resize_axis(tree: &mut Tree, node: NodeId, new: Rect, old: Rect, orientation:
         std::cmp::Ordering::Greater => (Grow::TowardsStart, -1),
         std::cmp::Ordering::Equal => (Grow::Both, 0),
     };
-    let Some(panel) = tree.ancestors(node).into_iter().find(|&x| tree.can_resize_in(x, orientation)) else { return sign * delta };
-    let Some(&child) = tree.children(panel).iter().find(|&&c| tree.nodes(c).contains(&node)) else { return sign * delta };
-    let index = tree.index_of(panel, child);
+    let Some(group) = tree.ancestors(node).into_iter().find(|&x| tree.can_resize_in(x, orientation)) else { return sign * delta };
+    let Some(&child) = tree.children(group).iter().find(|&&c| tree.nodes(c).contains(&node)) else { return sign * delta };
+    let index = tree.index_of(group, child);
     let outside = match direction {
         Grow::TowardsStart if index == 0 => Some(if horizontal { Direction::Left } else { Direction::Up }),
-        Grow::TowardsEnd if index == tree.children(panel).len() - 1 => Some(if horizontal { Direction::Right } else { Direction::Down }),
+        Grow::TowardsEnd if index == tree.children(group).len() - 1 => Some(if horizontal { Direction::Right } else { Direction::Down }),
         _ => None,
     };
     if let Some(side) = outside {
-        // At the edge of the panel the neighbour outside of it has to give way.
+        // At the edge of the group the neighbour outside of it has to give way.
         let Some(neighbour) = tree.adjacent_node(child, side) else { return sign * delta };
         let r = tree.computed_rect(neighbour);
         let shrunk = match (horizontal, direction == Grow::TowardsStart) {
@@ -854,7 +827,23 @@ fn resize_axis(tree: &mut Tree, node: NodeId, new: Rect, old: Rect, orientation:
         };
         return resize_axis(tree, neighbour, shrunk, r, orientation);
     }
-    sign * (delta - tree.resize_by(panel, child, delta as f64, direction).round() as i32)
+    sign * (delta - tree.resize_by(group, child, delta as f64, direction).round() as i32)
+}
+
+/// Whether `resize_axis` finds something on that side of `node` to trade space with: a sibling that
+/// takes room in the group it resizes, or else the neighbour outside of that group.
+fn has_neighbour(tree: &Tree, node: NodeId, side: Direction) -> bool {
+    let (orientation, after) = match side {
+        Direction::Left => (Orientation::Horizontal, false),
+        Direction::Right => (Orientation::Horizontal, true),
+        Direction::Up => (Orientation::Vertical, false),
+        Direction::Down => (Orientation::Vertical, true),
+    };
+    let Some(group) = tree.ancestors(node).into_iter().find(|&x| tree.can_resize_in(x, orientation)) else { return false };
+    let Some(&child) = tree.children(group).iter().find(|&&c| tree.nodes(c).contains(&node)) else { return false };
+    let (children, index) = (tree.children(group), tree.index_of(group, child));
+    let beyond = if after { &children[index + 1..] } else { &children[..index] };
+    if beyond.is_empty() { tree.adjacent_node(child, side).is_some() } else { beyond.iter().any(|&c| tree.takes_room(c)) }
 }
 
 /// How close to an edge of a window a drop still means "beside it": a quarter of the way across,
@@ -862,73 +851,48 @@ fn resize_axis(tree: &mut Tree, node: NodeId, new: Rect, old: Rect, orientation:
 /// most of it: the two trade places unless the drop is plainly at an edge.
 const DROP_EDGE: f64 = 0.25;
 const DROP_EDGE_MOST: f64 = 120.0;
-/// The top of a window, this high (pixels, before scaling), is its title bar and counts as its
-/// middle, not as its top edge: a window carried by its own title bar along a row of tiles is on
-/// their title bars all the way, and is not asking to go above each of them.
-const TITLE_BAR: f64 = 40.0;
 
 /// The edge of `r` that `pt` is at, if it is at one: the split a drop there asks for, and whether
-/// that is after (1) or before (0) what is there.
-fn edge_at(r: Rect, pt: Point, scale: f64) -> Option<(Orientation, usize)> {
+/// that is after (1) or before (0) what is there. `level`: `r` is as high as the tile the window is
+/// carried from, and its top is its middle: a window carried by its title bar along a row is at the
+/// top of the tiles all the way, and is not asking to go above each of them.
+fn edge_at(r: Rect, pt: Point, scale: f64, level: bool) -> Option<(Orientation, usize)> {
     use Orientation::{Horizontal, Vertical};
     let (x, y, width, height) = ((pt.x - r.left) as f64, (pt.y - r.top) as f64, r.width().max(1) as f64, r.height().max(1) as f64);
     let reach = |length: f64| (length * DROP_EDGE).min(DROP_EDGE_MOST * scale);
     // How far into the reach of each edge the point is: 1 where that ends.
-    let top = if (0.0..(TITLE_BAR * scale).min(reach(height) / 2.0)).contains(&y) { f64::INFINITY } else { y / reach(height) };
+    let top = if level { f64::INFINITY } else { y / reach(height) };
     let edges = [(x / reach(width), Horizontal, 0), ((width - x) / reach(width), Horizontal, 1), (top, Vertical, 0), ((height - y) / reach(height), Vertical, 1)];
     edges.into_iter().min_by(|a, b| a.0.total_cmp(&b.0)).filter(|edge| edge.0 <= 1.0).map(|(_, orientation, after)| (orientation, after))
 }
 
-/// Drops `node` on the window `target`. At an `edge` of it (see `edge_at`) it becomes the neighbour on that side
-/// (splitting the tile when its panel runs the other way). In the middle the two trade places, unless they
-/// are to be tabs: a window dropped on a stack joins it, and with `tabs` (Shift) a stack is made for the two.
-fn drop_on_window(tree: &mut Tree, node: NodeId, target: NodeId, edge: Option<(Orientation, usize)>, tabs: bool, auto_collapse: bool, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
+/// Drops `node` on `target`, a window or a row or column. At an `edge` of it (see `edge_at`) it becomes
+/// the neighbour on that side (splitting the tile when its row or column runs the other way); in the
+/// middle the two trade places.
+fn drop_on(tree: &mut Tree, node: NodeId, target: NodeId, edge: Option<(Orientation, usize)>, min_size: fn(WindowId) -> Option<Point>) -> Result<(), Error> {
     use Orientation::Vertical;
 
     // On a copy, so that a drop that does not fit changes nothing.
     let mut test = tree.clone();
     let parent = test.parent(node).ok_or(Error::Argument)?;
-    let stack = test.ancestors(target).into_iter().rfind(|&x| test.is_stack(x));
-    // A stack is one tile: what is dropped on one of its windows is dropped on the stack.
-    let anchor = stack.unwrap_or(target);
-    // Whether the panel that takes `node` in gains something: the slots it kept free are then used up.
-    let mut added = true;
     if let Some((orientation, after)) = edge {
-        let beside = test.parent(anchor).ok_or(Error::Argument)?;
-        if parent == beside && test.can_resize_in(beside, orientation) && test.index_of(beside, node) + 1 == test.index_of(beside, anchor) + 2 * after {
+        let beside = test.parent(target).ok_or(Error::Argument)?;
+        if parent == beside && test.can_resize_in(beside, orientation) && test.index_of(beside, node) + 1 == test.index_of(beside, target) + 2 * after {
             return Ok(()); // already there
         }
         let made = !test.can_resize_in(beside, orientation);
-        // (Within its own panel it only changes places.)
-        if parent == beside && !made { test.detach(parent, node) } else { test.vacate(node) }
+        // (Within its own row or column it only changes places; in a grid column it changes rows, which keep their shares.)
+        if parent == beside && !made && !test.node(beside).grid_column { test.detach(parent, node) } else { test.vacate(node) }
         if made {
-            wrap_in_split_panel(&mut test, anchor, orientation == Vertical, auto_collapse)?;
+            wrap_in_split(&mut test, target, orientation == Vertical)?;
         }
-        let beside = test.parent(anchor).ok_or(Error::Argument)?;
-        test.node_mut(beside).transient |= made;
-        test.attach_at(beside, test.index_of(beside, anchor) + after, node);
-    } else if test.is_window(node) && (tabs || stack.is_some()) {
-        if stack == Some(parent) {
-            return Ok(()); // already stacked with it
-        }
-        test.vacate(node);
-        if stack.is_none() {
-            let is_only_child = prepare_wrap(&mut test, target)?;
-            wrap(&mut test, target, Kind::Stack, is_only_child, auto_collapse)?;
-        }
-        let made = stack.is_none();
-        let stack = test.parent(target).ok_or(Error::Argument)?;
-        test.node_mut(stack).transient |= made;
-        test.attach(stack, node);
+        let beside = test.parent(target).ok_or(Error::Argument)?;
+        test.insert(beside, test.index_of(beside, target) + after, node);
     } else {
-        test.swap(node, anchor);
-        added = false;
+        test.swap(node, target);
     }
     if test.is_attached(parent) {
-        test.cleanup(parent, auto_collapse);
-    }
-    if let Some(p) = test.parent(node).filter(|_| added) {
-        test.consume_slots(p);
+        test.cleanup(parent);
     }
     test.measure(&min_size);
     test.arrange().map_err(|_| TilingError::TargetCannotFit)?;
@@ -936,99 +900,72 @@ fn drop_on_window(tree: &mut Tree, node: NodeId, target: NodeId, edge: Option<(O
     Ok(())
 }
 
-fn reorder(tree: &mut Tree, node: NodeId, index: usize) -> Option<()> {
-    let parent = tree.parent(node)?;
-    let target = tree.children(parent).iter().copied().filter(|&c| !tree.is_placeholder(c)).nth(index)?;
-    tree.move_child(parent, tree.index_of(parent, node), tree.index_of(parent, target));
-    Some(())
-}
-
-/// What a node dropped at `pt` lands on: another window, free space, or the strip a panel has its bar on.
-/// Free space is somewhere to put a window, at the top level too: what is dropped there is tiled
-/// there, not let go.
+/// What a node dropped at `pt` lands on: a window that is not in it.
 fn drop_target(tree: &Tree, node: NodeId, pt: Point) -> Option<NodeId> {
-    let all = tree.nodes(tree.root);
-    let slot = |x: NodeId| tree.is_placeholder(x);
-    let windows = || all.iter().copied().filter(|&x| tree.is_window(x) && x != node);
+    // Over its own tile it goes nowhere, not even to a neighbour across the gap.
+    let own = tree.computed_rect(node);
+    if own.width() > 0 && own.contains(pt) {
+        return None;
+    }
+    let (all, carried) = (tree.nodes(tree.root), tree.nodes(node));
+    let windows = || all.iter().copied().filter(|&x| tree.is_window(x) && !carried.contains(&x));
     // How far outside a node's rectangle the point is.
     let far = |x: NodeId| {
         let r = tree.computed_rect(x);
         (r.left - pt.x).max(pt.x - r.right).max(r.top - pt.y).max(pt.y - r.bottom)
     };
     windows()
-        .chain(all.iter().copied().filter(|&x| slot(x)))
         .find(|&x| tree.computed_rect(x).contains(pt))
-        .or_else(|| {
-            all.iter().copied().filter(|&x| tree.is_panel(x) && x != node).find(|&x| {
-                let (r, p) = (tree.computed_rect(x), tree.node(x).padding);
-                Rect::offset_and_size(r.left - p.left, r.top - p.top, r.width() + p.left + p.right, p.top).contains(pt)
-            })
-        })
         // In the gap between tiles, the nearer of them: there is no dead ground to cross on the way
         // from one to the next, and nothing is let go by being dropped a few pixels off.
         .or_else(|| windows().filter(|&x| tree.parent(x).is_some_and(|p| far(x) <= tree.node(p).spacing)).min_by_key(|&x| far(x)))
 }
 
-/// Tiles `node` at a side of the whole area, the way windows are snapped to screen edges: a free
-/// column or corner there is taken as it is, otherwise the window gets half the width and the rest
-/// moves over. Returns the top-level tile to give that half to, once the tree has been arranged.
-fn snap_node(tree: &mut Tree, node: NodeId, area: Area, auto_collapse: bool) -> Option<NodeId> {
+/// Tiles `node` at a side of the whole area, the way windows are snapped to screen edges: at the left
+/// or right a column of its own (an empty one of the grid if it is there), in a corner the upper or
+/// lower half of the column at that side; the others share the rest, and alone it fills the area.
+/// Returns what stands for `node` now, and the column and the tile in it to give half of it to, once
+/// the tree has been arranged.
+fn snap_node(tree: &mut Tree, mut node: NodeId, area: Area) -> Result<(NodeId, Option<(NodeId, NodeId)>), TilingError> {
     use Area::*;
-    let root = tree.root;
     if let Some(parent) = tree.parent(node) {
         tree.vacate(node);
-        tree.cleanup(parent, auto_collapse);
+        tree.cleanup(parent);
     }
     tree.reorient_root(Orientation::Horizontal);
-    let (left, upper) = (matches!(area, Left | TopLeft | BottomLeft), matches!(area, TopLeft | TopRight));
-    let columns = tree.children(root).to_vec();
-    let edge = if left { columns.first() } else { columns.last() }.copied();
-    // A column of its own at that edge, or in the middle; alone, it shares the area with free space.
-    let column_at_edge = |tree: &mut Tree, column: NodeId| {
-        let index = match area {
-            Middle => columns.len() / 2,
-            _ if left => 0,
-            _ => usize::MAX,
-        };
-        tree.attach_at(root, index, column);
-        if columns.is_empty() {
-            for index in if area == Middle { vec![0, 2] } else { vec![if left { 1 } else { 0 }] } {
-                let free = tree.new_node(Kind::Placeholder);
-                tree.attach_at(root, index, free);
-            }
-        }
-        Some(column)
-    };
-    match area {
-        Left | Right => match edge.filter(|&e| tree.is_placeholder(e)) {
-            Some(free) => {
-                tree.replace(free, node);
-                None
-            }
-            None => column_at_edge(tree, node),
-        },
-        Full | Middle => column_at_edge(tree, node),
-        _ => {
-            // A corner: the upper or lower half of the column at that edge.
-            let corner_of = |tree: &Tree, column: NodeId| if upper { tree.children(column).first() } else { tree.children(column).last() }.copied();
-            let free_corner = edge.filter(|&e| tree.can_resize_in(e, Orientation::Vertical)).and_then(|e| corner_of(tree, e)).filter(|&c| tree.is_placeholder(c));
-            if let Some(free) = free_corner {
-                tree.replace(free, node);
-                return None;
-            }
-            let (column, free) = (tree.new_node(Kind::split(Orientation::Vertical)), tree.new_node(Kind::Placeholder));
-            let (top, bottom) = if upper { (node, free) } else { (free, node) };
-            tree.attach(column, top);
-            tree.attach(column, bottom);
-            match edge.filter(|&e| tree.is_placeholder(e)) {
-                Some(free_column) => {
-                    tree.replace(free_column, column);
-                    None
-                }
-                None => column_at_edge(tree, column),
-            }
+    // What is carried gives up its empty cells as the rest did, if that ended the grid.
+    if tree.grid.is_none() {
+        tree.give_up_empty_cells(node);
+        if let &[only] = tree.children(node) {
+            tree.detach(node, only);
+            node = only;
         }
     }
+    let (root, left, upper) = (tree.root, matches!(area, Left | TopLeft | BottomLeft), matches!(area, TopLeft | TopRight));
+    let columns = tree.children(root).to_vec();
+    let edge = if left { columns.first() } else { columns.last() }.copied();
+    // A corner is half of a column when there are others beside it; otherwise it is the whole side.
+    let corner = matches!(area, TopLeft | TopRight | BottomLeft | BottomRight) && columns.iter().filter(|&&c| tree.takes_room(c)).count() > 1;
+    if let Some(cell) = edge.filter(|&e| tree.is_empty_cell(e) && !matches!(area, Middle | Full)) {
+        tree.replace(cell, node);
+        return Ok((node, None));
+    }
+    if let Some(mut column) = edge.filter(|_| corner) {
+        if !tree.can_resize_in(column, Orientation::Vertical) {
+            wrap_in_split(tree, column, true)?;
+            column = tree.parent(column).unwrap_or(column);
+        }
+        // An empty row of a grid column at that corner is taken as it is.
+        let took = tree.insert(column, if upper { 0 } else { tree.children(column).len() }, node);
+        return Ok((node, (!took).then_some((column, node))));
+    }
+    let index = match area {
+        Middle => columns.len() / 2,
+        _ if left => 0,
+        _ => columns.len(),
+    };
+    tree.attach_at(root, index, node);
+    Ok((node, Some((root, node))))
 }
 
 #[cfg(test)]
@@ -1050,7 +987,7 @@ mod tests {
         ws
     }
 
-    /// Registers `count` windows side by side in the root panel.
+    /// Registers `count` windows side by side at the top level.
     fn with_windows(count: isize) -> (TilingWorkspace, Vec<NodeId>) {
         let mut ws = workspace();
         let nodes = (1..=count).map(|h| ws.register_window(h, Some(DESKTOP), POSITION, 100).unwrap()).collect();
@@ -1083,17 +1020,36 @@ mod tests {
         let inner = tree.children(node).iter().map(|&c| shape(tree, c)).collect::<Vec<_>>().join(" ");
         match &tree.node(node).kind {
             Kind::Window(hwnd) => hwnd.to_string(),
-            Kind::Placeholder => "_".into(),
-            Kind::Stack => format!("S[{inner}]"),
+            Kind::EmptyCell => "_".into(),
             Kind::Split { orientation, .. } => format!("{}[{inner}]", if *orientation == Orientation::Horizontal { 'H' } else { 'V' }),
         }
     }
 
-    /// Whatever the user does, in whatever order, on whatever display: the tree stays a tree
+    /// Half of the time a grid to split the display up into, of whatever kind.
+    fn any_grid(rng: &mut crate::prop::Rng) -> Option<Grid> {
+        rng.flip().then(|| {
+            let mut grid = Grid::regular(rng.range(1, 6), rng.range(1, 4), crate::grid::WIDE[rng.below(4)].0, rng.range(20, 80));
+            // And shaped by hand from there, some of the time.
+            for _ in 0..rng.below(4) {
+                let (column, row) = (rng.below(6), rng.below(4));
+                match rng.below(4) {
+                    0 => grid.divide(column, rng.flip().then_some(row), rng.range(0, 1000) as f64 / 1000.0),
+                    1 => _ = grid.add_column(column, rng.flip()),
+                    2 => _ = grid.add_row(column, row, rng.flip()),
+                    _ => _ = grid.remove(column, row),
+                }
+            }
+            grid
+        })
+    }
+
+    /// Whatever the user does, in whatever order, on whatever display, dragging windows alone or whole
+    /// rows and columns with them: the tree stays a tree, every window in it once and no group of one
     /// (`Tree::check_structure`), and once it is laid out the way the service lays it out, the tiles
     /// fill the work area without overlapping and no window is smaller than it can be
     /// (`Tree::check_geometry`). Operations that promise to change nothing when they fail do not, a
-    /// resize never makes a layout impossible, and `move_before` puts the node before its anchor.
+    /// resize never makes a layout impossible, `move_before` puts the node before its anchor, and what
+    /// is dropped lands where its preview showed it.
     #[test]
     fn any_sequence_of_operations_leaves_a_sound_layout() {
         crate::prop::check(1000, |rng| {
@@ -1102,31 +1058,14 @@ mod tests {
             ws.rules = Rules::built_in(layout::LAYOUTS[rng.below(layout::LAYOUTS.len())].0);
             let scale = [1.0, 1.25, 1.5, 2.0][rng.below(4)];
             ws.layout = Hints::for_display(area, scale);
-            // Half of the time the display is split up into segments, of whatever kind.
-            let segments = |rng: &mut crate::prop::Rng| {
-                rng.flip().then(|| {
-                    let mut segments = Segments::grid(rng.range(1, 6), rng.range(1, 4), crate::segments::WIDE[rng.below(4)].0, rng.range(20, 80));
-                    // And shaped by hand from there, some of the time.
-                    for _ in 0..rng.below(4) {
-                        let (column, row) = (rng.below(6), rng.below(4));
-                        match rng.below(4) {
-                            0 => segments.divide(column, rng.flip().then_some(row), rng.range(0, 1000) as f64 / 1000.0),
-                            1 => _ = segments.add_column(column),
-                            2 => _ = segments.add_row(column, row),
-                            _ => _ = segments.remove(column, row),
-                        }
-                    }
-                    segments
-                })
-            };
-            ws.segments = segments(rng);
-            (ws.auto_collapse, ws.drop_zones, ws.scale) = (rng.flip(), rng.flip(), scale);
+            ws.grid = any_grid(rng);
+            (ws.drop_zones, ws.scale) = (rng.flip(), scale);
             ws.register_desktop(DESKTOP, area, ws.layout.orientation).unwrap();
-            let (spacing, padding) = (rng.range(0, 24), Rect::new(0, rng.range(0, 40), 0, 0));
+            let spacing = rng.range(0, 24);
             for step in 0..40 {
                 let tree = ws.tree(DESKTOP).unwrap();
-                // What can be picked up: windows and nested panels, never the free slots, nor a segment
-                // that is nothing but free slots.
+                // What can be picked up: windows and nested groups, never the empty cells, nor a column
+                // that is nothing but empty cells.
                 let nodes: Vec<NodeId> = tree.nodes(tree.root).into_iter().skip(1).filter(|&n| !tree.windows(n).is_empty()).collect();
                 let windows: Vec<WindowId> = nodes.iter().filter_map(|&n| tree.hwnd(n)).collect();
                 let (node, other, hwnd) = (rng.pick(&nodes), rng.pick(&nodes), rng.pick(&windows));
@@ -1134,7 +1073,7 @@ mod tests {
                 let (before, operation) = (shape(tree, tree.root), rng.below(22));
                 let fresh = step as WindowId + 1;
                 // What a preview said a drop would do, to be held against what the drop then did.
-                let mut shown: Option<(NodeId, Rect)> = None;
+                let mut shown: Option<(NodeId, Preview)> = None;
                 let result: Result<(), Error> = match (operation, node, hwnd) {
                     (0..=3, ..) => ws.register_window(fresh, Some(DESKTOP), POSITION, rng.range(1, 4) as usize).map(|n| ws.set_focus(n)),
                     (4, _, Some(hwnd)) => ws.unregister_window(hwnd, rng.flip()),
@@ -1143,37 +1082,43 @@ mod tests {
                         Ok(())
                     }
                     (6 | 7, Some(node), _) => {
-                        let plain = rng.flip();
-                        shown = ws.preview_move_node(node, pt, plain).map(|preview| (node, preview.rect));
-                        ws.move_node(node, pt, plain)
+                        let whole = rng.flip();
+                        shown = ws.preview_move_node(node, pt, whole).map(|preview| (node, preview));
+                        ws.move_node(node, pt, whole)
                     }
                     (8, ..) => ws.join_window(fresh, DESKTOP, POSITION, pt).map(|_| ()),
-                    (9, Some(node), _) => ws.wrap_in_split_panel(node, rng.flip()),
-                    (10, Some(node), _) => ws.wrap_in_stack_panel(node),
+                    (9, _, Some(hwnd)) => {
+                        ws.open_next(ws.find_window(hwnd).unwrap().1, [Orientation::Horizontal, Orientation::Vertical][rng.below(2)]);
+                        Ok(())
+                    }
+                    (10, _, Some(hwnd)) => {
+                        // A window dragged with Shift: its row or column goes with it.
+                        shown = ws.preview_move(hwnd, pt, true).map(|preview| (ws.find_window(hwnd).unwrap().1, preview));
+                        ws.move_window(hwnd, pt, true)
+                    }
                     (11, Some(node), _) => {
                         let anchor = other.unwrap_or(node);
                         let result = ws.move_before(node, anchor);
                         let tree = ws.tree(DESKTOP).unwrap();
                         if result.is_ok() {
-                            let panel = tree.parent(node).unwrap();
-                            assert_eq!((Some(panel), tree.index_of(panel, node) + 1), (tree.parent(anchor), tree.index_of(panel, anchor)), "step {step}: not before its anchor");
+                            let group = tree.parent(node).unwrap();
+                            assert_eq!((Some(group), tree.index_of(group, node) + 1), (tree.parent(anchor), tree.index_of(group, anchor)), "step {step}: not before its anchor");
                         }
                         result
                     }
                     (12, Some(node), _) => ws.move_after(node, other.unwrap_or(node)),
-                    (13, Some(node), _) => ws.pull_up(node),
-                    (14, _, Some(hwnd)) => ws.snap_window(hwnd, [Area::Full, Area::Left, Area::Right, Area::Middle, Area::TopLeft, Area::TopRight, Area::BottomLeft, Area::BottomRight][rng.below(8)]),
-                    (15, ..) => {
-                        ws.fill_free_space(DESKTOP);
-                        Ok(())
+                    (13, Some(node), _) => ws.move_out_of_group(node),
+                    (14 | 16, _, Some(hwnd)) => {
+                        let (area, whole) = ([Area::Full, Area::Left, Area::Right, Area::Middle, Area::TopLeft, Area::TopRight, Area::BottomLeft, Area::BottomRight][rng.below(8)], operation == 16);
+                        shown = ws.preview_snap(hwnd, area, whole).map(|preview| (ws.find_window(hwnd).unwrap().1, preview));
+                        ws.snap_window(hwnd, area, whole)
                     }
-                    (16, Some(node), _) => ws.reorder(node, rng.below(4)),
                     (17, _, Some(hwnd)) => {
                         let old = ws.tree(DESKTOP).unwrap().computed_rect(ws.find_window(hwnd).unwrap().1);
                         let new = Rect::new(old.left + rng.range(-300, 300) * rng.below(2) as i32, old.top + rng.range(-300, 300) * rng.below(2) as i32, old.right + rng.range(-300, 300) * rng.below(2) as i32, old.bottom + rng.range(-300, 300) * rng.below(2) as i32);
                         ws.resize_window(hwnd, new, old).map(|_| ())
                     }
-                    (18, _, Some(hwnd)) => ws.register_window_with(fresh, ws.find_window(hwnd).unwrap().1, rng.flip(), POSITION).map(|_| ()),
+                    (18, _, Some(hwnd)) => ws.register_window_with(fresh, ws.find_window(hwnd).unwrap().1, POSITION).map(|_| ()),
                     (19, ..) => {
                         // The taskbar moved, or the resolution changed.
                         area = Rect::offset_and_size(area.left, area.top, rng.range(1000, 5120), rng.range(700, 2880));
@@ -1181,8 +1126,8 @@ mod tests {
                         Ok(())
                     }
                     (21, ..) => {
-                        let split = segments(rng);
-                        ws.segment(DESKTOP, split, rng.range(1, 4) as usize);
+                        let split = any_grid(rng);
+                        ws.set_grid(DESKTOP, split, rng.range(1, 4) as usize);
                         Ok(())
                     }
                     (20, ..) => {
@@ -1196,25 +1141,25 @@ mod tests {
                     tree.measure(&sized);
                     tree.arrange().is_ok()
                 };
-                if matches!(operation, 8 | 14 | 18) && result.is_err() {
+                if matches!(operation, 8 | 14 | 16 | 18) && result.is_err() || operation == 9 {
                     let tree = ws.tree(DESKTOP).unwrap();
-                    assert_eq!(before, shape(tree, tree.root), "step {step}: operation {operation} failed, and changed the tree");
+                    assert_eq!(before, shape(tree, tree.root), "step {step}: operation {operation} changed the tree, and was not to");
                 }
-                // What the service does after every change: style the panels, lay them out, and take the
+                // What the service does after every change: style the groups, lay them out, and take the
                 // newest window out of the tiling until the rest fits.
                 let tree = ws.tree_mut(DESKTOP).unwrap();
                 for n in tree.nodes(tree.root) {
-                    if tree.is_panel(n) {
-                        let panel = tree.node_mut(n);
-                        (panel.spacing, panel.padding) = (spacing, padding);
+                    if tree.is_split(n) {
+                        tree.node_mut(n).spacing = spacing;
                     }
                 }
                 tree.check_structure();
                 let mut fits = fitted(&mut ws);
                 assert!(fits || operation != 17, "step {step}: a resize left a layout that cannot be");
-                if let (Some((node, rect)), true, true) = (shown, fits, result.is_ok()) {
+                if let (Some((node, preview)), true, true) = (shown, fits, result.is_ok()) {
                     let tree = ws.tree(DESKTOP).unwrap();
-                    assert_eq!(rect, outer_rect(tree, node), "step {step}: what was dropped is not where its preview was");
+                    let carried: Vec<(Rect, WindowId)> = preview.carried.iter().map(|&(_, hwnd)| (tree.computed_rect(tree.find_node(hwnd).unwrap()), hwnd)).collect();
+                    assert_eq!((preview.rect, &preview.carried), (outer_rect(tree, node), &carried), "step {step}: what was dropped is not where its preview was");
                 }
                 while !fits {
                     let tree = ws.tree(DESKTOP).unwrap();
@@ -1274,7 +1219,7 @@ mod tests {
     fn move_node_flat() {
         let (mut ws, n) = with_windows(2);
         layout(&mut ws);
-        ws.move_node(n[0], center(&ws, n[1]), true).unwrap();
+        ws.move_node(n[0], center(&ws, n[1]), false).unwrap();
         assert_eq!(vec![n[1], n[0]], order(&ws));
     }
 
@@ -1283,7 +1228,7 @@ mod tests {
         let (mut ws, n) = with_windows(5);
         layout(&mut ws);
         let step = |ws: &mut TilingWorkspace, node: usize, onto: usize, expected: [usize; 5]| {
-            ws.move_node(n[node], center(ws, n[onto]), true).unwrap();
+            ws.move_node(n[node], center(ws, n[onto]), false).unwrap();
             layout(ws);
             assert_eq!(expected.map(|i| n[i]).to_vec(), order(ws));
         };
@@ -1319,49 +1264,34 @@ mod tests {
             Point::new(r.left + (r.width() as f64 * fx) as i32, r.top + (r.height() as f64 * fy) as i32)
         };
         // An edge reaches a quarter of the way across and no further than 120px: beyond that is the
-        // middle, where the two trade places. So is the title bar, for all that it is at the top.
+        // middle, where the two trade places. So is the top of a tile as high as the one the window comes from.
         let r = ws.tree(DESKTOP).unwrap().computed_rect(n[2]);
-        let (middle, mid_y) = (ws.preview_move(1, r.center(), true), r.center().y);
-        assert_ne!(middle, ws.preview_move(1, Point::new(r.right - 119, mid_y), true));
-        assert_eq!(middle, ws.preview_move(1, Point::new(r.right - 121, mid_y), true));
-        assert_eq!(middle, ws.preview_move(1, Point::new(r.center().x, r.top + 15), true));
-        assert_ne!(middle, ws.preview_move(1, Point::new(r.center().x, r.top + 60), true));
+        let (middle, mid_y) = (ws.preview_move(1, r.center(), false), r.center().y);
+        assert_ne!(middle, ws.preview_move(1, Point::new(r.right - 119, mid_y), false));
+        assert_eq!(middle, ws.preview_move(1, Point::new(r.right - 121, mid_y), false));
+        assert_eq!(middle, ws.preview_move(1, Point::new(r.center().x, r.top + 15), false));
+        assert_eq!(middle, ws.preview_move(1, Point::new(r.center().x, r.top + 60), false));
         // On a display scaled to 150% an edge reaches half as far again.
         let near = Point::new(r.right - 150, mid_y);
-        assert_eq!((None, Some((Orientation::Horizontal, 1))), (edge_at(r, near, 1.0), edge_at(r, near, 1.5)));
+        assert_eq!((None, Some((Orientation::Horizontal, 1))), (edge_at(r, near, 1.0, true), edge_at(r, near, 1.5, true)));
         // Right edge of the last window: goes there.
-        ws.move_window(1, at(&ws, n[2], 0.9, 0.5), true).unwrap();
+        ws.move_window(1, at(&ws, n[2], 0.9, 0.5), false).unwrap();
         assert_eq!(vec![n[1], n[2], n[0]], order(&ws));
         // Bottom centre: tiled vertically, below.
-        ws.move_window(1, at(&ws, n[1], 0.5, 0.97), true).unwrap();
+        ws.move_window(1, at(&ws, n[1], 0.5, 0.97), false).unwrap();
         let tree = ws.tree(DESKTOP).unwrap();
         let split = tree.parent(n[0]).unwrap();
         assert!(tree.can_resize_in(split, Orientation::Vertical));
         assert_eq!(&[n[1], n[0]], tree.children(split));
         assert_eq!(&[split, n[2]], tree.children(tree.root));
         assert_eq!(tree.computed_rect(n[1]).bottom, tree.computed_rect(n[0]).top);
-        // Dropping it there again changes nothing.
-        let before = tree.computed_rect(n[0]);
-        ws.move_window(1, at(&ws, n[1], 0.5, 0.97), true).unwrap();
-        assert_eq!(before, ws.tree(DESKTOP).unwrap().computed_rect(n[0]));
+        // Dropped there again it would change nothing: there the two trade places instead.
+        ws.move_window(1, at(&ws, n[1], 0.5, 0.97), false).unwrap();
+        assert_eq!(&[n[0], n[1]], ws.tree(DESKTOP).unwrap().children(split));
         // Middle: the two trade places.
-        ws.move_window(1, at(&ws, n[2], 0.5, 0.5), true).unwrap();
-        let tree = ws.tree(DESKTOP).unwrap();
-        assert_eq!((&[n[1], n[2]][..], &[split, n[0]][..]), (tree.children(split), tree.children(tree.root)));
-        // And back. With Shift they become tabs of one tile instead.
-        ws.move_window(1, at(&ws, n[2], 0.5, 0.5), true).unwrap();
         ws.move_window(1, at(&ws, n[2], 0.5, 0.5), false).unwrap();
         let tree = ws.tree(DESKTOP).unwrap();
-        let stack = tree.parent(n[0]).unwrap();
-        assert!(tree.is_stack(stack));
-        assert_eq!(&[n[2], n[0]], tree.children(stack));
-        // An edge of the stack: out of it again, beside it. The stack was only there for the two: with
-        // one window left it is gone as well.
-        ws.move_window(1, at(&ws, n[2], 0.05, 0.5), true).unwrap();
-        let tree = ws.tree(DESKTOP).unwrap();
-        assert_eq!(Some(tree.root), tree.parent(n[0]));
-        assert_eq!(tree.index_of(tree.root, n[0]) + 1, tree.index_of(tree.root, n[2]));
-        assert!(!tree.is_attached(stack));
+        assert_eq!((&[n[2], n[1]][..], &[split, n[0]][..]), (tree.children(split), tree.children(tree.root)));
     }
 
     #[test]
@@ -1373,10 +1303,20 @@ mod tests {
         // At the right edge of the last window: a tile of its own there, and the others make room.
         let preview = ws.preview_join(9, DESKTOP, Point::new(r.right - 5, r.center().y)).unwrap();
         assert!(preview.rect.left > r.left && preview.rect.right == r.right && preview.others.len() == 2);
-        // In the middle of it: a tab of that tile, which moves nothing.
-        assert_eq!(Some(Preview { rect: r, others: Vec::new() }), ws.preview_join(9, DESKTOP, r.center()));
+        // In the middle of it: the half of it nearer the cursor, across its longer side.
+        let (upper, lower) = (Rect { bottom: r.center().y, ..r }, Rect { top: r.center().y, ..r });
+        let preview = Preview { rect: lower, window: Some(9), others: vec![(upper, 2)], ..Preview::default() };
+        assert_eq!(Some(preview), ws.preview_join(9, DESKTOP, Point::new(r.center().x, r.center().y + 10)));
         // Nothing of this has happened yet.
         assert!(!ws.has_window(9) && ws.tree(DESKTOP).unwrap().windows(ws.tree(DESKTOP).unwrap().root).len() == 2);
+        // A wide tile in a row gives the half of it, and the other tiles of the row keep theirs.
+        let tree = ws.tree_mut(DESKTOP).unwrap();
+        tree.work_area = Rect::new(0, 0, 4000, 1000);
+        tree.arrange().unwrap();
+        let r = ws.tree(DESKTOP).unwrap().computed_rect(n[1]);
+        let (left, right) = (Rect { right: r.center().x, ..r }, Rect { left: r.center().x, ..r });
+        let preview = Preview { rect: left, window: Some(9), others: vec![(right, 2)], ..Preview::default() };
+        assert_eq!(Some(preview), ws.preview_join(9, DESKTOP, Point::new(r.center().x - 10, r.center().y)));
     }
 
     #[test]
@@ -1387,43 +1327,164 @@ mod tests {
         let root = tree.root;
         tree.node_mut(root).spacing = 20;
         layout(&mut ws);
-        // Between the second window and the third: not free space, where a window would be let go.
+        // Between the second window and the third: on neither, and yet somewhere to drop a window.
         let r = ws.tree(DESKTOP).unwrap().computed_rect(n[1]);
         let gap = Point::new(r.right + 10, r.center().y);
         assert!(ws.tree(DESKTOP).unwrap().windows(root).iter().all(|&x| !ws.tree(DESKTOP).unwrap().computed_rect(x).contains(gap)));
-        assert!(!ws.over_free_space(1, gap));
         // The first window dropped there goes between the two.
-        ws.move_window(1, gap, true).unwrap();
+        ws.move_window(1, gap, false).unwrap();
         assert_eq!(vec![n[1], n[0], n[2]], order(&ws));
     }
 
+    /// With Shift what moves is the row or column the window is in, and what it is aimed at is the one
+    /// under the cursor: a browser beside a column of three terminals trades places with all three,
+    /// from either side; at an edge of the browser the column goes beside it; over its own column it
+    /// goes nowhere. Without Shift, one window trades places with one.
     #[test]
-    fn a_panel_dropped_on_a_stack_trades_places_or_goes_beside() {
-        let (mut ws, n) = with_windows(4);
+    fn shift_carries_the_whole_row_or_column() {
+        let (mut ws, n) = with_windows(2);
+        for hwnd in [3, 4] {
+            ws.open_next(ws.find_window(hwnd - 1).unwrap().1, Orientation::Vertical);
+            ws.register_window(hwnd, Some(DESKTOP), POSITION, 100).unwrap();
+        }
         ws.drop_zones = true;
         layout(&mut ws);
-        // Two stacks of two, side by side.
-        ws.move_window(2, center(&ws, n[0]), false).unwrap();
-        layout(&mut ws);
-        ws.move_window(4, center(&ws, n[2]), false).unwrap();
-        layout(&mut ws);
         let tree = ws.tree(DESKTOP).unwrap();
-        let (a, b) = (tree.parent(n[0]).unwrap(), tree.parent(n[2]).unwrap());
-        assert!(tree.is_stack(a) && tree.is_stack(b));
-        assert_eq!(vec![a, b], order(&ws));
-        // The outline shows the drop, where there used to be nothing to show.
-        assert!(ws.preview_move_node(a, center(&ws, n[2]), true).is_some());
-        // In the middle of the other stack, where a window would join it, they trade places.
-        ws.move_node(a, center(&ws, n[2]), true).unwrap();
-        assert_eq!(vec![b, a], order(&ws));
+        let (column, rect) = (tree.parent(n[1]).unwrap(), |hwnd| tree.computed_rect(tree.find_node(hwnd).unwrap()));
+        assert_eq!("H[1 V[2 3 4]]", shape(tree, tree.root));
+        let (firefox, terminals) = (rect(1), [2, 3, 4].map(rect));
+        let after = |ws: &TilingWorkspace| shape(ws.tree(DESKTOP).unwrap(), ws.tree(DESKTOP).unwrap().root);
+        // The browser on a terminal: the terminals go where it was, it goes where they were.
+        let moved = |r: Rect| Rect { left: r.left - firefox.width(), right: r.right - firefox.width(), ..r };
+        let swap = ws.preview_move(1, terminals[1].center(), true).unwrap();
+        assert_eq!((outer_rect(tree, column), true), (swap.rect, swap.swap));
+        assert_eq!(vec![(moved(terminals[0]), 2), (moved(terminals[1]), 3), (moved(terminals[2]), 4)], swap.others);
+        // A terminal on the browser: the same, the terminal with its column.
+        let back = ws.preview_move(3, firefox.center(), true).unwrap();
+        assert_eq!((moved(terminals[1]), vec![(moved(terminals[0]), 2), (moved(terminals[2]), 4)]), (back.rect, back.carried));
+        // Over its own column: it stays as it is.
+        let own = Preview { rect: terminals[1], window: Some(3), carried: vec![(terminals[0], 2), (terminals[2], 4)], ..Preview::default() };
+        assert_eq!(Some(own), ws.preview_move(3, terminals[0].center(), true));
+        ws.move_window(3, terminals[0].center(), true).unwrap();
+        assert_eq!("H[1 V[2 3 4]]", after(&ws));
+        // Without Shift, the browser and one terminal.
+        let mut single = ws.preview_move(1, terminals[1].center(), false).unwrap();
+        assert_eq!((terminals[1], vec![(Rect { right: firefox.right, ..firefox }, 3)]), (single.rect, std::mem::take(&mut single.others)));
+        ws.move_window(3, firefox.center(), true).unwrap();
+        assert_eq!("H[V[2 3 4] 1]", after(&ws));
+        // At the bottom edge of the browser, the column goes below it.
         layout(&mut ws);
-        // At an edge of it: beside it on that side, like a window.
-        let r = ws.tree(DESKTOP).unwrap().computed_rect(n[2]);
-        ws.move_node(a, Point::new(r.left + 5, r.center().y), true).unwrap();
-        assert_eq!(vec![a, b], order(&ws));
-        // Both are still stacks of two.
-        let tree = ws.tree(DESKTOP).unwrap();
-        assert_eq!((&[n[0], n[1]][..], &[n[2], n[3]][..]), (tree.children(a), tree.children(b)));
+        let firefox = ws.tree(DESKTOP).unwrap().computed_rect(n[0]);
+        ws.move_window(2, Point::new(firefox.center().x, firefox.bottom - 10), true).unwrap();
+        assert_eq!("H[V[1 V[2 3 4]]]", after(&ws));
+    }
+
+    /// `count` windows one above the other.
+    fn column(count: isize) -> (TilingWorkspace, Vec<NodeId>) {
+        let mut ws = TilingWorkspace::new(min_size);
+        ws.register_desktop(DESKTOP, WORK_AREA, Orientation::Vertical).unwrap();
+        let nodes = (1..=count).map(|h| ws.register_window(h, Some(DESKTOP), POSITION, 100).unwrap()).collect();
+        ws.drop_zones = true;
+        layout(&mut ws);
+        (ws, nodes)
+    }
+
+    /// What carrying the window shows along a straight line, pixel by pixel from `from` up to `to`:
+    /// each preview with the point it begins at.
+    fn along(ws: &TilingWorkspace, hwnd: WindowId, from: Point, to: Point, whole: bool) -> Vec<(Point, Option<Preview>)> {
+        along_every(1, ws, hwnd, from, to, whole)
+    }
+
+    fn along_every(pixels: i32, ws: &TilingWorkspace, hwnd: WindowId, from: Point, to: Point, whole: bool) -> Vec<(Point, Option<Preview>)> {
+        let steps = (to.x - from.x).abs().max((to.y - from.y).abs()) / pixels;
+        let mut runs: Vec<(Point, Option<Preview>)> = Vec::new();
+        for i in 0..steps {
+            let pt = Point::new(from.x + (to.x - from.x) * i / steps, from.y + (to.y - from.y) * i / steps);
+            let preview = ws.preview_move(hwnd, pt, whole);
+            if runs.last().is_none_or(|(_, last)| *last != preview) {
+                runs.push((pt, preview));
+            }
+        }
+        runs
+    }
+
+    /// The user's case: a window carried down over the one below it is offered the swap all the
+    /// way, from its top until its bottom edge, where it would go below it. Never nothing.
+    #[test]
+    fn a_window_carried_down_over_the_one_below_is_offered_the_swap() {
+        let (ws, n) = column(3);
+        let b = ws.tree(DESKTOP).unwrap().computed_rect(n[1]);
+        let x = b.center().x;
+        let (swap, below) = (ws.preview_move(1, b.center(), false), ws.preview_move(1, Point::new(x, b.bottom - 1), false));
+        assert!(swap.as_ref().is_some_and(|swap| swap.swap) && below != swap);
+        assert_eq!(vec![(Point::new(x, b.top + 1), swap), (Point::new(x, b.bottom - 120), below)], along(&ws, 1, Point::new(x, b.top + 1), Point::new(x, b.bottom), false));
+    }
+
+    /// The same from below, and sideways along a row, at the middle of it and on the title bars.
+    #[test]
+    fn a_window_carried_over_its_neighbour_is_offered_the_swap() {
+        let (ws, n) = column(3);
+        let b = ws.tree(DESKTOP).unwrap().computed_rect(n[1]);
+        let x = b.center().x;
+        let (swap, above) = (ws.preview_move(3, b.center(), false), ws.preview_move(3, Point::new(x, b.top), false));
+        assert!(swap.as_ref().is_some_and(|swap| swap.swap) && above != swap);
+        assert_eq!(vec![(Point::new(x, b.bottom - 1), swap), (Point::new(x, b.top + 120), above)], along(&ws, 3, Point::new(x, b.bottom - 1), Point::new(x, b.top - 1), false));
+        let (mut ws, n) = with_windows(3);
+        ws.drop_zones = true;
+        layout(&mut ws);
+        let b = ws.tree(DESKTOP).unwrap().computed_rect(n[1]);
+        for y in [b.center().y, b.top + 15] {
+            let (swap, beside) = (ws.preview_move(1, b.center(), false), ws.preview_move(1, Point::new(b.right - 1, b.center().y), false));
+            assert!(swap.as_ref().is_some_and(|swap| swap.swap) && beside != swap);
+            assert_eq!(vec![(Point::new(b.left + 1, y), swap), (Point::new(b.right - b.width() / 4, y), beside)], along(&ws, 1, Point::new(b.left + 1, y), Point::new(b.right, y), false));
+        }
+    }
+
+    /// Over any layout, along a line across or down through the middle of a tile, carrying a window
+    /// shows at most an edge, the middle and the other edge: never the middle again after an edge.
+    /// It shows nothing over the tile the window comes from, and only there.
+    #[test]
+    fn a_tile_is_crossed_edge_middle_edge() {
+        crate::prop::check(30, |rng| {
+            let area = Rect::offset_and_size(rng.range(-3000, 3000), rng.range(-2000, 2000), rng.range(1000, 5120), rng.range(700, 2880));
+            let mut ws = TilingWorkspace::new(|_| None);
+            ws.rules = Rules::built_in(layout::LAYOUTS[rng.below(layout::LAYOUTS.len())].0);
+            let scale = [1.0, 1.25, 1.5, 2.0][rng.below(4)];
+            (ws.layout, ws.grid, ws.drop_zones, ws.scale) = (Hints::for_display(area, scale), any_grid(rng), true, scale);
+            ws.register_desktop(DESKTOP, area, ws.layout.orientation).unwrap();
+            let tree = ws.tree_mut(DESKTOP).unwrap();
+            let root = tree.root;
+            tree.node_mut(root).spacing = rng.range(0, 24);
+            for hwnd in 1..=rng.range(2, 8) as WindowId {
+                let node = ws.register_window(hwnd, Some(DESKTOP), POSITION, rng.range(1, 4) as usize).unwrap();
+                if rng.flip() {
+                    ws.set_focus(node);
+                }
+            }
+            let tree = ws.tree_mut(DESKTOP).unwrap();
+            tree.measure(&|_| None);
+            tree.arrange().unwrap();
+            let tree = ws.tree(DESKTOP).unwrap();
+            let windows = tree.windows(tree.root);
+            let carried = rng.pick(&windows).unwrap();
+            let (hwnd, own) = (tree.hwnd(carried).unwrap(), tree.computed_rect(carried));
+            let nothing = |preview: &Option<Preview>| preview.as_ref().is_none_or(|p| p.rect == own && p.others.is_empty());
+            for &tile in &windows {
+                let (r, c) = (tree.computed_rect(tile), tree.computed_rect(tile).center());
+                for (from, to) in [(Point::new(r.left + 1, c.y), Point::new(r.right, c.y)), (Point::new(c.x, r.top + 1), Point::new(c.x, r.bottom))] {
+                    let runs = along_every(5, &ws, hwnd, from, to, false);
+                    let shown: Vec<&Option<Preview>> = runs.iter().map(|(_, preview)| preview).collect();
+                    let shape = shape(tree, tree.root);
+                    if tile == carried {
+                        assert!(shown.iter().all(|p| nothing(p)), "{shape}: over its own tile {hwnd} shows {runs:?}");
+                        continue;
+                    }
+                    assert!(shown.iter().all(|p| !nothing(p)), "{shape}: {hwnd} over {r:?} shows nothing somewhere: {runs:?}");
+                    let again = (2..shown.len()).any(|i| shown[..i - 1].contains(&shown[i]));
+                    assert!(shown.len() <= 3 && !again, "{shape}: {hwnd} across {r:?} from {from:?} shows {runs:?}");
+                }
+            }
+        });
     }
 
     fn arranged(ws: &mut TilingWorkspace, node: NodeId) -> Rect {
@@ -1434,179 +1495,222 @@ mod tests {
     }
 
     #[test]
-    fn a_display_split_up_into_segments_keeps_them() {
-        use crate::segments::Wide;
+    fn a_display_split_up_into_a_grid_keeps_its_cells() {
+        use crate::grid::Wide;
         let mut ws = TilingWorkspace::new(min_size);
-        ws.segments = Some(Segments::grid(3, 1, Wide::None, 50));
+        ws.grid = Some(Grid::regular(3, 1, Wide::None, 50));
         ws.register_desktop(DESKTOP, WORK_AREA, Orientation::Horizontal).unwrap();
         let thirds = [Rect::new(0, 0, 640, 1080), Rect::new(640, 0, 1280, 1080), Rect::new(1280, 0, 1920, 1080)];
-        // The first window has the middle third and no more: the rest of the display stays free.
+        // The first window goes into the middle third, and alone it fills the display: an empty
+        // third takes no room.
         let a = ws.register_window(1, Some(DESKTOP), POSITION, 100).unwrap();
-        assert_eq!(thirds[1], arranged(&mut ws, a));
+        assert_eq!(WORK_AREA, arranged(&mut ws, a));
         let b = ws.register_window(2, Some(DESKTOP), POSITION, 100).unwrap();
         let c = ws.register_window(3, Some(DESKTOP), POSITION, 100).unwrap();
-        assert_eq!((thirds[0], thirds[2]), (arranged(&mut ws, b), arranged(&mut ws, c)));
-        // Every segment is taken: the layout decides about the fourth. What it adds gives way again.
+        assert_eq!([thirds[0], thirds[1], thirds[2]], [b, a, c].map(|node| arranged(&mut ws, node)));
+        // Every cell is taken: the layout decides about the fourth. What it adds gives way again.
         ws.set_focus(c);
         let d = ws.register_window(4, Some(DESKTOP), POSITION, 100).unwrap();
         assert!(arranged(&mut ws, d).width() > 0 && ws.tree(DESKTOP).unwrap().windows(ws.tree(DESKTOP).unwrap().root).len() == 4);
         ws.unregister_window(4, true).unwrap();
         assert_eq!([thirds[1], thirds[0], thirds[2]], [a, b, c].map(|node| arranged(&mut ws, node)));
-        // A window that goes leaves its segment free, and the others stay where they are.
+        // A window that goes leaves its cell empty, and the others share the display as their
+        // cells do.
         ws.unregister_window(2, true).unwrap();
-        assert_eq!([thirds[1], thirds[2]], [a, c].map(|node| arranged(&mut ws, node)));
-        // Dropped on the free segment a window moves there, and the one it left is the free one:
-        // that is where the next window goes, and where a window that was minimised comes back to.
-        ws.move_node(a, Point::new(100, 500), true).unwrap();
-        assert_eq!(thirds[0], arranged(&mut ws, a));
+        assert_eq!([Rect::new(0, 0, 960, 1080), Rect::new(960, 0, 1920, 1080)], [a, c].map(|node| arranged(&mut ws, node)));
+        // That is where the next window goes, and where a window that was minimised comes back to.
         let e = ws.register_window(5, Some(DESKTOP), POSITION, 100).unwrap();
-        assert_eq!(thirds[1], arranged(&mut ws, e));
+        assert_eq!(thirds[0], arranged(&mut ws, e));
         ws.unregister_window(5, false).unwrap();
         let root = ws.tree(DESKTOP).unwrap().root;
         let e = ws.register_window_in(5, root, POSITION).unwrap();
-        assert_eq!([thirds[0], thirds[1], thirds[2]], [a, e, c].map(|node| arranged(&mut ws, node)));
-        // Split up another way, the windows are put in afresh: the focused one first, into the wide segment.
+        assert_eq!([thirds[0], thirds[1], thirds[2]], [e, a, c].map(|node| arranged(&mut ws, node)));
+        // Split up another way, the windows are put in afresh: the focused one first, into the wide cell.
         ws.set_focus(c);
-        ws.segment(DESKTOP, Some(Segments::grid(2, 2, Wide::Left, 60)), 100);
-        let rects: Vec<Rect> = [3, 1, 5].iter().map(|&hwnd| ws.find_window(hwnd).unwrap().1).collect::<Vec<_>>().into_iter().map(|node| arranged(&mut ws, node)).collect();
+        ws.set_grid(DESKTOP, Some(Grid::regular(2, 2, Wide::Left, 60)), 100);
+        let rects: Vec<Rect> = [3, 5, 1].iter().map(|&hwnd| ws.find_window(hwnd).unwrap().1).collect::<Vec<_>>().into_iter().map(|node| arranged(&mut ws, node)).collect();
         assert_eq!(vec![Rect::new(0, 0, 1152, 1080), Rect::new(1152, 0, 1920, 540), Rect::new(1152, 540, 1920, 1080)], rects);
         // Not split up at all, they share the display as the layout has it.
-        ws.segment(DESKTOP, None, 100);
+        ws.set_grid(DESKTOP, None, 100);
         let tree = ws.tree(DESKTOP).unwrap();
-        assert!(tree.nodes(tree.root).into_iter().all(|node| !tree.is_placeholder(node)) && tree.windows(tree.root).len() == 3);
+        assert!(tree.nodes(tree.root).into_iter().all(|node| !tree.is_empty_cell(node)) && tree.windows(tree.root).len() == 3);
         // The last window of a display that is split up closed: nothing is left of what was made of it.
-        ws.segment(DESKTOP, Some(Segments::grid(3, 2, Wide::Center, 50)), 100);
+        ws.set_grid(DESKTOP, Some(Grid::regular(3, 2, Wide::Center, 50)), 100);
         [1, 3, 5].into_iter().for_each(|hwnd| ws.unregister_window(hwnd, true).unwrap());
         let tree = ws.tree(DESKTOP).unwrap();
         assert!(tree.children(tree.root).is_empty());
     }
 
+    /// The display of the user who reported a lone window not filling its column: 3440x1440 split into
+    /// a wide column and a narrow one of two rows, the layout the display suggests and drop zones, and
+    /// `spacing` between tiles (none with native snapping).
+    fn users_display(spacing: i32) -> TilingWorkspace {
+        let area = Rect::new(0, 0, 3440, 1440);
+        let mut ws = TilingWorkspace::new(|_| None);
+        (ws.rules, ws.drop_zones) = (Rules::built_in("Auto"), true);
+        ws.layout = ws.rules.hints(area, 1.0);
+        ws.grid = Some(Grid::of(&[(750, vec![1000]), (250, vec![500, 500])]));
+        ws.register_desktop(DESKTOP, area, ws.layout.orientation).unwrap();
+        let tree = ws.tree_mut(DESKTOP).unwrap();
+        tree.node_mut(tree.root).spacing = spacing;
+        ws
+    }
+
+    /// As the service tiles a window: into an empty cell if there is any, else beside a window of the same
+    /// `program`, else where the layout puts it; then it is focused, and the tree laid out.
+    fn tile_as_the_service_does(ws: &mut TilingWorkspace, hwnd: WindowId, program: fn(WindowId) -> &'static str) -> NodeId {
+        let tree = ws.tree(DESKTOP).unwrap();
+        let empty_cell = tree.nodes(tree.root).into_iter().any(|n| tree.is_empty_cell(n));
+        let alike: Vec<NodeId> = tree.windows(tree.root).into_iter().filter(|&n| !empty_cell && tree.hwnd(n).is_some_and(|other| program(other) == program(hwnd))).collect();
+        let node = alike.into_iter().find_map(|like| ws.register_window_with(hwnd, like, POSITION).ok()).unwrap_or_else(|| ws.register_window(hwnd, Some(DESKTOP), POSITION, 2).unwrap());
+        ws.set_focus(node);
+        laid_out(ws);
+        node
+    }
+
+    fn laid_out(ws: &mut TilingWorkspace) -> &Tree {
+        let tree = ws.tree_mut(DESKTOP).unwrap();
+        tree.measure(&|_| None);
+        tree.arrange().unwrap();
+        tree.check_geometry(&|_| None);
+        tree
+    }
+
+    /// Three terminals and a browser, tiled in the order the user's log has them: the browser shares
+    /// the narrow column with a terminal. The terminal goes, and its row is empty: it takes no room, and
+    /// the browser has all of the column, gaps or none. A window that comes takes the row back, at its
+    /// share, whether the layout opens it there or it is dropped at the bottom edge of the browser; when it
+    /// goes, the browser has all of the column again. Its edge cannot be dragged into the empty row.
     #[test]
-    fn snapping_tiles_one_window_and_free_space_is_filled_next() {
+    fn a_lone_window_fills_its_grid_column() {
+        let program: fn(WindowId) -> &'static str = |hwnd| if hwnd == 2 { "firefox" } else { "terminal" };
+        for spacing in [0, 4] {
+            let mut ws = users_display(spacing);
+            let [_, firefox, _, _] = [1, 2, 3, 4].map(|hwnd| tile_as_the_service_does(&mut ws, hwnd, program));
+            let tree = ws.tree(DESKTOP).unwrap();
+            assert_eq!("H[H[1 4] V[2 3]]", shape(tree, tree.root));
+            let column = tree.parent(firefox).unwrap();
+            let (upper, lower) = (tree.computed_rect(firefox), tree.computed_rect(tree.find_node(3).unwrap()));
+            ws.unregister_window(3, true).unwrap();
+            let tree = laid_out(&mut ws);
+            assert_eq!("H[H[1 4] V[2 _]]", shape(tree, tree.root));
+            let whole = Rect { bottom: lower.bottom, ..upper };
+            assert_eq!(whole, tree.computed_rect(firefox), "spacing {spacing}");
+            let beyond = ws.resize_window(2, Rect { bottom: whole.bottom - 100, ..whole }, whole).unwrap();
+            assert_eq!((Point::new(0, -100), whole), (beyond, laid_out(&mut ws).computed_rect(firefox)));
+            let opened = tile_as_the_service_does(&mut ws, 5, program);
+            let tree = laid_out(&mut ws);
+            assert_eq!((upper, lower), (tree.computed_rect(firefox), tree.computed_rect(opened)), "spacing {spacing}");
+            ws.unregister_window(5, true).unwrap();
+            assert_eq!(whole, laid_out(&mut ws).computed_rect(firefox));
+            let terminal = ws.find_window(1).unwrap().1;
+            ws.move_node(terminal, Point::new(whole.center().x, whole.bottom - 80), false).unwrap();
+            let tree = laid_out(&mut ws);
+            assert_eq!(("H[4 V[2 1]]".to_string(), Some(column)), (shape(tree, tree.root), tree.parent(terminal)));
+            assert_eq!((upper, lower), (tree.computed_rect(firefox), tree.computed_rect(terminal)));
+            ws.unregister_window(1, true).unwrap();
+            assert_eq!(whole, laid_out(&mut ws).computed_rect(firefox));
+        }
+    }
+
+    /// Rows of unequal shares: the windows left in a column share it as their own rows have it, a drag
+    /// passes over the empty row between them, and the row is as large as it was when a window takes it.
+    #[test]
+    fn the_rows_of_a_grid_column_keep_their_shares() {
+        let mut ws = TilingWorkspace::new(|_| None);
+        ws.grid = Some(Grid::of(&[(1, vec![200, 300, 500])]));
+        ws.register_desktop(DESKTOP, WORK_AREA, Orientation::Horizontal).unwrap();
+        for hwnd in 1..=3 {
+            ws.register_window(hwnd, Some(DESKTOP), POSITION, 2).unwrap();
+        }
+        let heights = |ws: &mut TilingWorkspace| {
+            let tree = laid_out(ws);
+            tree.children(tree.children(tree.root)[0]).iter().map(|&row| tree.computed_rect(row).height()).collect::<Vec<_>>()
+        };
+        assert_eq!(vec![216, 324, 540], heights(&mut ws));
+        let tree = ws.tree(DESKTOP).unwrap();
+        let rows = tree.children(tree.children(tree.root)[0]).to_vec();
+        let (top, middle, r) = (tree.hwnd(rows[0]).unwrap(), tree.hwnd(rows[1]).unwrap(), tree.computed_rect(rows[0]));
+        ws.unregister_window(middle, true).unwrap();
+        assert_eq!(vec![308, 0, 772], heights(&mut ws));
+        let r = Rect { bottom: 308, ..r };
+        assert_eq!(Point::default(), ws.resize_window(top, Rect { bottom: r.bottom + 100, ..r }, r).unwrap());
+        assert_eq!(vec![408, 0, 672], heights(&mut ws));
+        ws.register_window(middle, Some(DESKTOP), POSITION, 2).unwrap();
+        assert_eq!(324, heights(&mut ws)[1]);
+    }
+
+    /// No room is ever left free: alone, a window fills the display whatever the grid, wherever it is
+    /// snapped to; an empty cell, or a column of nothing else, takes no room.
+    #[test]
+    fn a_lone_window_fills_the_display_whatever_the_grid() {
+        let program: fn(WindowId) -> &'static str = |_| "terminal";
+        let whole = Rect::new(0, 0, 3440, 1440);
+        let mut ws = users_display(0);
+        ws.set_grid(DESKTOP, Some(Grid::regular(3, 2, crate::grid::Wide::None, 50)), 2);
+        let a = tile_as_the_service_does(&mut ws, 1, program);
+        assert_eq!(whole, laid_out(&mut ws).computed_rect(a));
+        for area in [Area::TopLeft, Area::BottomRight, Area::Left, Area::Middle, Area::Right] {
+            ws.snap_window(1, area, false).unwrap();
+            assert_eq!(whole, laid_out(&mut ws).computed_rect(a), "{area:?}");
+        }
+    }
+
+    /// Thrown at a side, a window takes that side and the others share the rest; at a corner, with
+    /// only one other, the whole side, and with more, half of the column at that side. Nothing is
+    /// left free, and a window alone fills the display wherever it is thrown.
+    #[test]
+    fn snapping_leaves_no_room_free() {
         let mut ws = workspace();
         let a = ws.register_window(1, Some(DESKTOP), POSITION, 100).unwrap();
-        assert_eq!(WORK_AREA, arranged(&mut ws, a));
-        // Alone and snapped to the right: the right half. The left half is free.
-        assert_eq!(Some(Rect::new(960, 0, 1920, 1080)), ws.preview_snap(1, Area::Right).map(|p| p.rect));
-        ws.snap_window(1, Area::Right).unwrap();
-        assert_eq!(Rect::new(960, 0, 1920, 1080), arranged(&mut ws, a));
-        // Free space is somewhere to drop a window, not somewhere to lose it: dropped on the free half, the window moves there.
-        assert!(!ws.over_free_space(1, Point::new(100, 100)) && !ws.over_free_space(1, Point::new(1500, 500)));
-        assert_eq!(Some(Rect::new(0, 0, 960, 1080)), ws.preview_move(1, Point::new(100, 100), true).map(|p| p.rect));
-        // The next window takes the free half instead of squeezing in beside it.
+        for area in [Area::Right, Area::TopLeft, Area::BottomRight, Area::Middle] {
+            ws.snap_window(1, area, false).unwrap();
+            assert_eq!(WORK_AREA, arranged(&mut ws, a), "{area:?}");
+        }
         let b = ws.register_window(2, Some(DESKTOP), POSITION, 100).unwrap();
-        assert_eq!(Rect::new(0, 0, 960, 1080), arranged(&mut ws, b));
-        assert!(!ws.over_free_space(1, Point::new(100, 100)));
-        // A third is thrown at the top left corner: a quarter there, and the others move over.
+        assert_eq!(Some(Rect::new(960, 0, 1920, 1080)), ws.preview_snap(1, Area::Right, false).map(|p| p.rect));
+        ws.snap_window(1, Area::Right, false).unwrap();
+        assert_eq!((Rect::new(0, 0, 960, 1080), Rect::new(960, 0, 1920, 1080)), (arranged(&mut ws, b), arranged(&mut ws, a)));
+        // Two windows and a corner: no free quarter, the window has the side.
+        ws.snap_window(2, Area::TopRight, false).unwrap();
+        assert_eq!((Rect::new(0, 0, 960, 1080), Rect::new(960, 0, 1920, 1080)), (arranged(&mut ws, a), arranged(&mut ws, b)));
+        // A third thrown at the top left corner: the upper half of the left column, the window there the lower.
         let c = ws.register_window(3, Some(DESKTOP), POSITION, 100).unwrap();
-        ws.snap_window(3, Area::TopLeft).unwrap();
-        assert_eq!(Rect::new(0, 0, 960, 540), arranged(&mut ws, c));
-        assert_eq!((Rect::new(960, 0, 1440, 1080), Rect::new(1440, 0, 1920, 1080)), (arranged(&mut ws, b), arranged(&mut ws, a)));
-        // The corner below it is free, so that is where the fourth goes; and the bottom left snap
-        // of a fifth has to make room of its own.
-        let d = ws.register_window(4, Some(DESKTOP), POSITION, 100).unwrap();
-        assert_eq!(Rect::new(0, 540, 960, 1080), arranged(&mut ws, d));
-        // Closing the last window next to free space gives the space up.
-        let mut alone = workspace();
-        let only = alone.register_window(1, Some(DESKTOP), POSITION, 100).unwrap();
-        alone.snap_window(1, Area::Middle).unwrap();
-        assert_eq!(Rect::new(480, 0, 1440, 1080), arranged(&mut alone, only));
-        alone.snap_window(1, Area::BottomRight).unwrap();
-        assert_eq!(Rect::new(960, 540, 1920, 1080), arranged(&mut alone, only));
-        alone.fill_free_space(DESKTOP);
-        assert_eq!(WORK_AREA, arranged(&mut alone, only));
-        alone.snap_window(1, Area::Left).unwrap();
-        alone.unregister_window(1, true).unwrap();
-        let tree = alone.tree(DESKTOP).unwrap();
-        assert!(tree.children(tree.root).is_empty());
-    }
-
-    #[test]
-    fn tabs_are_reordered_by_place() {
-        let (mut ws, n) = with_windows(3);
-        layout(&mut ws);
-        let width = ws.tree(DESKTOP).unwrap().computed_rect(n[2]).width();
-        // The last tab dragged to the first place: the preview shows its tile at the front, as wide as it
-        // was (give or take the pixel that rounding moves).
-        let at_front = |r: Rect| r.left == 0 && (r.width() - width).abs() <= 1;
-        // The two tabs it passes each move one place along.
-        let preview = ws.preview_reorder(n[2], 0).unwrap();
-        assert!(at_front(preview.rect) && preview.others.len() == 2, "{preview:?}");
-        ws.reorder(n[2], 0).unwrap();
-        assert_eq!(vec![n[2], n[0], n[1]], order(&ws));
-        layout(&mut ws);
-        assert!(at_front(ws.tree(DESKTOP).unwrap().computed_rect(n[2])));
-        ws.reorder(n[2], 1).unwrap();
-        assert_eq!(vec![n[0], n[2], n[1]], order(&ws));
-        assert_eq!(Err(Error::Argument), ws.reorder(n[2], 3));
-    }
-
-    #[test]
-    fn a_dragged_panel_is_outlined_with_its_bar() {
-        let (mut ws, n) = with_windows(2);
-        ws.wrap_in_split_panel(n[0], true).unwrap();
-        let panel = ws.tree(DESKTOP).unwrap().parent(n[0]).unwrap();
-        ws.tree_of(panel).unwrap().node_mut(panel).padding = Rect::new(0, 30, 0, 0);
-        layout(&mut ws);
-        let (inside, tile) = (ws.tree(DESKTOP).unwrap().computed_rect(panel), ws.tree(DESKTOP).unwrap().computed_rect(n[0]));
-        // Held over its own window it stays where it is, and the outline takes in the strip above.
-        let outline = ws.preview_move_node(panel, tile.center(), true).unwrap().rect;
-        assert_eq!(Rect::new(inside.left, inside.top - 30, inside.right, inside.bottom), outline);
-        // A window's outline is the window.
-        assert_eq!(Some(Preview { rect: tile, others: Vec::new() }), ws.preview_reorder(n[0], 0));
-    }
-
-    #[test]
-    fn a_window_is_stacked_with_one_like_it() {
-        let (mut ws, n) = with_windows(2);
-        let third = ws.register_window_with(3, n[1], true, Rect::default()).unwrap();
-        let tree = ws.tree(DESKTOP).unwrap();
-        let stack = tree.parent(third).unwrap();
-        assert!(tree.is_stack(stack) && tree.children(stack) == [n[1], third] && order(&ws) == [n[0], stack]);
-        // The next one joins the stack that is there, whichever way it was asked to.
-        let fourth = ws.register_window_with(4, third, false, Rect::default()).unwrap();
-        assert_eq!(Some(stack), ws.tree(DESKTOP).unwrap().parent(fourth));
+        ws.snap_window(3, Area::TopLeft, false).unwrap();
+        assert_eq!([Rect::new(0, 0, 960, 540), Rect::new(0, 540, 960, 1080), Rect::new(960, 0, 1920, 1080)], [c, a, b].map(|node| arranged(&mut ws, node)));
+        ws.tree(DESKTOP).unwrap().check_structure();
     }
 
     #[test]
     fn a_window_is_tiled_beside_one_like_it() {
         let (mut ws, n) = with_windows(2);
         layout(&mut ws);
-        // The tile is tall (1000x2000): the two share it one above the other, in a panel of their own.
-        let third = ws.register_window_with(3, n[1], false, Rect::default()).unwrap();
+        // The tile is tall (1000x2000): the two share it one above the other, in a column of their own.
+        let third = ws.register_window_with(3, n[1], Rect::default()).unwrap();
         let tree = ws.tree(DESKTOP).unwrap();
         let group = tree.parent(third).unwrap();
-        assert!(!tree.is_stack(group) && tree.can_resize_in(group, Orientation::Vertical));
+        assert!(tree.can_resize_in(group, Orientation::Vertical));
         assert!(tree.children(group) == [n[1], third] && order(&ws) == [n[0], group]);
-        // More of them join that panel, each right after the one it is like, while the tiles stay roomy
+        // More of them join that column, each right after the one it is like, while the tiles stay roomy
         // (300px high at least): a seventh tile would not be, and nothing changes.
-        let fourth = ws.register_window_with(4, n[1], false, Rect::default()).unwrap();
+        let fourth = ws.register_window_with(4, n[1], Rect::default()).unwrap();
         assert_eq!([n[1], fourth, third], ws.tree(DESKTOP).unwrap().children(group));
         for hwnd in 5..=7 {
-            ws.register_window_with(hwnd, third, false, Rect::default()).unwrap();
+            ws.register_window_with(hwnd, third, Rect::default()).unwrap();
         }
-        assert_eq!(Err(Error::NoPlacement), ws.register_window_with(8, third, false, Rect::default()));
+        assert_eq!(Err(Error::NoPlacement), ws.register_window_with(8, third, Rect::default()));
         assert!(ws.tree(DESKTOP).unwrap().children(group).len() == 6 && !ws.has_window(8));
     }
 
+    /// A group of one is never kept: whether the other window was closed or only minimised, the window
+    /// that is left takes the group's place at once.
     #[test]
-    fn a_panel_nobody_asked_for_gives_way_to_its_last_window() {
+    fn a_group_gives_way_to_its_last_window() {
         let (mut ws, n) = with_windows(2);
-        let third = ws.register_window_with(3, n[1], false, Rect::default()).unwrap();
+        let third = ws.register_window_with(3, n[1], Rect::default()).unwrap();
         let group = ws.tree(DESKTOP).unwrap().parent(third).unwrap();
-        // Minimised, the window is expected back: the panel waits, and takes it back where it was.
         ws.unregister_window(3, false).unwrap();
-        assert_eq!(vec![n[0], group], order(&ws));
-        let third = ws.register_window_in(3, group, Rect::default()).unwrap();
-        // Closed, it is not: the window that is left takes the panel's place.
-        ws.unregister_window(3, true).unwrap();
-        assert!(order(&ws) == [n[0], n[1]] && !ws.tree(DESKTOP).unwrap().is_attached(third));
-        // A panel that was asked for stays, as it always did.
-        ws.wrap_in_split_panel(n[1], true).unwrap();
-        let asked_for = ws.tree(DESKTOP).unwrap().parent(n[1]).unwrap();
-        let fourth = ws.register_window_in(4, asked_for, Rect::default()).unwrap();
-        ws.unregister_window(4, true).unwrap();
-        assert!(order(&ws) == [n[0], asked_for] && !ws.tree(DESKTOP).unwrap().is_attached(fourth));
+        assert!(order(&ws) == [n[0], n[1]] && !ws.tree(DESKTOP).unwrap().is_attached(group));
     }
 
     #[test]
@@ -1622,7 +1726,7 @@ mod tests {
         // Two windows that belong together move as one, and settle among themselves.
         let (mut ws, n) = with_windows(2);
         layout(&mut ws);
-        let third = ws.register_window_with(3, n[1], false, Rect::default()).unwrap();
+        let third = ws.register_window_with(3, n[1], Rect::default()).unwrap();
         layout(&mut ws);
         let group = ws.tree(DESKTOP).unwrap().parent(third).unwrap();
         // The pair is on the left of the screen, the newer of the two on top; the single window on the right.
@@ -1636,45 +1740,14 @@ mod tests {
         assert_eq!([third, n[1]], ws.tree(DESKTOP).unwrap().children(group));
     }
 
-    #[test]
-    fn what_is_dropped_on_a_bar_trades_places_with_the_whole_panel() {
-        let (mut ws, n) = with_windows(3);
-        ws.drop_zones = true;
-        ws.wrap_in_stack_panel(n[0]).unwrap();
-        let stack = ws.tree(DESKTOP).unwrap().parent(n[0]).unwrap();
-        ws.tree_of(stack).unwrap().node_mut(stack).padding = Rect::new(0, 30, 0, 0);
-        layout(&mut ws);
-        let bar = |ws: &TilingWorkspace| {
-            let r = ws.tree(DESKTOP).unwrap().computed_rect(stack);
-            Point::new(r.left + 10, r.top - 15)
-        };
-        // On the window of the stack: one more tab of it.
-        ws.move_node(n[1], center(&ws, n[0]), true).unwrap();
-        assert_eq!((&[n[0], n[1]][..], vec![stack, n[2]]), (ws.tree(DESKTOP).unwrap().children(stack), order(&ws)));
-        layout(&mut ws);
-        // On its bar, wherever on it: the window and the stack trade places, and the stack is as it was.
-        let shown = ws.preview_move_node(n[2], bar(&ws), true).unwrap().rect;
-        ws.move_node(n[2], bar(&ws), true).unwrap();
-        assert_eq!((&[n[0], n[1]][..], vec![n[2], stack]), (ws.tree(DESKTOP).unwrap().children(stack), order(&ws)));
-        layout(&mut ws);
-        assert_eq!(shown, ws.tree(DESKTOP).unwrap().computed_rect(n[2]));
-        // A tab of the stack let go on its own bar is put back: there is nothing for it to trade with.
-        ws.move_node(n[1], bar(&ws), true).unwrap();
-        assert_eq!((&[n[0], n[1]][..], vec![n[2], stack]), (ws.tree(DESKTOP).unwrap().children(stack), order(&ws)));
-        // And the other way round, as it always was: the stack on the window.
-        ws.move_node(stack, center(&ws, n[2]), true).unwrap();
-        assert_eq!(vec![stack, n[2]], order(&ws));
-    }
-
     /// `cargo test --release -- --ignored perf --nocapture`: what a drag asks of the layout, per mouse move.
     #[test]
     #[ignore = "measures"]
     fn perf_layout() {
         let (mut ws, n) = with_windows(4);
         for (hwnd, beside) in (5..=12).zip(n.iter().cycle()) {
-            let _ = ws.wrap_in_split_panel(*beside, true);
-            let panel = ws.tree(DESKTOP).unwrap().parent(*beside).unwrap();
-            ws.register_window_in(hwnd, panel, POSITION).unwrap();
+            ws.open_next(*beside, Orientation::Vertical);
+            ws.register_window(hwnd, Some(DESKTOP), POSITION, 100).unwrap();
         }
         ws.tree_mut(DESKTOP).unwrap().work_area = Rect::new(0, 0, 3440, 1440);
         let time = |name: &str, step: &mut dyn FnMut(i32)| {
@@ -1687,8 +1760,8 @@ mod tests {
             tree.measure(&min_size);
             tree.arrange().unwrap();
         });
-        time("preview of a drop on a window", &mut |i| _ = ws.preview_move_node(n[0], Point::new(1200 + i % 900, 300 + i % 500), true));
-        time("preview of a snap", &mut |_| _ = ws.preview_snap(1, Area::Right));
+        time("preview of a drop on a window", &mut |i| _ = ws.preview_move_node(n[0], Point::new(1200 + i % 900, 300 + i % 500), false));
+        time("preview of a snap", &mut |_| _ = ws.preview_snap(1, Area::Right, false));
         time("find a window", &mut |i| _ = ws.find_window(1 + (i % 12) as isize));
         // The rules of a layout: read once, then only asked.
         let (rules, hints, tree) = (Rules::built_in("Auto"), Hints::for_display(Rect::new(0, 0, 3440, 1440), 1.0), ws.tree(DESKTOP).unwrap());
@@ -1705,12 +1778,13 @@ mod tests {
     }
 
     #[test]
-    fn move_before_lands_before_even_when_a_panel_disappears() {
+    fn move_before_lands_before_even_when_a_group_disappears() {
         let (mut ws, n) = with_windows(2);
-        ws.wrap_in_split_panel(n[0], true).unwrap();
-        // The panel around the first window goes away with it, which shifts the second one's index.
+        ws.open_next(n[0], Orientation::Vertical);
+        let below = ws.register_window(3, Some(DESKTOP), POSITION, 100).unwrap();
+        // The column around the first window goes away when it leaves, which shifts the second one's index.
         ws.move_before(n[0], n[1]).unwrap();
-        assert_eq!(vec![n[0], n[1]], order(&ws));
+        assert_eq!(vec![below, n[0], n[1]], order(&ws));
     }
 
     #[test]
@@ -1720,31 +1794,20 @@ mod tests {
         assert_eq!(Err(Error::Argument), ws.move_before(n[0], n[1]));
     }
 
+    /// Taken out of a column of two, a window is a tile of its own beside it; the column, down to
+    /// one, gives way to the other.
     #[test]
-    fn pull_up_from_chain() {
+    fn move_out_of_group_takes_a_window_out_of_its_column() {
         let (mut ws, n) = with_windows(2);
-        ws.wrap_in_split_panel(n[0], true).unwrap();
-        let tree = ws.tree_mut(DESKTOP).unwrap();
-        let (root, split) = (tree.root, tree.parent(n[0]).unwrap());
-        tree.detach(root, n[1]);
-        tree.attach(split, n[1]);
-        ws.wrap_in_stack_panel(n[0]).unwrap();
-        let tree = ws.tree_mut(DESKTOP).unwrap();
-        tree.detach(split, n[1]);
-
-        // root > split > stack > window
-        assert_eq!(&[split], tree.children(root));
-        let stack = tree.children(split)[0];
-        assert!(tree.is_split(split) && tree.is_stack(stack));
-        assert_eq!(&[n[0]], tree.children(stack));
-        // The emptied stack is removed; the split is the first ancestor that survives the dry run.
-        ws.pull_up(n[0]).unwrap();
-        assert_eq!(vec![split], order(&ws));
-        assert_eq!(&[n[0]], ws.tree(DESKTOP).unwrap().children(split));
+        let below = ws.register_window_with(3, n[0], Rect::default()).unwrap();
+        let column = ws.tree(DESKTOP).unwrap().parent(n[0]).unwrap();
+        ws.move_out_of_group(n[0]).unwrap();
+        assert!(order(&ws) == [n[0], below, n[1]] && !ws.tree(DESKTOP).unwrap().is_attached(column));
+        assert_eq!(Err(Error::Tiling(TilingError::AlreadyAtTopLevel)), ws.move_out_of_group(n[0]));
     }
 
     #[test]
-    fn full_panel_splits_the_focused_window() {
+    fn a_full_row_splits_the_focused_window() {
         let mut ws = workspace();
         let a = ws.register_window(1, Some(DESKTOP), POSITION, 2).unwrap();
         let b = ws.register_window(2, Some(DESKTOP), POSITION, 2).unwrap();

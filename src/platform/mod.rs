@@ -36,8 +36,13 @@ pub enum WinState {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Display {
-    /// A stable name, e.g. `\\\\.\\DISPLAY1`.
+    /// What the system calls it now, e.g. `\\\\.\\DISPLAY1`: handed out afresh, so it tells displays apart only while tiler runs.
     pub name: String,
+    /// What it is known by from one start to the next, and when it is connected again: settings.json
+    /// keeps what is the display's own by this.
+    pub id: String,
+    /// The monitor's own name, where the system has one; else empty.
+    pub label: String,
     pub bounds: Rect,
     /// `bounds` minus docked bars.
     pub work_area: Rect,
@@ -55,8 +60,6 @@ pub enum WindowEvent {
     Cloaked(WindowId),
     Destroyed(WindowId),
     Moved(WindowId),
-    /// A tracked window's title changed.
-    Renamed,
     /// The user started / finished dragging or resizing it.
     MoveSizeStart(WindowId),
     MoveSizeEnd(WindowId),

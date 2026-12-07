@@ -7,12 +7,12 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use super::{Handler, Timer};
-use crate::geom::Rect;
+use crate::geom::{Point, Rect};
 use crate::keys::Key;
 use crate::settings::Settings;
 use crate::theme::Theme;
 use crate::tree::WindowId;
-use crate::ui::{Bar, ConfigOutcome, Frame, MenuItem, ToastRow};
+use crate::ui::{ConfigOutcome, Frame, MenuItem, ToastRow};
 use crate::workspace::DesktopId;
 
 /// Queries and actions on top-level windows.
@@ -21,6 +21,7 @@ pub mod window {
     use super::Desktops;
     use crate::geom::{Point, Rect};
     use crate::tree::WindowId;
+    use std::rc::Rc;
 
     pub fn displays() -> Vec<Display> {
         Vec::new()
@@ -81,28 +82,29 @@ pub mod window {
     pub fn class_name(id: WindowId) -> String {
         String::new()
     }
-    pub fn title(id: WindowId) -> String {
-        String::new()
-    }
     pub fn set_position(id: WindowId, rect: Rect) -> bool {
         false
     }
+    /// Moves windows all at once, as one change of the screen.
+    pub fn set_positions(moves: &[(WindowId, Rect)]) {}
     pub fn set_state(id: WindowId, state: WinState) {}
     pub fn send_to_back(id: WindowId) {}
+    /// These windows get the square corners of snapped ones; those that had them before get back what they had.
+    pub fn square_corners(tiled: &std::collections::HashSet<WindowId>) {}
     /// Gives the window keyboard focus; true on success.
     pub fn force_activate(id: WindowId) -> bool {
         false
     }
-    pub fn close(id: WindowId) {}
     pub fn cursor() -> Point {
         Point::default()
+    }
+    /// Whether this desktop has the input: not while the lock screen or a secure desktop has it.
+    pub fn has_input() -> bool {
+        true
     }
     /// Confines the cursor to `area`, or frees it.
     pub fn clip_cursor(area: Option<Rect>) {}
     pub fn is_shift_down() -> bool {
-        false
-    }
-    pub fn is_left_button_down() -> bool {
         false
     }
     pub fn is_ctrl_down() -> bool {
@@ -122,13 +124,17 @@ pub mod window {
     pub fn has_rounded_corners() -> bool {
         false
     }
+    /// The system's font for text, or its monospaced one: the generic families, which the system's font configuration resolves.
+    pub fn font_family(mono: bool) -> &'static str {
+        if mono { "monospace" } else { "sans-serif" }
+    }
+    /// A window's small or large icon as a picture at its own size.
+    pub fn icon_image(id: WindowId, big: bool) -> Option<Rc<tiny_skia::Pixmap>> {
+        None
+    }
     /// The radius of a window's corners, in unscaled pixels; 0 where they are square.
     pub fn corner_radius(id: WindowId) -> i32 {
         0
-    }
-    /// The system's text size setting, where 1.0 is the normal size.
-    pub fn text_scale() -> f64 {
-        1.0
     }
 }
 
@@ -173,7 +179,7 @@ impl Desktops {
     }
 }
 
-/// Draws panel bars, outlines and toasts; reports clicks as `Msg::Ui`.
+/// Draws outlines and toasts.
 pub struct Overlay;
 
 impl Overlay {
@@ -181,20 +187,17 @@ impl Overlay {
         Overlay
     }
     pub fn reset(&mut self) {}
-    pub fn set_theme(&mut self, theme: Theme, font_size: i32, dark: bool) {}
-    pub fn set_bars(&mut self, bars: Vec<Bar>) {}
+    pub fn set_theme(&mut self, theme: Theme) {}
     pub fn set_frames(&mut self, frames: Vec<Frame>, scale: f64) {}
+    /// While seams are held (`edges`), takes the mouse and shows the cursor that says which way they move.
+    pub fn cover(&mut self, edges: Option<Point>) {}
     pub fn show_toast(&mut self, rows: Vec<ToastRow>, area: Rect, scale: f64) {}
     pub fn hide_toast(&mut self) {}
-    /// Moves bars and toasts a frame further along; `enabled` false takes them all the way at once.
+    /// Moves toasts a frame further along; `enabled` false takes them all the way at once.
     pub fn animate(&mut self, enabled: bool) {}
     pub fn is_animating(&self) -> bool {
         false
     }
-    /// Something on a bar was moved by hand: `animate` has work to do.
-    pub fn wake(&mut self) {}
-    /// Ends a drag on a bar without a drop.
-    pub fn let_go(&mut self) {}
 }
 
 /// The settings window; reports what happens in it as `UiEvent::Config`.
@@ -218,6 +221,8 @@ impl ConfigWindow {
     pub fn on_captured(&mut self, keys: BTreeSet<Key>) -> ConfigOutcome {
         ConfigOutcome::Nothing
     }
+    /// Opens the about page, as the tray menu asks.
+    pub fn show_about(&mut self) {}
 }
 
 /// Runs the event loop: creates the handler once the platform is ready, installs the input hooks

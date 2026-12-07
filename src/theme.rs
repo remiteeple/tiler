@@ -1,5 +1,5 @@
-//! Themes: the colours, lengths and font of the overlay. Two are built in; each theme may have a
-//! style sheet of its own, %APPDATA%\\tiler\\themes\\<name>.css, which the settings window writes.
+//! Themes: the colours, lengths and fonts of everything tiler draws. Two are built in; each theme may
+//! have a style sheet of its own, %APPDATA%\\tiler\\themes\\<name>.css, which the settings window writes.
 //!
 //! A CSS theme engine for the GDI overlay: the usual selectors, but
 //! only the properties that have a GDI equivalent.
@@ -12,27 +12,68 @@ use regex_lite::Regex;
 
 use crate::settings::Settings;
 
-/// The application's own colours (settings window, toasts, icon, the terminal look of the bars):
-/// near-black, greys, and one warm accent. 0xRRGGBB.
+/// The palette in use, for what is painted without a theme at hand (the settings window, the icon),
+/// and the terminal look's own: near-black, greys, and one warm accent. 0xRRGGBB.
 pub mod ink {
-    pub const BG: u32 = 0x0A0A0A;
-    pub const PANEL: u32 = 0x131313;
-    pub const HOVER: u32 = 0x181818;
-    pub const RULE: u32 = 0x262626;
-    pub const TEXT: u32 = 0xE4E4E4;
-    pub const MUTED: u32 = 0x8C8C8C;
-    pub const DIM: u32 = 0x5A5A5A;
+    use std::sync::{PoisonError, RwLock};
+
+    use super::Palette;
+
     pub const ACCENT: u32 = 0xFAB283;
+    pub const TERMINAL: Palette = Palette { background: 0x0A0A0A, surface: 0x131313, hover: 0x181818, border: 0x262626, text: 0xE4E4E4, muted: 0x8C8C8C, dim: 0x5A5A5A, accent: ACCENT };
 
-    static CURRENT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(ACCENT);
+    static CURRENT: RwLock<Palette> = RwLock::new(TERMINAL);
 
-    /// The accent in use: the system's, a custom one or `ACCENT`, light enough to read on `BG`.
-    pub fn accent() -> u32 {
-        CURRENT.load(std::sync::atomic::Ordering::Relaxed)
+    /// Makes this the palette in use, with an accent that can be read on its background.
+    pub fn set(palette: &Palette) {
+        *CURRENT.write().unwrap_or_else(PoisonError::into_inner) = Palette { accent: readable(palette.accent, palette.background), ..*palette };
     }
 
-    pub fn set_accent(color: u32) {
-        CURRENT.store(legible(color), std::sync::atomic::Ordering::Relaxed);
+    fn current() -> Palette {
+        *CURRENT.read().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn bg() -> u32 {
+        current().background
+    }
+
+    pub fn surface() -> u32 {
+        current().surface
+    }
+
+    pub fn hover() -> u32 {
+        current().hover
+    }
+
+    pub fn rule() -> u32 {
+        current().border
+    }
+
+    pub fn text() -> u32 {
+        current().text
+    }
+
+    pub fn muted() -> u32 {
+        current().muted
+    }
+
+    pub fn dim() -> u32 {
+        current().dim
+    }
+
+    /// The system's, a custom one or `ACCENT`, or the theme's own: one that can be read on `bg`.
+    pub fn accent() -> u32 {
+        current().accent
+    }
+
+    /// Whether dark text goes on this colour.
+    pub fn light(color: u32) -> bool {
+        luma(color) > 127
+    }
+
+    /// A colour that stands out on `background`: darkened on a light one, lightened on a dark one.
+    pub fn readable(color: u32, background: u32) -> u32 {
+        if light(background) { on_light(color) } else { legible(color) }
     }
 
     fn luma(c: u32) -> u32 {
@@ -59,13 +100,12 @@ pub mod ink {
     }
 }
 
-/// The preset looks of panel bars and outlines.
+/// The preset looks of everything tiler draws.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Look {
-    /// Like the settings window: dark, monospace, the warm accent.
+    /// A terminal's: dark, monospace, the warm accent.
     Terminal,
-    /// As the system itself looks: its backdrop, its font, its accent colour, light or dark mode
-    /// and text size.
+    /// As the system itself looks: its greys, its font, its accent colour, light or dark mode.
     System,
 }
 
@@ -84,33 +124,62 @@ pub const CORNERS: &[(Corners, &str, &str)] = &[(Corners::Window, "Window", "Mat
 /// Every look with its settings.json name and its label.
 pub const LOOKS: &[(Look, &str, &str)] = &[(Look::Terminal, "Terminal", "Terminal"), (Look::System, "System", "System")];
 
+/// What everything tiler draws besides the outlines is painted with: the pop-up, the settings
+/// window. 0xRRGGBB.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Palette {
+    pub background: u32,
+    /// What stands on the background: buttons, text fields.
+    pub surface: u32,
+    /// What is under the cursor.
+    pub hover: u32,
+    /// Rules and borders.
+    pub border: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub dim: u32,
+    pub accent: u32,
+}
+
+type Role = fn(&mut Palette) -> &mut u32;
+
+/// The colours of the palette by the names a style sheet gives them: `:root { --text: #eee }`.
+pub const PALETTE: [(&str, Role); 8] = [
+    ("--background", |p| &mut p.background),
+    ("--surface", |p| &mut p.surface),
+    ("--hover", |p| &mut p.hover),
+    ("--border", |p| &mut p.border),
+    ("--text", |p| &mut p.text),
+    ("--text-muted", |p| &mut p.muted),
+    ("--text-dim", |p| &mut p.dim),
+    ("--accent", |p| &mut p.accent),
+];
+
 /// Colours are 0xRRGGBB; lengths are unscaled pixels.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Theme {
-    /// Monospace text on the bars.
+    /// The terminal look: monospace text everywhere.
     pub mono: bool,
-    /// Used where the system has no backdrop, or once a style sheet sets a background.
-    pub bar_background: u32,
-    /// Draw the bars on the system backdrop (Mica) where there is one.
-    pub bar_backdrop: bool,
-    pub bar_border: u32,
-    pub bar_border_width: i32,
-    pub bar_radius: i32,
-    pub tab_text: u32,
-    /// The tab of the focused window.
-    pub active_tab_background: u32,
-    pub active_tab_text: u32,
     pub focus_border: u32,
     pub focus_border_width: i32,
     /// `None`: the outline takes after the window it goes around.
     pub focus_radius: Option<i32>,
     /// Where a dragged window would land.
     pub preview_border: u32,
-    /// The font of the tab titles; `None` is the look's own.
-    pub font: Option<String>,
-    /// Its size in unscaled pixels; `None` leaves it to the settings.
-    pub font_size: Option<i32>,
+    pub palette: Palette,
+    /// The font of the pop-up and the settings window; `None` is the look's own.
+    pub text_font: Option<String>,
+    /// The pop-up's own colours, where a style sheet gives it some (see `hint`), and its edge.
+    pub hint_background: Option<u32>,
+    pub hint_text: Option<u32>,
+    pub hint_border: Option<u32>,
+    /// Its border's thickness, 0 for none: at most `THICKEST_HINT_BORDER`.
+    pub hint_border_width: i32,
+    pub hint_radius: i32,
 }
+
+/// The thickest border the pop-up takes: more would crowd its text.
+pub const THICKEST_HINT_BORDER: i32 = 16;
 
 /// The accent colour the settings ask for; `system` is the system's, if it tells.
 pub fn accent_of(settings: &Settings, system: Option<u32>) -> u32 {
@@ -119,52 +188,50 @@ pub fn accent_of(settings: &Settings, system: Option<u32>) -> u32 {
     if settings.override_accent_color { settings.custom_accent_color } else { system.unwrap_or(ink::ACCENT) }
 }
 
+/// Whether what tiler draws around tiles has round corners: where the system rounds windows, unless
+/// the tiles are to look like windows it has snapped, which are square (see `Settings::native_snap`).
+/// A style sheet's own radius still wins.
+pub fn rounded(settings: &Settings, system: bool) -> bool {
+    system && !settings.native_snap
+}
+
 impl Theme {
-    /// `rounded`: whether windows have rounded corners on this system. `dark` only matters to the
-    /// Windows look; the terminal look is always dark.
+    /// `rounded`: whether tiler draws round corners (see `rounded`). `dark` only matters to the
+    /// system look; the terminal look is always dark.
     pub fn new(look: Look, accent: u32, dark: bool, rounded: bool) -> Self {
-        if look == Look::Terminal {
-            return Theme {
-                mono: true,
-                bar_background: ink::BG,
-                bar_backdrop: false,
-                bar_border: ink::RULE,
-                bar_border_width: 0,
-                bar_radius: if rounded { 4 } else { 0 },
-                tab_text: ink::MUTED,
-                active_tab_background: 0x1E1E1E,
-                active_tab_text: ink::TEXT,
-                focus_border: accent,
-                focus_border_width: 2,
-                focus_radius: None,
-                preview_border: accent,
-                font: None,
-                font_size: None,
-            };
-        }
+        let terminal = look == Look::Terminal;
+        // The system's neutral greys: its backdrop, a raised layer, what is under the cursor, its
+        // hairlines, and its primary, secondary and disabled text.
+        let palette = match (terminal, dark) {
+            (true, _) => Palette { accent, ..ink::TERMINAL },
+            (false, true) => Palette { background: 0x202020, surface: 0x2C2C2C, hover: 0x2D2D2D, border: 0x363636, text: 0xFFFFFF, muted: 0xC8C8C8, dim: 0x878787, accent },
+            (false, false) => Palette { background: 0xF3F3F3, surface: 0xFBFBFB, hover: 0xE9E9E9, border: 0xC4C4C4, text: 0x1A1A1A, muted: 0x5C5C5C, dim: 0x8F8F8F, accent },
+        };
         Theme {
-            mono: false,
-            bar_background: if dark { 0x202020 } else { 0xF3F3F3 },
-            bar_backdrop: true,
-            bar_border: if dark { 0x000000 } else { 0xFFFFFF },
-            bar_border_width: 0,
-            bar_radius: if rounded { 4 } else { 0 },
-            // Windows' secondary and primary text, and the layer a selected tab is made of.
-            tab_text: if dark { 0xC8C8C8 } else { 0x5C5C5C },
-            active_tab_background: if dark { 0x2C2C2C } else { 0xFBFBFB },
-            active_tab_text: if dark { 0xFFFFFF } else { 0x000000 },
+            mono: terminal,
             focus_border: accent,
             focus_border_width: 2,
             focus_radius: None,
             preview_border: accent,
-            font: None,
-            font_size: None,
+            palette,
+            text_font: None,
+            hint_background: None,
+            hint_text: None,
+            hint_border: None,
+            hint_border_width: 1,
+            hint_radius: if rounded { 4 } else { 0 },
         }
     }
 
+    /// The pop-up's background, text and border colours, corner radius and border thickness: its
+    /// own colours where the style sheet gives them, else the palette's.
+    pub fn hint(&self) -> (u32, u32, u32, i32, i32) {
+        (self.hint_background.unwrap_or(self.palette.background), self.hint_text.unwrap_or(self.palette.text), self.hint_border.unwrap_or(self.palette.border), self.hint_radius, self.hint_border_width)
+    }
+
     /// The theme the settings describe, before its style sheet is applied: the look that is its
-    /// base, with the accent (see `accent_of`), the outline and the text size chosen there.
-    pub fn from_settings(settings: &Settings, accent: u32, dark: bool, rounded: bool, text_scale: f64) -> Theme {
+    /// base, with the accent (see `accent_of`) and the outline chosen there.
+    pub fn from_settings(settings: &Settings, accent: u32, dark: bool, rounded: bool) -> Theme {
         let look = settings.look();
         // The terminal look is dark whatever the system is: there the accent has to be legible.
         let mut theme = Theme::new(look, if look == Look::Terminal { ink::legible(accent) } else { accent }, dark, rounded);
@@ -177,47 +244,45 @@ impl Theme {
         if settings.override_outline_color {
             (theme.focus_border, theme.preview_border) = (settings.outline_color, settings.outline_color);
         }
-        // The Windows look follows the system's text size.
-        theme.font_size = Some((settings.panel_font_size as f64 * if look == Look::System { text_scale } else { 1.0 }).round() as i32);
         theme
     }
 
-    /// Everything a style sheet can set, as (selector, property, value); no value where the theme
-    /// leaves the matter to the system.
+    /// Everything a style sheet can set, as (selector, property, value), the palette first; no value
+    /// where the theme leaves the matter to the system.
     fn declarations(&self) -> Vec<(&'static str, &'static str, Option<String>)> {
         let (color, pixels) = (|c: u32| Some(format!("#{c:06x}")), |v: i32| Some(format!("{v}px")));
-        vec![
-            // On the system backdrop the bar has no colour of its own.
-            ("panel-bar", "background", color(self.bar_background).filter(|_| !self.bar_backdrop)),
-            ("panel-bar", "border-color", color(self.bar_border)),
-            ("panel-bar", "border-width", pixels(self.bar_border_width)),
-            ("panel-bar", "border-radius", pixels(self.bar_radius)),
-            ("panel-bar", "font-family", self.font.as_ref().map(|font| format!("\"{font}\""))),
-            ("panel-bar", "font-size", self.font_size.and_then(pixels)),
-            ("panel-bar-tab", "color", color(self.tab_text)),
-            ("panel-bar-handle", "background-color", color(self.active_tab_background)),
-            ("panel-bar-handle", "color", color(self.active_tab_text)),
+        let family = |font: &Option<String>| font.as_ref().map(|font| format!("\"{font}\""));
+        let mut palette = self.palette;
+        let mut out: Vec<_> = PALETTE.iter().map(|&(name, role)| (":root", name, color(*role(&mut palette)))).collect();
+        out.extend([
+            (":root", "font-family", family(&self.text_font)),
             ("window:focus", "border-color", color(self.focus_border)),
             ("window:focus", "border-width", pixels(self.focus_border_width)),
             ("window:focus", "border-radius", self.focus_radius.and_then(pixels)),
             ("window.preview", "border-color", color(self.preview_border)),
-        ]
+            ("hint", "background", self.hint_background.and_then(color)),
+            ("hint", "color", self.hint_text.and_then(color)),
+            ("hint", "border-color", self.hint_border.and_then(color)),
+            ("hint", "border-width", pixels(self.hint_border_width)),
+            ("hint", "border-radius", pixels(self.hint_radius)),
+        ]);
+        out
     }
 
     /// The theme as a style sheet: all of it, or only what it changes about `base`. Applied to that
     /// base (or, all of it, to any theme) it gives this theme again.
     pub fn to_css(&self, base: Option<&Theme>) -> String {
-        let theirs = base.map(Theme::declarations);
-        let (mut css, mut open) = (String::new(), "");
-        for (i, (selector, property, value)) in self.declarations().into_iter().enumerate() {
-            let Some(value) = value.filter(|value| theirs.as_ref().is_none_or(|theirs| theirs[i].2.as_ref() != Some(value))) else { continue };
-            if selector != open {
-                css += &format!("{}{selector} {{\n", if open.is_empty() { "" } else { "}\n\n" });
-                open = selector;
-            }
-            css += &format!("    {property}: {value};\n");
-        }
-        css + if open.is_empty() { "" } else { "}\n" }
+        let ours = self.declarations();
+        let split = ours.iter().take_while(|(selector, ..)| *selector == ":root").count();
+        let root = blocks(&ours[..split], base.map(Theme::declarations).as_deref());
+        // What the outlines take from the palette is compared with what they would take from this one.
+        let theirs = base.map(|base| {
+            let mut base = base.clone();
+            base.apply_css(&root);
+            base.declarations().split_off(split)
+        });
+        let rest = blocks(&ours[split..], theirs.as_deref());
+        if root.is_empty() || rest.is_empty() { root + &rest } else { root + "\n" + &rest }
     }
 
     /// Applies the rules of a style sheet. Unknown selectors and properties are ignored.
@@ -225,51 +290,88 @@ impl Theme {
     /// neither; switch the overlay to Direct2D to support them.
     pub fn apply_css(&mut self, css: &str) {
         static COMMENTS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("regex"));
-        for rule in COMMENTS.replace_all(css, "").split('}') {
-            let Some((selectors, declarations)) = rule.split_once('{') else { continue };
-            for selector in selectors.split(',').map(str::trim) {
-                for (property, value) in declarations.split(';').filter_map(|d| d.split_once(':')) {
-                    self.set(selector, property.trim(), value.trim());
+        let css = COMMENTS.replace_all(css, "");
+        // The palette first, wherever it is in the sheet: what the outlines take from it, their own rules override.
+        for root in [true, false] {
+            for rule in css.split('}') {
+                let Some((selectors, declarations)) = rule.split_once('{') else { continue };
+                let selectors = selectors.split(',').map(str::trim).map(|selector| OLD_SELECTORS.iter().find(|old| old.0 == selector).map_or(selector, |old| old.1));
+                for selector in selectors.filter(|&selector| (selector == ":root") == root) {
+                    for (property, value) in declarations.split(';').filter_map(|d| d.split_once(':')) {
+                        self.set(selector, property.trim(), value.trim());
+                    }
                 }
             }
         }
     }
 
+    /// `value` with the colour of the palette put in for each `var(--name)`; for one the palette
+    /// has no colour of, `var(--name, fallback)` is its fallback.
+    fn resolve(&self, value: &str) -> String {
+        static VAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"var\(\s*(--[\w-]+)\s*(?:,([^)]*))?\)").expect("regex"));
+        let mut palette = self.palette;
+        VAR.replace_all(value, |found: &regex_lite::Captures| match PALETTE.iter().find(|p| p.0 == &found[1]) {
+            Some((_, role)) => format!("#{:06x}", role(&mut palette)),
+            None => found.get(2).map_or("", |fallback| fallback.as_str()).trim().to_string(),
+        })
+        .into_owned()
+    }
+
     fn set(&mut self, selector: &str, property: &str, value: &str) {
+        let value = &self.resolve(value);
         let (color, length) = (parse_color(value), parse_length(value));
+        if let (":root", Some((_, role)), Some(color)) = (selector, PALETTE.iter().find(|p| p.0 == property), color) {
+            *role(&mut self.palette) = color;
+            // The outlines take the accent (see `apply_css`).
+            if property == "--accent" {
+                (self.focus_border, self.preview_border) = (color, color);
+            }
+        }
+        let hint: Option<&mut Option<u32>> = match (selector, property) {
+            ("hint", "background-color" | "background") => Some(&mut self.hint_background),
+            ("hint", "color") => Some(&mut self.hint_text),
+            ("hint", "border-color") => Some(&mut self.hint_border),
+            _ => None,
+        };
+        if let (Some(target), Some(color)) = (hint, color) {
+            *target = Some(color);
+        }
         let target: Option<&mut u32> = match (selector, property) {
-            ("panel-bar", "background-color" | "background" | "background-image") => Some(&mut self.bar_background),
-            ("panel-bar", "border-color") => Some(&mut self.bar_border),
-            ("panel-bar-tab", "color") => Some(&mut self.tab_text),
-            ("panel-bar-handle" | "panel-bar-button", "background-color") => Some(&mut self.active_tab_background),
-            ("panel-bar-handle" | "panel-bar-button", "color") => Some(&mut self.active_tab_text),
             ("window:focus", "border-color") => Some(&mut self.focus_border),
-            ("window.preview" | "panel.preview", "border-color") => Some(&mut self.preview_border),
+            ("window.preview", "border-color") => Some(&mut self.preview_border),
             _ => None,
         };
         if let (Some(target), Some(color)) = (target, color) {
             *target = color;
-            self.bar_backdrop &= !(selector == "panel-bar" && property.starts_with("background"));
         }
-        let target: Option<&mut i32> = match (selector, property) {
-            ("panel-bar", "border-width") => Some(&mut self.bar_border_width),
-            ("panel-bar", "border-radius") => Some(&mut self.bar_radius),
-            ("window:focus", "border-width") => Some(&mut self.focus_border_width),
-            _ => None,
-        };
-        if let (Some(target), Some(length)) = (target, length) {
-            *target = length;
-        }
-        if (selector, property) == ("window:focus", "border-radius") {
-            self.focus_radius = length.or(self.focus_radius);
-        }
+        // The first of the families listed, without its quotes.
+        let family = value.split(',').next().map(|font| font.trim().trim_matches(['"', '\'']).to_string()).filter(|font| !font.is_empty());
         match (selector, property) {
-            // The first of the families listed, without its quotes.
-            ("panel-bar", "font-family") => self.font = value.split(',').next().map(|font| font.trim().trim_matches(['"', '\'']).to_string()).filter(|font| !font.is_empty()).or(self.font.take()),
-            ("panel-bar", "font-size") => self.font_size = length.map(|size| size.max(6)).or(self.font_size),
+            ("window:focus", "border-width") => self.focus_border_width = length.unwrap_or(self.focus_border_width),
+            ("window:focus", "border-radius") => self.focus_radius = length.or(self.focus_radius),
+            ("hint", "border-width") => self.hint_border_width = length.map_or(self.hint_border_width, |length| length.min(THICKEST_HINT_BORDER)),
+            ("hint", "border-radius") => self.hint_radius = length.unwrap_or(self.hint_radius),
+            (":root", "font-family") => self.text_font = family.or(self.text_font.take()),
+            // The tab bars are gone; the font a sheet gave them is everything's, unless it names one for that.
+            ("tab-bar", "font-family") => self.text_font = self.text_font.take().or(family),
             _ => {}
         }
     }
+}
+
+/// Declarations as rules, one for each selector in turn; with `theirs` (at the same places), only
+/// those that differ from them.
+fn blocks(ours: &[(&str, &str, Option<String>)], theirs: Option<&[(&str, &str, Option<String>)]>) -> String {
+    let (mut css, mut open) = (String::new(), "");
+    for (i, (selector, property, value)) in ours.iter().enumerate() {
+        let Some(value) = value.as_ref().filter(|&value| theirs.is_none_or(|theirs| theirs[i].2.as_ref() != Some(value))) else { continue };
+        if *selector != open {
+            css += &format!("{}{selector} {{\n", if open.is_empty() { "" } else { "}\n\n" });
+            open = *selector;
+        }
+        css += &format!("    {property}: {value};\n");
+    }
+    css + if open.is_empty() { "" } else { "}\n" }
 }
 
 /// The first colour mentioned in a CSS value.
@@ -323,12 +425,20 @@ pub fn path(name: &str) -> PathBuf {
     dir().join(format!("{name}.css"))
 }
 
-/// The system look was called after one system once: a style sheet that was written for it under
-/// that name is its style sheet, and not a theme of the user's own.
+/// Looks that are built in by the names they had before, and their names now: the system look was
+/// called after one system once.
+pub const OLD_NAMES: [(&str, &str); 1] = [("Windows", "System")];
+
+/// Selectors by the names they had before, and their names now: a sheet that uses them still reads.
+const OLD_SELECTORS: [(&str, &str); 2] = [("panel-bar", "tab-bar"), ("panel.preview", "window.preview")];
+
+/// A style sheet that was written for a look under the name it had before is its style sheet, and
+/// not a theme of the user's own.
 pub fn keep_old_sheet() {
-    let (old, new) = (path("Windows"), path("System"));
-    if old.exists() && !new.exists() {
-        let _ = std::fs::rename(old, new);
+    for (old, new) in OLD_NAMES.map(|(old, new)| (path(old), path(new))) {
+        if old.exists() && !new.exists() {
+            let _ = std::fs::rename(old, new);
+        }
     }
 }
 
@@ -350,15 +460,18 @@ mod tests {
     /// colour is made one that can be read, on the dark background and on a light taskbar.
     #[test]
     fn any_style_sheet_and_any_accent_will_do() {
-        const WORDS: &[&str] = &["panel-bar", "window:focus", "panel-bar-tab", "{", "}", ":", ";", ",", "#", "fff", "1e", "rgb(", "rgba(1,2", ")", "border-radius", "border-width", "border-color", "background", "color", "-", "9999px", "0.5px", "nan", "inf", "/*", "*/", " ", "\n", "é"];
+        const WORDS: &[&str] = &["tab-bar", "window:focus", "tab", "tab:active", "hint", ":root", "--background", "--accent", "--text-muted", "var(", "--nothing", "{", "}", ":", ";", ",", "#", "fff", "1e", "rgb(", "rgba(1,2", ")", "border-radius", "border-width", "border-color", "background", "color", "font-family", "-", "9999px", "0.5px", "nan", "inf", "/*", "*/", " ", "\n", "é"];
         crate::prop::check(3000, |rng| {
             let css: String = (0..rng.below(40)).map(|_| WORDS[rng.below(WORDS.len())]).collect();
             let mut theme = Theme::new(Look::Terminal, 0x0064FF, true, true);
             theme.apply_css(&css);
-            for length in [theme.bar_border_width, theme.bar_radius, theme.focus_border_width, theme.focus_radius.unwrap_or(0)] {
+            let hint = theme.hint();
+            for length in [theme.focus_border_width, theme.focus_radius.unwrap_or(0), hint.3] {
                 assert!((0..=64).contains(&length), "{length} from {css:?}");
             }
-            for color in [theme.bar_background, theme.bar_border, theme.tab_text, theme.active_tab_background, theme.active_tab_text, theme.focus_border, theme.preview_border] {
+            assert!((0..=THICKEST_HINT_BORDER).contains(&hint.4), "{} from {css:?}", hint.4);
+            let p = theme.palette;
+            for color in [theme.focus_border, theme.preview_border, hint.0, hint.1, hint.2, p.background, p.surface, p.hover, p.border, p.text, p.muted, p.dim, p.accent] {
                 assert!(color <= 0xFFFFFF, "{color:x} from {css:?}");
             }
             let accent = rng.below(0x100_0000) as u32;
@@ -374,17 +487,20 @@ mod tests {
     fn any_theme_survives_being_written_as_a_style_sheet() {
         fn any(rng: &mut crate::prop::Rng, base: Option<&Theme>) -> Theme {
             let mut theme = Theme::new([Look::Terminal, Look::System][rng.below(2)], 0, rng.flip(), rng.flip());
-            for color in [&mut theme.bar_background, &mut theme.bar_border, &mut theme.tab_text, &mut theme.active_tab_background, &mut theme.active_tab_text, &mut theme.focus_border, &mut theme.preview_border] {
+            let p = &mut theme.palette;
+            for color in [&mut theme.focus_border, &mut theme.preview_border, &mut p.background, &mut p.surface, &mut p.hover, &mut p.border, &mut p.text, &mut p.muted, &mut p.dim, &mut p.accent] {
                 *color = rng.below(0x100_0000) as u32;
             }
-            (theme.bar_border_width, theme.bar_radius, theme.focus_border_width) = (rng.range(0, 64), rng.range(0, 64), rng.range(0, 64));
+            (theme.focus_border_width, theme.hint_radius, theme.hint_border_width) = (rng.range(0, 64), rng.range(0, 64), rng.range(0, THICKEST_HINT_BORDER));
             // What a base settles, a style sheet can change but not take back: it has no word for "none".
             let settled = |by: fn(&Theme) -> bool| base.is_some_and(by);
             theme.focus_radius = (rng.flip() || settled(|b| b.focus_radius.is_some())).then(|| rng.range(0, 64));
-            theme.font_size = (rng.flip() || settled(|b| b.font_size.is_some())).then(|| rng.range(6, 64));
-            theme.font = (rng.flip() || settled(|b| b.font.is_some())).then(|| ["Consolas", "Segoe UI Variable Text", "Comic Sans MS"][rng.below(3)].to_string());
-            // The drawing of the tabs and the backdrop belong to the look; only a colour ends the backdrop.
-            (theme.mono, theme.bar_backdrop) = base.map_or((theme.mono, theme.bar_backdrop), |b| (b.mono, b.bar_backdrop && rng.flip()));
+            theme.text_font = (rng.flip() || settled(|b| b.text_font.is_some())).then(|| ["Consolas", "Segoe UI Variable Text", "Comic Sans MS"][rng.below(3)].to_string());
+            theme.hint_background = (rng.flip() || settled(|b| b.hint_background.is_some())).then(|| rng.below(0x100_0000) as u32);
+            theme.hint_text = (rng.flip() || settled(|b| b.hint_text.is_some())).then(|| rng.below(0x100_0000) as u32);
+            theme.hint_border = (rng.flip() || settled(|b| b.hint_border.is_some())).then(|| rng.below(0x100_0000) as u32);
+            // Monospace or not belongs to the look.
+            theme.mono = base.map_or(theme.mono, |b| b.mono);
             theme
         }
         crate::prop::check(2000, |rng| {
@@ -393,12 +509,30 @@ mod tests {
             for sheet in [theme.to_css(None), theme.to_css(Some(&base))] {
                 let mut read = base.clone();
                 read.apply_css(&sheet);
-                // Behind the backdrop the colour of the bar is not seen, and so not written.
-                read.bar_background = if theme.bar_backdrop { theme.bar_background } else { read.bar_background };
                 assert_eq!(theme, read, "from {base:?} by way of\n{sheet}");
             }
             assert_eq!("", base.to_css(Some(&base)));
         });
+    }
+
+    /// Text and muted text can be read in every look that is built in, light and dark: at least 4.5 to 1
+    /// against the background and the raised surface, as WCAG measures contrast.
+    #[test]
+    fn the_built_in_looks_are_legible() {
+        let luminance = |color: u32| {
+            let linear = |channel: u32| {
+                let c = channel as f64 / 255.0;
+                if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * linear(color >> 16 & 0xFF) + 0.7152 * linear(color >> 8 & 0xFF) + 0.0722 * linear(color & 0xFF)
+        };
+        let contrast = |a: u32, b: u32| (luminance(a).max(luminance(b)) + 0.05) / (luminance(a).min(luminance(b)) + 0.05);
+        for (look, dark) in [(Look::Terminal, true), (Look::System, true), (Look::System, false)] {
+            let p = Theme::new(look, ink::ACCENT, dark, true).palette;
+            for (ink, on) in [(p.text, p.background), (p.text, p.surface), (p.muted, p.background), (p.muted, p.surface)] {
+                assert!(contrast(ink, on) >= 4.5, "{look:?} {dark}: #{ink:06x} on #{on:06x} is {:.2} to 1", contrast(ink, on));
+            }
+        }
     }
 
     #[test]
@@ -411,46 +545,92 @@ mod tests {
         let navy = ink::legible(0x000080);
         assert!(navy & 0xFF > navy >> 16 && navy >> 8 & 0xFF >= 0x60, "{navy:06X}");
         let terminal = Theme::new(Look::Terminal, ink::ACCENT, false, true);
-        assert!(terminal.mono && !terminal.bar_backdrop && terminal.bar_background == ink::BG && terminal.focus_border == ink::ACCENT);
+        assert!(terminal.mono && terminal.palette.background == ink::TERMINAL.background && terminal.focus_border == ink::ACCENT);
         let mut theme = Theme::new(Look::System, 0x0064FF, true, true);
-        assert!(theme.bar_backdrop && theme.bar_background == 0x202020);
+        let before = theme.clone();
         theme.apply_css(
             "/* the README example */
-            panel-bar {
-                border-color: white;
-                border-width: 1px;
-                border-radius: 12px;
-                filter: drop-shadow(0px 0px 8px white);
-                background-image: linear-gradient(30deg, red 0%, blue 20%, green 40%);
-            }
-            panel-bar-tab { color: #abc }
-            panel-bar-handle, panel-bar-button { background-color: rgba(1, 2, 3, 0.5); color: #11223344; }
-            window:focus, window.preview, panel.preview { border-color: rgb(255,128,0); border-width: 0.5px; }
+            window:focus, window.preview { border-color: rgb(255,128,0); border-width: 0.5px; filter: drop-shadow(0px 0px 8px white); }
+            hint { background: linear-gradient(30deg, red 0%, blue 20%, green 40%); border-radius: 12px }
             unknown-thing { color: red }",
         );
-        let expected = Theme {
-            mono: false,
-            bar_background: 0xFF0000,
-            bar_backdrop: false,
-            bar_border: 0xFFFFFF,
-            bar_border_width: 1,
-            bar_radius: 12,
-            tab_text: 0xAABBCC,
-            active_tab_background: 0x010203,
-            active_tab_text: 0x112233,
-            focus_border: 0xFF8000,
-            focus_border_width: 1,
-            focus_radius: None,
-            preview_border: 0xFF8000,
-            font: None,
-            font_size: None,
-        };
+        let expected = Theme { focus_border: 0xFF8000, focus_border_width: 1, preview_border: 0xFF8000, hint_background: Some(0xFF0000), hint_radius: 12, ..before.clone() };
         assert_eq!(expected, theme);
         // Until a style sheet says otherwise, the outline has the corners of its window.
         theme.apply_css("window:focus { border-radius: 3px }");
         assert_eq!(Some(3), theme.focus_radius);
-        // The font of the tabs: the first family named, and its size.
-        theme.apply_css("panel-bar { font-family: 'Fira Code', monospace; font-size: 14px }");
-        assert_eq!((Some("Fira Code"), Some(14)), (theme.font.as_deref(), theme.font_size));
+    }
+
+    /// The pop-up's border is a pixel thick until a sheet says otherwise, as it was before sheets could;
+    /// none at all for 0, and never thicker than `THICKEST_HINT_BORDER`.
+    #[test]
+    fn the_pop_up_border_is_one_pixel_unless_a_sheet_says_otherwise() {
+        let read = |css: &str| {
+            let mut theme = Theme::new(Look::System, 0x0064FF, true, true);
+            theme.apply_css(css);
+            theme.hint_border_width
+        };
+        assert_eq!([1, 1, 0, 3, THICKEST_HINT_BORDER], ["", "hint { border-color: #123456; border-radius: 8px }", "hint { border-width: 0 }", "hint { border-width: 3px }", "hint { border-width: 99px }"].map(read));
+        // The looks that are built in print it, as they do the outline's.
+        assert!(Theme::new(Look::Terminal, ink::ACCENT, true, false).to_css(None).contains("hint {\n    border-width: 1px;\n    border-radius: 0px;\n}"));
+    }
+
+    /// A sheet from before: what it says of tab bars and tabs, by any name they had, reads without a
+    /// word and changes nothing, and is not written back. Only the font it gave the tab bars stays,
+    /// as the font of everything, written back under `:root`; one the palette names wins.
+    #[test]
+    fn old_sheets_keep_only_the_font_of_their_tab_bars() {
+        let read = |css: &str| {
+            let mut theme = Theme::new(Look::System, 0x0064FF, true, true);
+            theme.apply_css(css);
+            theme
+        };
+        let plain = read("");
+        for old in [
+            "tab-bar { background: #102030; border-color: #405060; border-width: 2px; border-radius: 6px; font-family: 'Fira Code', monospace; font-size: 13px }
+            tab { color: #abc }
+            tab:active { background-color: #010203; color: #112233 }",
+            "panel-bar { background: #102030; border-color: #405060; border-width: 2px; border-radius: 6px; font-family: 'Fira Code'; font-size: 13px }
+            panel-bar-tab { color: #abc }
+            panel-bar-handle { background-color: #010203 }
+            panel-bar-button { color: #112233 }",
+        ] {
+            let theme = read(old);
+            assert_eq!(Theme { text_font: Some("Fira Code".into()), ..plain.clone() }, theme, "{old}");
+            assert_eq!(":root {\n    font-family: \"Fira Code\";\n}\n", theme.to_css(Some(&plain)));
+            assert!(!theme.to_css(None).contains("tab") && !theme.to_css(None).contains("panel"), "{}", theme.to_css(None));
+        }
+        assert_eq!(Some("Fira Sans"), read("tab-bar { font-family: 'Fira Code' }\n:root { font-family: 'Fira Sans' }").text_font.as_deref());
+        let both = read("panel.preview { border-color: #ff8000 }\npanel-bar { font-size: 20px; font-family: 'Fira Code' }");
+        assert_eq!((0xFF8000, Some("Fira Code")), (both.preview_border, both.text_font.as_deref()));
+    }
+
+    /// The palette is written once and everything takes it: the outlines, the pop-up and the
+    /// settings window. Whatever a sheet says of an outline or of the pop-up itself wins, wherever it says it.
+    #[test]
+    fn a_palette_is_written_once_for_everything() {
+        let mut theme = Theme::new(Look::System, 0x0078D4, true, true);
+        theme.apply_css(
+            "window:focus { border-color: var(--text-dim) }
+            hint { border-color: var(--accent); border-radius: 0px }
+            :root { --background: #1e2430; --surface: #283040; --border: #3b4252; --text: #eceff4; --text-muted: #9aa5b8; --text-dim: #6b7487; --accent: #88c0d0; font-family: 'Fira Sans' }
+            window.preview { border-color: var(--nothing, #ff0000) }",
+        );
+        let palette = Palette { background: 0x1E2430, surface: 0x283040, hover: 0x2D2D2D, border: 0x3B4252, text: 0xECEFF4, muted: 0x9AA5B8, dim: 0x6B7487, accent: 0x88C0D0 };
+        assert_eq!(palette, theme.palette);
+        // The outlines' own rules win, though the palette came after them; `var()` is the palette's colour, or the fallback.
+        assert_eq!((0x6B7487, 0xFF0000), (theme.focus_border, theme.preview_border));
+        // The pop-up, square, with its own border.
+        assert_eq!((0x1E2430, 0xECEFF4, 0x88C0D0, 0, 1), theme.hint());
+        assert_eq!(Some("Fira Sans"), theme.text_font.as_deref());
+        // The settings window shows it, its accent legible on a light background too.
+        assert_eq!(ink::legible(0x88C0D0), ink::readable(0x88C0D0, palette.background));
+        assert!(ink::readable(0x88C0D0, 0xF3F3F3) < 0x88C0D0 && ink::light(0xF3F3F3) && !ink::light(palette.background));
+        // A theme written with it starts with it, and is read back the same.
+        let sheet = theme.to_css(None);
+        assert!(sheet.starts_with(":root {\n    --background: #1e2430;\n"), "{sheet}");
+        let mut read = Theme::new(Look::Terminal, 0, true, false);
+        read.apply_css(&sheet);
+        assert_eq!(Theme { mono: true, ..theme }, read);
     }
 }

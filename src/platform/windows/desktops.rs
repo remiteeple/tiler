@@ -35,7 +35,8 @@ impl Com {
     fn create(clsid: u128, iid: u128, context: u32) -> Option<Com> {
         let mut out: Raw = null_mut();
         let hr = unsafe { CoCreateInstance(&GUID::from_u128(clsid), null_mut(), context, &GUID::from_u128(iid), &mut out) };
-        (hr >= 0 && !out.is_null()).then_some(Com(out))
+        // Lazily: a `Com` made of a null pointer would be released when it is dropped.
+        (hr >= 0 && !out.is_null()).then(|| Com(out))
     }
 
     /// IServiceProvider::QueryService
@@ -43,7 +44,7 @@ impl Com {
         let mut out: Raw = null_mut();
         let f: unsafe extern "system" fn(Raw, *const GUID, *const GUID, *mut Raw) -> i32 = unsafe { self.method(3) };
         let hr = unsafe { f(self.0, &GUID::from_u128(service), &GUID::from_u128(iid), &mut out) };
-        (hr >= 0 && !out.is_null()).then_some(Com(out))
+        (hr >= 0 && !out.is_null()).then(|| Com(out))
     }
 
     /// Calls a `HRESULT f(this, T* out)` method.
@@ -169,7 +170,7 @@ impl Internal {
                 let get_at: unsafe extern "system" fn(Raw, u32, *const GUID, *mut Raw) -> i32 = unsafe { array.method(4) };
                 let mut desktop: Raw = null_mut();
                 let hr = unsafe { get_at(array.0, i, &GUID::from_u128(self.layout.desktop_iid), &mut desktop) };
-                let desktop = (hr >= 0 && !desktop.is_null()).then_some(Com(desktop))?;
+                let desktop = (hr >= 0 && !desktop.is_null()).then(|| Com(desktop))?;
                 Some((id(desktop.get(4, ZERO)?), desktop)) // IVirtualDesktop::GetID
             })
             .collect()

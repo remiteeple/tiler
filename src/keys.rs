@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::tree::Direction;
+use crate::geom::{Point, Rect};
+use crate::tree::{Direction, WindowId};
 
 /// A virtual-key code.
 pub type Key = u32;
@@ -79,16 +80,16 @@ pub fn normalize(key: Key) -> Key {
 /// What a key can be bound to; the numbered variants are zero-based.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
-    ToggleManager,
-    RefreshWorkspace,
+    ToggleTiling,
+    RetileDesktop,
     Cancel,
     MoveFocus(Direction),
     ShowDesktop,
-    CreateHorizontalPanel,
-    CreateVerticalPanel,
-    CreateStackPanel,
-    PullWindowUp,
-    ToggleFloatingMode,
+    /// Where the next window opens: beside the focused one, or below it (see `TilingWorkspace::open_next`).
+    OpenNextBeside,
+    OpenNextBelow,
+    MoveOutOfGroup,
+    ToggleFloating,
     Move(Direction),
     Swap(Direction),
     IncreaseWidth,
@@ -107,8 +108,11 @@ pub enum Action {
     SwitchToDisplay(usize),
     MoveToPreviousDisplay,
     MoveToDisplay(usize),
-    /// The next way to split the display up into fixed places (see `segments`).
-    NextSegmentation,
+    /// The next grid to split the display up into cells (see `grid`), and after the last none.
+    NextGrid,
+    /// The focused window takes that half of its display, as one thrown at that edge does.
+    SnapLeft,
+    SnapRight,
 }
 
 /// An action with its settings.json name, a readable label and its default (activation-mode) keys.
@@ -119,17 +123,16 @@ pub struct ActionInfo {
     pub default_keys: Vec<Key>,
 }
 
-/// "MoveFocusLeft" to "Move focus left".
-fn label(name: &str) -> String {
-    let mut out = String::new();
-    for (i, c) in name.chars().enumerate() {
-        if i > 0 && (c.is_ascii_uppercase() || c.is_ascii_digit()) {
-            out.push(' ');
-        }
-        out.push(if i > 0 { c.to_ascii_lowercase() } else { c });
-    }
-    out
-}
+/// Actions by the names they had before, and their names now: bindings and `--action` still take them.
+const OLD_NAMES: [(&str, &str); 7] = [
+    ("ToggleManager", "ToggleTiling"),
+    ("RefreshWorkspace", "RetileDesktop"),
+    ("CreateHorizontalPanel", "OpenNextBeside"),
+    ("CreateVerticalPanel", "OpenNextBelow"),
+    ("PullWindowUp", "MoveOutOfGroup"),
+    ("ToggleFloatingMode", "ToggleFloating"),
+    ("NextSegmentation", "NextGrid"),
+];
 
 impl Action {
     /// Every action.
@@ -138,67 +141,89 @@ impl Action {
             use Action::*;
             use Direction::*;
             let mut out: Vec<ActionInfo> = Vec::new();
-            let mut add = |action: Action, name: &str, keys: &[&str]| {
+            let mut add = |action: Action, name: &str, label: &str, keys: &[&str]| {
                 let default_keys = keys.iter().map(|k| parse_key(k).expect("key name")).collect();
-                out.push(ActionInfo { action, name: name.to_string(), label: label(name), default_keys })
+                out.push(ActionInfo { action, name: name.to_string(), label: label.to_string(), default_keys })
             };
-            add(ToggleManager, "ToggleManager", &["F11"]);
-            add(RefreshWorkspace, "RefreshWorkspace", &["R"]);
-            add(Cancel, "Cancel", &["Escape"]);
-            let directions = [(Left, "Left"), (Up, "Up"), (Right, "Right"), (Down, "Down")];
-            for (d, n) in directions {
-                add(MoveFocus(d), &format!("MoveFocus{n}"), &[n]);
+            add(ToggleTiling, "ToggleTiling", "Pause or resume tiling", &["F11"]);
+            add(RetileDesktop, "RetileDesktop", "Tile this desktop again", &["R"]);
+            add(Cancel, "Cancel", "Cancel", &["Escape"]);
+            let directions = [(Left, "Left", "left", "to the left"), (Up, "Up", "up", "above"), (Right, "Right", "right", "to the right"), (Down, "Down", "down", "below")];
+            for (d, n, way, _) in directions {
+                add(MoveFocus(d), &format!("MoveFocus{n}"), &format!("Move focus {way}"), &[n]);
             }
-            add(ShowDesktop, "ShowDesktop", &["D"]);
-            add(CreateHorizontalPanel, "CreateHorizontalPanel", &["H"]);
-            add(CreateVerticalPanel, "CreateVerticalPanel", &["V"]);
-            add(CreateStackPanel, "CreateStackPanel", &["S"]);
-            add(PullWindowUp, "PullWindowUp", &["Enter"]);
-            add(ToggleFloatingMode, "ToggleFloatingMode", &["F"]);
-            for (d, n) in directions {
-                add(Move(d), &format!("Move{n}"), &["LeftCtrl", n]);
+            add(ShowDesktop, "ShowDesktop", "Show desktop", &["D"]);
+            add(OpenNextBeside, "OpenNextBeside", "Open next window beside", &["H"]);
+            add(OpenNextBelow, "OpenNextBelow", "Open next window below", &["V"]);
+            add(MoveOutOfGroup, "MoveOutOfGroup", "Take window out of its row or column", &["Enter"]);
+            add(ToggleFloating, "ToggleFloating", "Float or tile window", &["F"]);
+            for (d, n, way, _) in directions {
+                add(Move(d), &format!("Move{n}"), &format!("Move window {way}"), &["LeftCtrl", n]);
             }
-            for (d, n) in directions {
-                add(Swap(d), &format!("Swap{n}"), &["LeftShift", n]);
+            for (d, n, _, beside) in directions {
+                add(Swap(d), &format!("Swap{n}"), &format!("Swap with the window {beside}"), &["LeftShift", n]);
             }
-            add(IncreaseWidth, "IncreaseWidth", &["OemCloseBrackets"]);
-            add(IncreaseHeight, "IncreaseHeight", &["OemQuotes"]);
-            add(DecreaseWidth, "DecreaseWidth", &["OemOpenBrackets"]);
-            add(DecreaseHeight, "DecreaseHeight", &["OemSemicolon"]);
-            add(SwitchToPreviousDesktop, "SwitchToPreviousDesktop", &["Q"]);
-            add(SwitchToLeftDesktop, "SwitchToLeftDesktop", &["Z"]);
-            add(SwitchToRightDesktop, "SwitchToRightDesktop", &["X"]);
+            add(IncreaseWidth, "IncreaseWidth", "Make window wider", &["OemCloseBrackets"]);
+            add(IncreaseHeight, "IncreaseHeight", "Make window taller", &["OemQuotes"]);
+            add(DecreaseWidth, "DecreaseWidth", "Make window narrower", &["OemOpenBrackets"]);
+            add(DecreaseHeight, "DecreaseHeight", "Make window shorter", &["OemSemicolon"]);
+            add(SwitchToPreviousDesktop, "SwitchToPreviousDesktop", "Switch to previous desktop", &["Q"]);
+            add(SwitchToLeftDesktop, "SwitchToLeftDesktop", "Switch to desktop on the left", &["Z"]);
+            add(SwitchToRightDesktop, "SwitchToRightDesktop", "Switch to desktop on the right", &["X"]);
             for i in 0..9 {
-                add(SwitchToDesktop(i), &format!("SwitchToDesktop{}", i + 1), &[&format!("D{}", i + 1)]);
+                add(SwitchToDesktop(i), &format!("SwitchToDesktop{}", i + 1), &format!("Switch to desktop {}", i + 1), &[&format!("D{}", i + 1)]);
             }
-            add(MoveToPreviousDesktop, "MoveToPreviousDesktop", &["LeftShift", "Q"]);
-            add(MoveToLeftDesktop, "MoveToLeftDesktop", &["LeftShift", "Z"]);
-            add(MoveToRightDesktop, "MoveToRightDesktop", &["LeftShift", "X"]);
+            add(MoveToPreviousDesktop, "MoveToPreviousDesktop", "Move window to previous desktop", &["LeftShift", "Q"]);
+            add(MoveToLeftDesktop, "MoveToLeftDesktop", "Move window to desktop on the left", &["LeftShift", "Z"]);
+            add(MoveToRightDesktop, "MoveToRightDesktop", "Move window to desktop on the right", &["LeftShift", "X"]);
             for i in 0..9 {
-                add(MoveToDesktop(i), &format!("MoveToDesktop{}", i + 1), &["LeftShift", &format!("D{}", i + 1)]);
+                add(MoveToDesktop(i), &format!("MoveToDesktop{}", i + 1), &format!("Move window to desktop {}", i + 1), &["LeftShift", &format!("D{}", i + 1)]);
             }
-            add(SwitchToPreviousDisplay, "SwitchToPreviousDisplay", &["E"]);
+            add(SwitchToPreviousDisplay, "SwitchToPreviousDisplay", "Switch to previous display", &["E"]);
             for i in 0..9 {
-                add(SwitchToDisplay(i), &format!("SwitchToDisplay{}", i + 1), &[&format!("F{}", i + 1)]);
+                add(SwitchToDisplay(i), &format!("SwitchToDisplay{}", i + 1), &format!("Switch to display {}", i + 1), &[&format!("F{}", i + 1)]);
             }
-            add(MoveToPreviousDisplay, "MoveToPreviousDisplay", &["LeftShift", "E"]);
+            add(MoveToPreviousDisplay, "MoveToPreviousDisplay", "Move window to previous display", &["LeftShift", "E"]);
             for i in 0..9 {
-                add(MoveToDisplay(i), &format!("MoveToDisplay{}", i + 1), &["LeftShift", &format!("F{}", i + 1)]);
+                add(MoveToDisplay(i), &format!("MoveToDisplay{}", i + 1), &format!("Move window to display {}", i + 1), &["LeftShift", &format!("F{}", i + 1)]);
             }
-            add(NextSegmentation, "NextSegmentation", &["G"]);
+            add(NextGrid, "NextGrid", "Switch to the next grid", &["G"]);
+            add(SnapLeft, "SnapLeft", "Snap window to the left half", &["OemComma"]);
+            add(SnapRight, "SnapRight", "Snap window to the right half", &["OemPeriod"]);
             out
         });
         &ALL
     }
 
+    /// The action of this name, or of the name it had before.
     pub fn parse(name: &str) -> Option<Action> {
+        let name = OLD_NAMES.iter().find(|old| old.0.eq_ignore_ascii_case(name)).map_or(name, |old| old.1);
         Action::all().iter().find(|a| a.name.eq_ignore_ascii_case(name)).map(|a| a.action)
     }
 
     pub fn label(self) -> &'static str {
         Action::all().iter().find(|a| a.action == self).map_or("", |a| a.label.as_str())
     }
+
+    /// The section (of `SECTIONS`) the keys page lists it in; the command pop-up follows that order.
+    pub fn section(self) -> usize {
+        use Action::*;
+        match self {
+            ToggleTiling | RetileDesktop | Cancel | ShowDesktop | NextGrid => 0,
+            MoveFocus(_) => 1,
+            Move(_) | Swap(_) | ToggleFloating | SnapLeft | SnapRight => 2,
+            OpenNextBeside | OpenNextBelow | MoveOutOfGroup => 3,
+            IncreaseWidth | IncreaseHeight | DecreaseWidth | DecreaseHeight => 4,
+            SwitchToPreviousDesktop | SwitchToLeftDesktop | SwitchToRightDesktop | SwitchToDesktop(_) => 5,
+            MoveToPreviousDesktop | MoveToLeftDesktop | MoveToRightDesktop | MoveToDesktop(_) => 6,
+            SwitchToPreviousDisplay | SwitchToDisplay(_) => 7,
+            MoveToPreviousDisplay | MoveToDisplay(_) => 8,
+        }
+    }
 }
+
+/// The sections of the keybindings, in the order they are listed.
+pub const SECTIONS: [&str; 9] = ["general", "focus", "windows", "tiles", "resize", "desktops", "move to desktop", "displays", "move to display"];
 
 /// How a key is shown to the user: "Ctrl", "Left", "]".
 pub fn key_label(key: Key) -> String {
@@ -259,11 +284,50 @@ pub enum HookEvent {
     Captured(BTreeSet<Key>),
     /// Shift went down or up while `watch_shift` asked to hear of it.
     Shift(bool),
-    /// Alt + left button went down at this screen position / the button changed state again.
+    /// The left button went down at this screen position with the drag keys held / it changed state again.
     DragStart(i32, i32),
     DragEnd,
     /// Esc was pressed while that button was down: the drag is called off.
     DragCancel,
+    /// The left button went down on seams of a tiled window (see `Grip::edges_at`), at this screen
+    /// position: tiler moves them from here on. It coming up is `DragEnd`, Esc `DragCancel`.
+    SeamStart(WindowId, Point, Point),
+}
+
+/// A tiled window as the mouse hook sees it, to tell a press on a seam between tiles from any other:
+/// its tile (the visible frame), the window with its invisible resize borders, how far to either side
+/// of an edge a press takes hold of it, and which of its edges (left, top, right, bottom) are seams
+/// with another tile. The others are left to the system.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Grip {
+    pub window: WindowId,
+    pub tile: Rect,
+    pub outer: Rect,
+    pub reach: i32,
+    pub seams: [bool; 4],
+}
+
+impl Grip {
+    /// The seams a press at `pt` takes hold of, per axis -1 for the left or top one, 1 for the right
+    /// or bottom one and 0 for neither; both near a corner. Each reaches `reach` to either side of its
+    /// edge, and over the invisible border outside it.
+    pub fn edges_at(&self, pt: Point) -> Option<Point> {
+        let (t, o, r) = (self.tile, self.outer, self.reach);
+        let axis = |p: i32, (start, end): (i32, i32), (outer_start, outer_end): (i32, i32), (first, last): (bool, bool)| {
+            let (first, last) = (first && p < start + r, last && p >= end - r);
+            // (A tile narrower than both reaches: the nearer edge.)
+            let edge = if first && last { if p - start < end - p { -1 } else { 1 } } else { last as i32 - first as i32 };
+            ((start - r).min(outer_start)..(end + r).max(outer_end)).contains(&p).then_some(edge)
+        };
+        let x = axis(pt.x, (t.left, t.right), (o.left, o.right), (self.seams[0], self.seams[2]))?;
+        let y = axis(pt.y, (t.top, t.bottom), (o.top, o.bottom), (self.seams[1], self.seams[3]))?;
+        Some(Point::new(x, y)).filter(|&edges| edges != Point::default())
+    }
+}
+
+/// The seams of the window `under` the cursor that a press at `pt` takes hold of, if it is tiled.
+pub fn seam_at(grips: &[Grip], under: WindowId, pt: Point) -> Option<Point> {
+    grips.iter().find(|grip| grip.window == under)?.edges_at(pt)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -301,6 +365,12 @@ impl Hotkey {
     /// Fires when the main key is pressed and swallows it.
     pub fn direct(modifiers: Vec<Key>, key: Key, action: Action) -> Self {
         Self::new(modifiers, key, Trigger::Direct(action), false, true, false, false)
+    }
+
+    /// Fires when the main key is pressed, which goes on to the system too: swallowed, it would leave
+    /// the super key pressed and released with nothing in between, and that opens the start menu.
+    pub fn shared(modifiers: Vec<Key>, key: Key, action: Action) -> Self {
+        Self::new(modifiers, key, Trigger::Direct(action), false, false, false, false)
     }
 
     /// An activation hotkey with a key that is not a modifier: fires when that key is pressed while
@@ -366,23 +436,31 @@ struct HookState {
     command_timeout: Duration,
     /// The settings window wants the next key combination.
     capturing: bool,
-    /// Alt + drag moves windows.
-    drag_enabled: bool,
+    /// Held down, these keys let a window be dragged from anywhere in it (none: they don't).
+    drag_keys: BTreeSet<Key>,
+    /// The left button is down, and its press was tiler's: a window dragged from anywhere, or seams taken hold of.
     dragging: bool,
+    /// Tiling is on, and these are its tiles: a press on a seam between two is tiler's.
+    tiling: bool,
+    grips: Vec<Grip>,
     /// A window is being dragged, and Shift decides what a drop does: report it as it changes.
     watch_shift: bool,
     shift_down: bool,
 }
 
 impl HookState {
-    /// Returns whether to swallow the left button event.
-    fn on_left_button(&mut self, is_pressed: bool, alt_down: bool, x: i32, y: i32) -> bool {
+    /// Returns whether to swallow the left button event, which was on the top-level window `under`.
+    /// `held` tells whether a key (a modifier by its left-hand code) is down, on either side.
+    fn on_left_button(&mut self, is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> bool {
         if self.dragging {
             self.dragging = false;
             self.events.push(HookEvent::DragEnd);
-        } else if self.drag_enabled && is_pressed && alt_down {
+        } else if is_pressed && !self.drag_keys.is_empty() && self.drag_keys.iter().all(|&key| held(key)) {
             self.dragging = true;
             self.events.push(HookEvent::DragStart(x, y));
+        } else if let Some(edges) = seam_at(&self.grips, under, Point::new(x, y)).filter(|_| is_pressed) {
+            self.dragging = true;
+            self.events.push(HookEvent::SeamStart(under, edges, Point::new(x, y)));
         } else {
             return false;
         }
@@ -398,7 +476,7 @@ impl HookState {
         if self.listening_until.is_some_and(|deadline| now > deadline) {
             (self.listening_until, self.capturing) = (None, false);
         }
-        // Esc calls an Alt-drag off, and is the tiler's own while one lasts.
+        // Esc calls a drag off, and is the tiler's own while one lasts.
         let (mut handled, mut activated) = (self.dragging && key == ESCAPE && is_pressed, false);
         if handled {
             self.events.push(HookEvent::DragCancel);
@@ -453,8 +531,10 @@ impl HookState {
             last_active: None,
             command_timeout: COMMAND_TIMEOUT,
             capturing: false,
-            drag_enabled: false,
+            drag_keys: BTreeSet::new(),
             dragging: false,
+            tiling: false,
+            grips: Vec::new(),
             watch_shift: false,
             shift_down: false,
         }
@@ -468,9 +548,9 @@ fn state() -> std::sync::MutexGuard<'static, HookState> {
 }
 
 /// Replaces the registered hotkeys and options.
-pub fn configure(hotkeys: Vec<Hotkey>, command_timeout: Duration, drag_enabled: bool) {
+pub fn configure(hotkeys: Vec<Hotkey>, command_timeout: Duration, drag_keys: BTreeSet<Key>) {
     let mut state = state();
-    (state.hotkeys, state.command_timeout, state.drag_enabled) = (hotkeys, command_timeout, drag_enabled);
+    (state.hotkeys, state.command_timeout, state.drag_keys) = (hotkeys, command_timeout, drag_keys);
 }
 
 /// Swallows the next key combination and reports it as `HookEvent::Captured` (or stops waiting for it).
@@ -498,16 +578,25 @@ pub fn key_event(key: Key, is_pressed: bool) -> (bool, bool) {
     (state.on_key(key, is_pressed, Instant::now()), state.events.len() > before)
 }
 
-/// The platform's mouse hook reports the left button; `alt_down` is the drag modifier.
-/// Returns whether to swallow the event (`take_events` then has something new).
-pub fn left_button_event(is_pressed: bool, alt_down: bool, x: i32, y: i32) -> bool {
-    state().on_left_button(is_pressed, alt_down, x, y)
+/// The platform's mouse hook reports the left button; `held` tells whether a modifier (by its left-hand
+/// code) is down on either side, `under` is the top-level window at the cursor. Returns whether to
+/// swallow the event (`take_events` then has something new). A release the hook could not see is
+/// reported here too, by whoever did see it.
+pub fn left_button_event(is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> bool {
+    state().on_left_button(is_pressed, held, x, y, under)
 }
 
-/// Whether the mouse has to be watched at all: only for Alt-drag, and until one that is under way ends.
+/// Says whether tiling is on, and where its tiles are (see `Grip`).
+pub fn set_grips(tiling: bool, grips: Vec<Grip>) {
+    let mut state = state();
+    (state.tiling, state.grips) = (tiling, grips);
+}
+
+/// Whether the mouse has to be watched at all: while tiling is on, for its seams, for a drag from anywhere, and
+/// until a drag that is under way ends.
 pub fn wants_mouse() -> bool {
     let state = state();
-    state.drag_enabled || state.dragging
+    state.tiling || !state.drag_keys.is_empty() || state.dragging
 }
 
 /// Forgets keys that are no longer down. Their releases can go missing (lock screen, elevated windows),
@@ -539,9 +628,12 @@ mod tests {
 
     const V: Key = 0x56;
     const LEFT: Key = 0x25;
+    /// What the mouse hook says is held: nothing, or Alt.
+    const NONE: fn(Key) -> bool = |_| false;
+    const ALT: fn(Key) -> bool = |key| key == LALT;
 
     fn hook(hotkeys: Vec<Hotkey>) -> HookState {
-        HookState { hotkeys, drag_enabled: true, ..HookState::new() }
+        HookState { hotkeys, drag_keys: BTreeSet::from([LALT]), ..HookState::new() }
     }
 
     /// Whatever is typed, with whatever hotkeys: a key that applications saw go down is one that is
@@ -603,16 +695,74 @@ mod tests {
     #[test]
     fn alt_drag_swallows_press_and_release() {
         let mut state = hook(Vec::new());
-        assert!(!state.on_left_button(true, false, 1, 2), "plain clicks pass through");
-        assert!(state.on_left_button(true, true, 1, 2));
-        assert!(state.on_left_button(false, false, 5, 6));
-        assert!(!state.on_left_button(false, false, 5, 6));
+        assert!(!state.on_left_button(true, NONE, 1, 2, 0), "plain clicks pass through");
+        assert!(state.on_left_button(true, ALT, 1, 2, 0));
+        assert!(state.on_left_button(false, NONE, 5, 6, 0));
+        assert!(!state.on_left_button(false, NONE, 5, 6, 0));
         assert_eq!(vec![HookEvent::DragStart(1, 2), HookEvent::DragEnd], state.events);
         // Esc calls a drag off and reaches nobody else; with nothing dragged it is any key.
         assert_eq!(vec![false, false], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
-        state.on_left_button(true, true, 1, 2);
+        state.on_left_button(true, ALT, 1, 2, 0);
         assert_eq!(vec![true, true], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
         assert_eq!(Some(&HookEvent::DragCancel), state.events.last());
+        state.on_left_button(false, NONE, 1, 2, 0);
+        // Other keys: all of them, and others may be held too (Ctrl, to focus the window). None: no drag.
+        state.drag_keys = BTreeSet::from([LCTRL, LWIN]);
+        assert!(!state.on_left_button(true, |key| key == LCTRL, 1, 2, 0) && !state.dragging);
+        assert!(state.on_left_button(true, |key| [LCTRL, LWIN, LALT].contains(&key), 1, 2, 0) && state.on_left_button(false, NONE, 1, 2, 0));
+        state.drag_keys.clear();
+        assert!(!state.on_left_button(true, |_| true, 1, 2, 0));
+    }
+
+    /// A press takes hold of a seam within the reach on either side of it, and over the invisible border
+    /// of the window outside of it, which reaches across the gap between two tiles or over the tile
+    /// beside; at a corner, of both seams there; in a tile narrower than both reaches, of the nearer.
+    #[test]
+    fn a_seam_reaches_over_the_gap_and_the_invisible_border() {
+        let grip = |tile: Rect, seams: [bool; 4]| Grip { window: 1, tile, outer: Rect::new(tile.left - 7, tile.top, tile.right + 7, tile.bottom + 7), reach: 5, seams };
+        let (right, left) = ([false, false, true, false], [true, false, false, false]);
+        let x = |grip: &Grip, x: i32| grip.edges_at(Point::new(x, 300)).map(|edges| edges.x);
+        for gap in [0, 8] {
+            let (a, b) = (grip(Rect::new(0, 0, 800 - gap / 2, 1000), right), grip(Rect::new(800 + gap / 2, 0, 1600, 1000), left));
+            let (a_end, b_start) = (a.tile.right, b.tile.left);
+            assert_eq!([None, Some(1), Some(1), Some(1), None], [a_end - 6, a_end - 5, a_end + 4, a_end + 6, a_end + 7].map(|at| x(&a, at)), "gap {gap}");
+            assert_eq!([None, Some(-1), Some(-1), None], [b_start - 8, b_start - 7, b_start + 4, b_start + 5].map(|at| x(&b, at)), "gap {gap}");
+            assert_eq!([None, None], [x(&a, 2), x(&b, 1598)], "edges that are no seams, gap {gap}");
+        }
+        let corner = grip(Rect::new(0, 0, 800, 500), [false, false, true, true]);
+        assert_eq!([Some(Point::new(1, 1)), Some(Point::new(1, 0)), Some(Point::new(0, 1)), None], [(798, 503), (798, 300), (400, 497), (798, 520)].map(|(x, y)| corner.edges_at(Point::new(x, y))));
+        let narrow = grip(Rect::new(0, 0, 8, 1000), [true, false, true, false]);
+        assert_eq!([Some(-1), Some(1)], [x(&narrow, 3), x(&narrow, 5)]);
+    }
+
+    /// A press on a seam of a tiled window is tiler's, and so is the release that goes with it, Esc or
+    /// not; a press on that window anywhere else, or on another window there, is the program's.
+    #[test]
+    fn a_press_on_a_seam_is_tilers_until_the_button_comes_up() {
+        let grip = Grip { window: 7, tile: Rect::new(0, 0, 800, 600), outer: Rect::new(-7, 0, 807, 607), reach: 5, seams: [false, false, true, false] };
+        let mut state = HookState { grips: vec![grip], ..hook(Vec::new()) };
+        assert!(!state.on_left_button(true, NONE, 400, 300, 7) && !state.on_left_button(false, NONE, 400, 300, 7), "inside");
+        assert!(!state.on_left_button(true, NONE, 803, 300, 8) && !state.on_left_button(false, NONE, 803, 300, 8), "another window");
+        assert!(!state.on_left_button(true, NONE, -3, 300, 7) && !state.on_left_button(false, NONE, -3, 300, 7), "an edge that is no seam");
+        assert!(state.on_left_button(true, NONE, 803, 300, 7));
+        assert_eq!(vec![true, true], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
+        assert!(state.on_left_button(false, NONE, 900, 300, 0));
+        assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragCancel, HookEvent::DragEnd], state.events);
+    }
+
+    /// A release the hook never saw, reported by whoever did see it (the cover took it, or a frame found
+    /// another desktop has the input), ends the drag as the hook's own would: the press after it is the
+    /// program's, not the end of a drag, and the same release reported twice ends nothing more.
+    #[test]
+    fn a_release_the_hook_missed_puts_it_back_in_step() {
+        let grip = Grip { window: 7, tile: Rect::new(0, 0, 800, 600), outer: Rect::new(-7, 0, 807, 607), reach: 5, seams: [false, false, true, false] };
+        let mut state = HookState { grips: vec![grip], ..hook(Vec::new()) };
+        assert!(state.on_left_button(true, NONE, 803, 300, 7), "the seam taken hold of");
+        // As `left_button_event` reports it from outside the hook.
+        let reported = |state: &mut HookState| state.on_left_button(false, NONE, 0, 0, 0);
+        assert!(reported(&mut state) && !reported(&mut state) && !state.dragging);
+        assert!(!state.on_left_button(true, NONE, 400, 300, 7) && !state.on_left_button(false, NONE, 400, 300, 7), "the next press is the program's");
+        assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragEnd], state.events);
     }
 
     #[test]
@@ -691,7 +841,11 @@ mod tests {
         assert_eq!(format!("Ctrl + Alt + Shift + {} + Space", crate::platform::SUPER_KEY), keys_label(&BTreeSet::from([0x20, LWIN, LSHIFT, LALT, LCTRL])));
         assert_eq!("]", key_label(0xDD));
         assert_eq!(Some(Action::MoveToDesktop(8)), Action::parse("movetodesktop9"));
-        assert_eq!(70, Action::all().len());
+        assert_eq!(71, Action::all().len());
+        // The names actions had before still name them; only the new ones are listed.
+        for (old, new) in OLD_NAMES {
+            assert!(Action::parse(old).is_some() && Action::parse(old) == Action::parse(new) && Action::all().iter().all(|a| a.name != old), "{old}");
+        }
     }
 
     #[test]
@@ -729,6 +883,49 @@ mod tests {
         feed(&mut state, &[(LSHIFT, true), (LWIN, true), (LWIN, false), (LSHIFT, false)]);
         assert!(!state.on_key(V, true, Instant::now() + COMMAND_TIMEOUT + Duration::from_millis(1)));
         assert_eq!(vec![HookEvent::Activated], state.events);
+    }
+
+    /// Every command's keys as they come, pressed after the hotkey, give that command; made direct (with
+    /// Ctrl and Alt where they have no modifier), they give it without the hotkey, and the program sees
+    /// the modifiers but never the key.
+    #[test]
+    fn every_default_key_gives_its_command() {
+        use crate::settings::{can_be_direct, Keybinding, Settings};
+        // Modifiers first, then the rest; let go of the other way round.
+        let pressed = |keys: &BTreeSet<Key>| {
+            let order: Vec<Key> = keys.iter().copied().filter(|&k| is_modifier(k)).chain(keys.iter().copied().filter(|&k| !is_modifier(k))).collect();
+            order.iter().map(|&k| (k, true)).chain(order.iter().rev().map(|&k| (k, false))).collect::<Vec<_>>()
+        };
+        for (at, info) in Action::all().iter().enumerate() {
+            let usual = Settings::default();
+            let keys: BTreeSet<Key> = info.default_keys.iter().copied().collect();
+            let mut state = hook(usual.hotkeys());
+            feed(&mut state, &[(LSHIFT, true), (LWIN, true), (LWIN, false), (LSHIFT, false)]);
+            feed(&mut state, &pressed(&keys));
+            let [HookEvent::Activated, HookEvent::Command(command)] = &state.events[..] else { panic!("{}: {:?}", info.name, state.events) };
+            assert_eq!(Some(info.action), usual.command(command), "{}", info.name);
+            let direct: BTreeSet<Key> = keys.iter().copied().chain([LCTRL, LALT].into_iter().filter(|_| !keys.iter().any(|&k| is_modifier(k)))).collect();
+            let mut settings = Settings::default();
+            settings.keybindings[at].1 = Some(Keybinding { keys: direct.clone(), is_direct_mode: true });
+            assert!(can_be_direct(&direct), "{}", info.name);
+            let mut state = hook(settings.hotkeys());
+            let order = pressed(&direct);
+            let swallowed = feed(&mut state, &order);
+            assert_eq!(vec![HookEvent::Direct(info.action)], state.events, "{}", info.name);
+            assert_eq!(order.iter().map(|&(k, _)| !is_modifier(k)).collect::<Vec<_>>(), swallowed, "{}", info.name);
+        }
+    }
+
+    /// Keys are shown as the keyboard has them: "]" and "Esc", not the names settings.json uses.
+    #[test]
+    fn every_key_reads_as_on_the_keyboard() {
+        for info in Action::all() {
+            for &key in &info.default_keys {
+                let label = key_label(key);
+                assert!(!label.contains("Oem") && label.parse::<u32>().map_or(true, |n| n < 10), "{}: {label}", info.name);
+            }
+        }
+        assert_eq!(["Esc", "]", "'", ",", "Shift", "Right Alt"], [0x1B, 0xDD, 0xDE, 0xBC, LSHIFT, RALT].map(key_label));
     }
 
     #[test]

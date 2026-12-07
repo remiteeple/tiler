@@ -6,30 +6,28 @@
 //! move, nest and resize anything, and hard limits still come from the windows themselves.
 //!
 //! ```text
-//! <layout main="row|column">            the top level side by side or stacked, whatever the display
+//! <layout main="row|column">            the top level a row or a column, whatever the display
 //!   <place when="..." ACTION main="auto|60%"/>   the first that applies decides
 //!   <use layout="Name" when="..."/>     the rules of another layout
 //! </layout>
 //!
 //! when    TEST and TEST ...             VALUE is|below|above|at-least|at-most VALUE
 //! VALUE   a number, or: tiles (at the top level), windows, siblings (tiles in the focused window's
-//!         panel), rows of TILE, columns and rows (how many fit comfortably), split-count (the
+//!         row or column), rows of TILE, columns and rows (how many fit comfortably), split-count (the
 //!         setting), width, height (pixels at 100%), aspect (width : height, in percent), portrait (0, 1)
 //! TILE    focused | first | last | emptiest | emptiest-side
 //! ACTION  new="tile"                    a tile of its own at the top level
 //!         into="TILE"                   into that tile, across the top level
-//!         beside="focused"              into the panel the focused window is in
+//!         beside="focused"              into the row or column the focused window is in
 //!         split="focused|last|newest" along="longer|main|cross|other|row|column"   halves that window
 //! main    the first tile is given this share of the display: auto goes by its shape
 //! ```
 //!
-//! Two things hold whatever the rules say: free space is filled first (which is how the fixed
-//! places of `segments` come before any rule), and a window that arrives while a tab is focused
-//! becomes a tab beside it.
+//! One thing holds whatever the rules say: the empty cells of a grid (`grid`) are filled first.
 
 use std::path::PathBuf;
 
-use crate::geom::{Point, Rect};
+use crate::geom::{Point, Rect, RectF};
 use crate::tree::{Kind, NodeId, Orientation, Tree};
 
 /// The layouts that are built in: settings.json name, label in the settings window, rules.
@@ -38,8 +36,27 @@ pub const LAYOUTS: &[(&str, &str, &str)] = &[
     ("Classic", "Classic", CLASSIC),
     ("Columns", "Columns", COLUMNS),
     ("Spiral", "Spiral", SPIRAL),
-    ("MasterStack", "Main window and stack", MASTER_STACK),
+    ("MainAndColumn", "Main window and column", MAIN_AND_COLUMN),
 ];
+
+/// Layouts that are built in by the names they had before, and their names now: settings, `<use>`
+/// and the files of the user's own rules for them still go by the old ones.
+const OLD_NAMES: [(&str, &str); 1] = [("MasterStack", "MainAndColumn")];
+
+/// The name a layout has now, for one it had before.
+pub fn current_name(name: &str) -> &str {
+    OLD_NAMES.iter().find(|old| old.0.eq_ignore_ascii_case(name)).map_or(name, |old| old.1)
+}
+
+/// What the user made of a layout that is built in, saved under the name it had before, is what
+/// they made of it under the name it has now.
+pub fn keep_old_files() {
+    for (old, new) in OLD_NAMES.map(|(old, new)| (path(old), path(new))) {
+        if old.exists() && !new.exists() {
+            let _ = std::fs::rename(old, new);
+        }
+    }
+}
 
 const AUTO: &str = r#"<layout>
   <!-- Automatic: goes by the shape of the display. -->
@@ -49,15 +66,15 @@ const AUTO: &str = r#"<layout>
   <place when="aspect at-least 200 and rows of emptiest-side below rows" into="emptiest-side"/>
   <place when="aspect at-least 200" new="tile"/>
 
-  <!-- Upright, or simply large: columns. Any other display: a main window and a stack. -->
+  <!-- Upright, or simply large: columns. Any other display: a main window and a column. -->
   <use layout="Columns" when="portrait is 1"/>
   <use layout="Columns" when="width at-least 2400"/>
-  <use layout="MasterStack"/>
+  <use layout="MainAndColumn"/>
 </layout>
 "#;
 
 const CLASSIC: &str = r#"<layout>
-  <!-- Classic: beside the focused window. A panel that holds split-count windows splits one instead. -->
+  <!-- Classic: beside the focused window. A row or column that holds split-count windows splits one instead. -->
   <place when="siblings below split-count" beside="focused"/>
   <place split="focused" along="other"/>
   <place split="last" along="other"/>
@@ -82,8 +99,8 @@ const SPIRAL: &str = r#"<layout>
 </layout>
 "#;
 
-const MASTER_STACK: &str = r#"<layout>
-  <!-- Main window and stack: one large window, the others stacked beside it. -->
+const MAIN_AND_COLUMN: &str = r#"<layout>
+  <!-- Main window and column: one large window, the others in a column beside it. -->
   <place when="tiles below 2" new="tile" main="auto"/>
   <place into="last"/>
 </layout>
@@ -123,18 +140,6 @@ pub fn load(name: &str) -> (Rules, Option<String>) {
         Err(problem) => (Rules::built_in(built_in(name).map_or(LAYOUTS[0].0, |_| name)), Some(format!("layout {name}: {problem}"))),
     }
 }
-
-/// How a window joins a tiled window of the same program, where that is wanted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Grouping {
-    /// Next to it, in one panel: both stay visible.
-    Panel,
-    /// Behind it, as a tab of the same tile.
-    Stack,
-}
-
-/// Every grouping with its settings.json name and its label in the settings window.
-pub const GROUPINGS: &[(Grouping, &str, &str)] = &[(Grouping::Panel, "Panel", "Side by side"), (Grouping::Stack, "Stack", "As tabs")];
 
 /// Where on a display a window is snapped to by dropping it at a screen edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -204,9 +209,9 @@ const ULTRAWIDE: f64 = 2.0;
 /// What the shape of a display suggests: the numbers the rules of a layout go by.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Hints {
-    /// Of the top-level panel: side by side on landscape displays, stacked on portrait ones.
+    /// Of the top level: a row on landscape displays, a column on portrait ones.
     pub orientation: Orientation,
-    /// Tiles that fit comfortably along the top-level panel (`columns` in a rule).
+    /// Tiles that fit comfortably along the top level (`columns` in a rule).
     pub max_main: usize,
     /// And across it, e.g. rows within a column (`rows`).
     pub max_cross: usize,
@@ -242,11 +247,11 @@ impl Hints {
 /// Where a new window should go.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Placement {
-    /// At the end of this panel.
+    /// At the end of this group.
     Into(NodeId),
-    /// Wrap this window in a new split panel of the given orientation and add the new one to it.
+    /// Wrap this window in a new row or column, as the orientation says, and add the new one to it.
     Split(NodeId, Orientation),
-    /// Take the place of this free slot.
+    /// Take the place of this empty cell.
     Fill(NodeId),
 }
 
@@ -472,6 +477,7 @@ impl Rules {
                     ("place", "split", "last") => Action::Split(Window::Last, Along::Longer),
                     ("place", "split", "newest") => Action::Split(Window::Newest, Along::Longer),
                     ("use", "layout", other) if depth < 8 => {
+                        let other = current_name(other);
                         let text = layout(other).ok_or(at(format!("there is no layout \"{other}\"")))?;
                         Action::Use(Rules::read(&text, layout, depth + 1).map_err(|problem| at(format!("in {other}: {problem}")))?)
                     }
@@ -512,7 +518,7 @@ impl Rules {
                 Action::Use(other) => return other.choose(scene),
                 Action::NewTile => Placement::Into(tree.root),
                 Action::Beside => Placement::Into(scene.anchor.and_then(|anchor| tree.parent(anchor)).unwrap_or(tree.root)),
-                // Across the top level: a lone window becomes a panel, a panel grows.
+                // Across the top level: a lone window is split in two, a row or column grows.
                 Action::Into(tile) => {
                     let tile = scene.tile(*tile)?;
                     if tree.is_window(tile) { Placement::Split(tile, cross(hints.orientation)) } else { Placement::Into(tile) }
@@ -529,14 +535,14 @@ impl Rules {
                         Along::Cross => cross(hints.orientation),
                         Along::Row => Orientation::Horizontal,
                         Along::Column => Orientation::Vertical,
-                        // Not the way the panel it is in runs, which has to be a panel that runs some way.
+                        // Not the way the row or column it is in runs.
                         Along::Other => match parent.map(|parent| &tree.node(parent).kind) {
                             Some(Kind::Split { orientation, .. }) => cross(*orientation),
                             _ => return None,
                         },
                     };
                     match parent {
-                        // Alone in a panel that runs that way already: the two share it.
+                        // Alone in a row or column that runs that way already: the two share it.
                         Some(parent) if tree.can_resize_in(parent, wanted) && tiles(tree, parent).len() == 1 => Placement::Into(parent),
                         _ => Placement::Split(window, wanted),
                     }
@@ -587,7 +593,7 @@ impl Scene<'_> {
             Value::Number(number) => number,
             Value::Tiles => self.top.len() as i64,
             Value::Windows => self.tree.windows(self.tree.root).len() as i64,
-            Value::Siblings => self.anchor.and_then(|anchor| self.tree.parent(anchor)).map_or(self.top.len(), |panel| tiles(self.tree, panel).len()) as i64,
+            Value::Siblings => self.anchor.and_then(|anchor| self.tree.parent(anchor)).map_or(self.top.len(), |group| tiles(self.tree, group).len()) as i64,
             Value::RowsOf(tile) => self.rows(self.tile(tile)?) as i64,
             Value::Columns => self.hints.max_main as i64,
             Value::Rows => self.hints.max_cross as i64,
@@ -600,9 +606,9 @@ impl Scene<'_> {
     }
 }
 
-/// The children of a panel that are not placeholders.
-fn tiles(tree: &Tree, panel: NodeId) -> Vec<NodeId> {
-    tree.children(panel).iter().copied().filter(|&c| !tree.is_placeholder(c)).collect()
+/// The children of a group that are not empty cells.
+fn tiles(tree: &Tree, group: NodeId) -> Vec<NodeId> {
+    tree.children(group).iter().copied().filter(|&c| !tree.is_empty_cell(c)).collect()
 }
 
 fn cross(orientation: Orientation) -> Orientation {
@@ -618,26 +624,22 @@ pub fn place(tree: &Tree, focused: Option<NodeId>, hints: &Hints, rules: &Rules,
     let anchor = focused.filter(|&f| tree.contains(f) && tree.is_window(f) && tree.is_attached(f));
     let anchor_parent = anchor.and_then(|a| tree.parent(a));
     let root = tree.root;
-    // Free space comes first, whatever the rules: the slot the focused panel keeps, else the largest
-    // one anywhere. That is what fills the other half after a snap. Of those that are as good as
-    // equal (the segments of a display), the one nearest the middle, and of those the first.
-    let slot_in = |panel: NodeId| tree.children(panel).iter().copied().find(|&c| tree.is_placeholder(c));
-    let area = |slot: &NodeId| tree.computed_rect(*slot).width() as i64 * tree.computed_rect(*slot).height() as i64;
+    // The empty cells of a grid come first, whatever the rules: one in the focused window's column,
+    // else the largest anywhere, by the grid's proportions (an empty cell takes no room on screen).
+    // Of those that are as good as equal, the one nearest the middle, and of those the first.
+    let cell_in = |group: NodeId| tree.children(group).iter().copied().find(|&c| tree.is_empty_cell(c));
+    let area = |cell: &NodeId| tree.share_rect(*cell).width() * tree.share_rect(*cell).height();
     let largest = || {
-        let (free, middle): (Vec<NodeId>, Point) = (tree.nodes(root).into_iter().filter(|&n| tree.is_placeholder(n)).collect(), tree.work_area.center());
-        let most = free.iter().map(area).max()?;
-        let off = |slot: &&NodeId| {
-            let at = tree.computed_rect(**slot).center();
-            ((at.x - middle.x).abs() + (at.y - middle.y).abs()) / 16
+        let (empty, middle): (Vec<NodeId>, RectF) = (tree.nodes(root).into_iter().filter(|&n| tree.is_empty_cell(n)).collect(), tree.work_area.into());
+        let most = empty.iter().map(area).reduce(f64::max)?;
+        let off = |cell: &&NodeId| {
+            let at = tree.share_rect(**cell);
+            (((at.left + at.right - middle.left - middle.right).abs() + (at.top + at.bottom - middle.top - middle.bottom).abs()) / 32.0) as i64
         };
-        free.iter().filter(|slot| area(slot) * 20 >= most * 19).min_by_key(off).copied()
+        empty.iter().filter(|cell| area(cell) * 20.0 >= most * 19.0).min_by_key(off).copied()
     };
-    if let Some(slot) = anchor_parent.filter(|&p| p != root).and_then(slot_in).or_else(largest) {
-        return (Placement::Fill(slot), None);
-    }
-    // And what the user set up explicitly: a focused stack takes the window as a tab.
-    if let Some(parent) = anchor_parent.filter(|&p| tree.is_stack(p)) {
-        return (Placement::Into(parent), None);
+    if let Some(cell) = anchor_parent.filter(|&p| p != root).and_then(cell_in).or_else(largest) {
+        return (Placement::Fill(cell), None);
     }
     let scene = Scene { tree, anchor, top: tiles(tree, root), hints, split_count };
     rules.choose(&scene).unwrap_or((Placement::Into(root), None))
@@ -688,7 +690,7 @@ mod tests {
     }
 
     /// Whatever the display and the layout, however many windows are open: left to itself, a layout
-    /// that is built in fills the display. Free space is only ever the user's doing.
+    /// that is built in fills the display.
     #[test]
     fn every_layout_fills_the_display() {
         crate::prop::check(300, |rng| {
@@ -730,7 +732,7 @@ mod tests {
         assert!(Rules::parse("<layout><use layout=\"Loop\"/></layout>", &itself).unwrap_err().contains("without end"));
     }
 
-    /// One of the user's own: the top level stacked whatever the display, a main window with 70%
+    /// One of the user's own: the top level a column whatever the display, a main window with 70%
     /// of the height above, the others side by side below it.
     #[test]
     fn a_layout_of_the_users_own_is_followed() {
@@ -749,16 +751,16 @@ mod tests {
         assert_eq!((4, 3, 0.5), (ultrawide.max_main, ultrawide.max_cross, ultrawide.master_ratio));
         let portrait = hints(1080, 1920, 1.0);
         assert_eq!((Orientation::Vertical, 4, 1), (portrait.orientation, portrait.max_main, portrait.max_cross));
-        // A 4K panel at 150% is a 2560x1440 desktop: three columns, and sizes scale with the DPI.
+        // A 4K display at 150% is a 2560x1440 desktop: three columns, and sizes scale with the DPI.
         let scaled = hints(3840, 2160, 1.5);
         assert_eq!((3, 3, Point::new(720, 450), Point::new(2560, 1440)), (scaled.max_main, scaled.max_cross, scaled.min_tile, scaled.size));
     }
 
-    /// Automatic goes by the display: a main window and a stack on an ordinary one, columns on one
+    /// Automatic goes by the display: a main window and a column on an ordinary one, columns on one
     /// that is large or upright.
     #[test]
     fn automatic_goes_by_the_shape_of_the_display() {
-        assert_eq!(tile("MasterStack", 1920, 1080, 4), tile("Auto", 1920, 1080, 4));
+        assert_eq!(tile("MainAndColumn", 1920, 1080, 4), tile("Auto", 1920, 1080, 4));
         assert_eq!(tile("Columns", 2560, 1440, 5), tile("Auto", 2560, 1440, 5));
         assert_eq!(tile("Columns", 1080, 1920, 3), tile("Auto", 1080, 1920, 3));
         assert_ne!(tile("Columns", 1920, 1080, 4), tile("Auto", 1920, 1080, 4));
@@ -816,15 +818,23 @@ mod tests {
     }
 
     #[test]
-    fn master_stack_gives_the_first_window_the_larger_share() {
-        let tiles = tile("MasterStack", 1600, 1200, 3);
+    fn main_and_column_gives_the_first_window_the_larger_share() {
+        let tiles = tile("MainAndColumn", 1600, 1200, 3);
         assert_eq!(Rect::new(0, 0, 960, 1200), tiles[0]); // 60% on 4:3
         assert_eq!(Rect::new(960, 0, 1600, 600), tiles[1]);
         assert_eq!(Rect::new(960, 600, 1600, 1200), tiles[2]);
     }
 
+    /// A layout of the user's own written before the one it uses was renamed still uses it.
     #[test]
-    fn columns_fill_the_width_before_stacking() {
+    fn a_layout_that_uses_an_old_name_still_works() {
+        let old = Rules::parse("<layout>\n  <use layout=\"MasterStack\"/>\n</layout>\n", &|name| built_in(name).map(String::from)).unwrap();
+        assert_eq!(tile("MainAndColumn", 1600, 1200, 3), tile_by(old, 1600, 1200, 3));
+        assert_eq!(("MainAndColumn", "Spiral"), (current_name("masterstack"), current_name("Spiral")));
+    }
+
+    #[test]
+    fn columns_fill_the_width_before_rows() {
         let tiles = tile("Columns", 2400, 1000, 4);
         // Three 800px columns; the fourth window joins the focused (third) column.
         assert_eq!(vec![Rect::new(0, 0, 800, 1000), Rect::new(800, 0, 1600, 1000), Rect::new(1600, 0, 2400, 500), Rect::new(1600, 500, 2400, 1000)], tiles);
