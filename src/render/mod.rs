@@ -5,6 +5,8 @@
 
 pub mod overlay;
 pub mod settings;
+#[cfg(test)]
+mod media;
 
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 

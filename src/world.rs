@@ -236,7 +236,7 @@ impl World {
         }
     }
 
-    /// The user (or Alt-drag) grabbed a window.
+    /// The user grabbed a window (by its title bar, or anywhere with the drag keys held).
     pub fn begin_move_size(&mut self, hwnd: WindowId) {
         self.animations.remove(&hwnd);
         self.events.push_back(Event::MoveSizeStart(hwnd));

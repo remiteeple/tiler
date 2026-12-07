@@ -142,23 +142,35 @@ pub fn paint_icon(frame: &Frame, scale: f64) -> Option<Canvas> {
 /// tiles, and the gaps are a T. The tiles are rounded where they meet the gaps too, as windows are:
 /// by two thirds of what the square itself is, which still shows at the size of the notification area.
 pub fn logo(size: i32, color: u32) -> Option<Canvas> {
-    let (mut canvas, mut square) = (Canvas::new(size, size)?, Canvas::new(size, size)?);
+    let mut canvas = Canvas::new(size, size)?;
+    for tile in logo_tiles(size, color) {
+        canvas.pixmap_mut().draw_pixmap(0, 0, tile.pixmap().as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    }
+    Some(canvas)
+}
+
+/// The three tiles of the logo, the one along the top first, each alone on a canvas the size of the
+/// whole: the home page of the settings window puts them together.
+pub fn logo_tiles(size: i32, color: u32) -> Vec<Canvas> {
     let units = |count: i32| count * size / 16;
     // At any size the two gaps are as wide as each other, and the one down the middle is in the middle.
     let gap = ((size / 8) & !1).max(2);
     let (top, left) = (units(5), (size - gap) / 2);
-    for (left, top, right, bottom) in [(0, 0, size, top), (0, top + gap, left, size), (left + gap, top + gap, size, size)] {
-        canvas.rounded(Rect::new(left, top, right, bottom), units(2), 0, 0, OPAQUE | color);
-    }
     // Outside, the three have the corners of the square they make up: a pixel is as solid as the lesser of the two.
+    let Some(mut square) = Canvas::new(size, size) else { return Vec::new() };
     square.rounded(Rect::new(0, 0, size, size), units(3), 0, 0, OPAQUE | color);
     let (red, green, blue) = ((color >> 16 & 0xFF) as u16, (color >> 8 & 0xFF) as u16, (color & 0xFF) as u16);
-    for (pixel, outer) in canvas.pixmap_mut().data_mut().as_chunks_mut::<4>().0.iter_mut().zip(square.pixmap().data().as_chunks::<4>().0) {
-        let alpha = pixel[3].min(outer[3]) as u16;
-        let part = |channel: u16| ((channel * alpha + 127) / 255) as u8;
-        *pixel = [part(red), part(green), part(blue), alpha as u8];
-    }
-    Some(canvas)
+    let tile = |r: Rect| {
+        let mut canvas = Canvas::new(size, size)?;
+        canvas.rounded(r, units(2), 0, 0, OPAQUE | color);
+        for (pixel, outer) in canvas.pixmap_mut().data_mut().as_chunks_mut::<4>().0.iter_mut().zip(square.pixmap().data().as_chunks::<4>().0) {
+            let alpha = pixel[3].min(outer[3]) as u16;
+            let part = |channel: u16| ((channel * alpha + 127) / 255) as u8;
+            *pixel = [part(red), part(green), part(blue), alpha as u8];
+        }
+        Some(canvas)
+    };
+    [Rect::new(0, 0, size, top), Rect::new(0, top + gap, left, size), Rect::new(left + gap, top + gap, size, size)].into_iter().filter_map(tile).collect()
 }
 
 #[cfg(test)]

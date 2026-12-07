@@ -5,6 +5,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::*;
@@ -13,6 +14,7 @@ use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
 use windows_sys::Win32::UI::Controls::{SetWindowTheme, EM_SETCUEBANNER};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::Shell::IsUserAnAdmin;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::overlay::{colorref, show};
@@ -25,9 +27,9 @@ use crate::grid::{Cell, Grid, Wide, MOST_COLUMNS, MOST_ROWS};
 use crate::keys::{self, Action, Key};
 use crate::layout::{self, LAYOUTS};
 use crate::platform::Display;
-use crate::render::settings::{paint, Button, Field, Grab, Hit, Row, Screen, Subject, Value, View, EDITOR_BOTTOM, EDITOR_TOP, EDIT_TOPS, EXCLUSIONS, EXPERIMENTS, GRID, HEIGHT, KEYS, LAYOUTS_PAGE, LEFT, NAV_TOP, PAGES, RIGHT, SHARING, THEME, WIDTH};
+use crate::render::settings::{add_beside, nav_y, paint, NO_GRID_HERE, Button, Field, Grab, Hit, Row, Screen, Subject, Thumb, Tool, Value, View, ABOUT, TOOLS, BOX_LEFT, BOX_RIGHT, EDITOR_BOTTOM, EDITOR_TOP, EDIT_TOPS, EXPERIMENTS, GRID, HEIGHT, HOME, KEYS, LAYOUTS_PAGE, LEFT, PAGES, RIGHT, ROW, RULES, SHARING, THEME, WIDTH};
 use crate::render::Canvas;
-use crate::settings::{self, Keybinding, Settings, COLORS, FLAGS, NUMBERS};
+use crate::settings::{self, Does, Keybinding, Matcher, Matchers, Rule, Settings, COLORS, DOES, FLAGS, NUMBERS};
 use crate::theme::ink::{bg, muted, rule, surface, text};
 use crate::theme::{self, Theme, CORNERS, LOOKS};
 use crate::ui::{ConfigOutcome, MenuItem, UiEvent};
@@ -39,14 +41,15 @@ pub(super) const EV_PRIMARY: usize = 2;
 pub(super) const EV_BACK: usize = 3;
 pub(super) const EV_ON: usize = 4;
 pub(super) const EV_CLEAR: usize = 5;
+/// The tag of a row: a keybinding's "direct", a rule's on or off.
 pub(super) const EV_DIRECT: usize = 6;
 pub(super) const EV_RESET: usize = 7;
 pub(super) const EV_CLOSE: usize = 8;
 pub(super) const EV_SEARCH: usize = 9;
-pub(super) const EV_LISTS: usize = 10;
-/// The eyedropper of an ignore list (0: processes, 1: window classes) was clicked / came back.
-pub(super) const EV_PICK: usize = 11;
-const EV_PICKED: usize = 12;
+/// What is typed in a text box of the rule that is open changed (0), or the box was left (1).
+pub(super) const EV_TYPED: usize = 10;
+/// The eyedropper came back, with a window or without.
+const EV_PICKED: usize = 11;
 /// A button of the editor: 0 leaves it, 1 puts back what was there, 2 takes what was typed.
 pub(super) const EV_EDIT: usize = 13;
 /// The path below the editor: show the file.
@@ -55,28 +58,33 @@ const EV_FILE: usize = 14;
 const EV_LOOK: usize = 15;
 /// The picture of the grid was used: a cell was chosen in it, or the grid was given another shape there.
 pub(super) const EV_GRID: usize = 16;
-/// A button of the grid page (see `TOOLS`), or the same from its menu or with a key.
+/// A tool of the grid page (see `TOOLS`), from a control, its menu or a key.
 pub(super) const EV_TOOL: usize = 17;
 /// A display was clicked on the grid page: which, counted from 0.
 pub(super) const EV_DISPLAY: usize = 18;
 /// The menu of the grid page was asked for: the grid's, and the chosen cell's too (1); at the mouse, or (2) where the keyboard is.
 pub(super) const EV_MENU: usize = 19;
-/// Ctrl+Z (0) and Ctrl+Y (1) on the grid page.
+/// Ctrl+Z (0) and Ctrl+Y (1) on the grid page; on the rules page, Ctrl+Z brings back the rule removed last.
 pub(super) const EV_UNDO: usize = 20;
+/// A rule moves up or down the list: its row, times two, and one more for down.
+pub(super) const EV_ORDER: usize = 21;
+/// A grid of the grid page's gallery was clicked: its number on the list (0 for none).
+pub(super) const EV_CHOOSE: usize = 22;
 
 const ID_SEARCH: usize = 1;
-const ID_PROCESSES: usize = 2;
-const ID_CLASSES: usize = 3;
+/// The app and the window class of the rule that is open.
+const ID_APP: usize = 2;
+const ID_CLASS: usize = 3;
 const ID_SOURCE: usize = 4;
 /// Never shown: text goes to the clipboard and comes from it by way of this one.
 const ID_CODE: usize = 5;
 
 pub(super) const CLASS_NAME: &str = "TilerSettings";
 /// What is on each page: headings ("# ...") and under them the settings, by JSON name where there is one.
-const GENERAL: &[&str] = &["# startup", "Autostart", "ShowStartupWindow", "NotifyVirtualDesktopServiceIncompatibility", "# commands", "ShowCommandPrompt", "ShowContextHints", "SoundOnFailure", "# mouse", "ModifierMoveWindow", "ModifierMoveWindowAutoFocus"];
+const GENERAL: &[&str] = &["# startup", "Autostart", "ShowStartupWindow", "NotifyVirtualDesktopServiceIncompatibility", "# commands", "ShowCommandPrompt", "ShowContextHints", "SoundOnFailure", "# mouse", "ModifierMoveWindowAutoFocus"];
 /// The grid page starts with these; the rows of the chosen display's grid follow.
 const GRID_SETTINGS: &[&str] = &["MultiMonitorSupport"];
-const LAYOUT: &[&str] = &["# new windows", "Policy", "Rules", "LayoutFile", "NewLayout", "ResetLayout", "AutoSplitCount", "AutoFloatNewWindows", "FloatGames", "GroupSimilarWindows", "# tiles", "WindowPadding", "# dragging", "DelayReposition", "ShowAffectedWindows", "ShowTiles"];
+const LAYOUT: &[&str] = &["# new windows", "Policy", "LayoutText", "LayoutFile", "NewLayout", "ResetLayout", "AutoSplitCount", "AutoFloatNewWindows", "FloatGames", "GroupSimilarWindows", "# tiles", "WindowPadding", "# dragging", "DelayReposition", "ShowAffectedWindows", "ShowTiles"];
 /// The theme and what it is made of are here too: one page for how things look.
 const APPEARANCE: &[&str] = &[
     "# theme", "Theme", "ThemeText", "ThemeFile", "NewTheme", "ResetTheme",
@@ -90,33 +98,24 @@ fn usual_grid() -> Grid {
     Grid::regular(3, 1, Wide::None, 50)
 }
 
-/// What the buttons of the grid page do, in the order they are shown (the chosen cell's three, then
-/// the grid's), and what its menu offers: each done one way, whichever way in it is asked for.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Tool {
-    /// The cell split side by side, or one above the other: as it is seen, whichever way the display stands.
-    SplitAcross,
-    SplitDown,
-    DeleteCell,
-    NewGrid,
-    EvenOut,
-    DeleteGrid,
-}
-const TOOLS: [Tool; 6] = [Tool::SplitAcross, Tool::SplitDown, Tool::DeleteCell, Tool::NewGrid, Tool::EvenOut, Tool::DeleteGrid];
-
-/// What the buttons say, and what the foot of the window says of them. Where its column has other cells,
-/// a cell is split only along it: the other way, a column is added instead.
-const SPLIT_ACROSS: (&str, &str) = ("split left / right", "Splits this cell in two, side by side. The new cell goes on the right.");
-const SPLIT_DOWN: (&str, &str) = ("split top / bottom", "Splits this cell in two, one above the other. The new cell goes below.");
-const ADD_COLUMN: (&str, &str) = ("add a column", "Its column has other cells, so this adds a new column to the right of this one.");
-const ADD_ROW: (&str, &str) = ("add a row", "Its row has other cells, so this adds a new row below this one.");
-const DELETE_CELL: (&str, &str) = ("delete cell", "Deletes this cell. The one next to it takes its room.");
+/// What the tools of the grid page are called in its menu, and what the foot of the window says they
+/// do. A cell is added on a side as the display is seen: across its columns (one above the other on an
+/// upright display, where the page calls them rows) that is a whole column beside the cell's own.
+const ADD_COLUMN: [(&str, &str); 2] = [("add a column to the left", "Adds a column to the left of this cell's column. Ctrl+Left does it too."), ("add a column to the right", "Adds a column to the right of this cell's column. Ctrl+Right does it too.")];
+const ADD_ROW: [(&str, &str); 2] = [("add a row above", "Adds a row above this cell's row. Ctrl+Up does it too."), ("add a row below", "Adds a row below this cell's row. Ctrl+Down does it too.")];
+const ADD_CELL: [(&str, &str); 4] = [
+    ("add a cell above", "Adds a cell above this one, in its column. Ctrl+Up does it too."),
+    ("add a cell below", "Adds a cell below this one, in its column. Ctrl+Down does it too."),
+    ("add a cell to the left", "Adds a cell to the left of this one, in its row. Ctrl+Left does it too."),
+    ("add a cell to the right", "Adds a cell to the right of this one, in its row. Ctrl+Right does it too."),
+];
+const DELETE_CELL: (&str, &str) = ("delete cell", "Deletes this cell. The one next to it takes its room. Del does it too.");
 const NEW_GRID: (&str, &str) = ("new grid", "Copies this grid to a new one that only this display uses.");
 const FIRST_GRID: [(&str, &str); 2] = [("new grid", "Adds a grid of three columns that only this display uses."), ("new grid", "Adds a grid of three rows that only this display uses.")];
 const EVEN_OUT: (&str, &str) = ("even out", "Makes the cells the same size, as far as the way they're split up allows.");
 const DELETE_GRID: (&str, &str) = ("delete grid", "Takes this grid off the list. Displays that used it have no grid then.");
 /// Why a button cannot be used, said in place of what it does; and what was done.
-const NO_GRID: &str = "There's no grid on this display. Choose one below, or click new grid.";
+const NO_GRID: &str = "There's no grid on this display. Choose one of the grids, or click new grid.";
 const NO_CELL: &str = "Click a cell in the picture first.";
 const LAST_CELL: &str = "A grid keeps its last cell. To have no grid here, delete the grid instead.";
 const TOO_SMALL: &str = "This is too small to split any further.";
@@ -143,7 +142,7 @@ fn accent(settings: &Settings) -> usize {
     if settings.override_accent_color { 2 } else { settings.system_accent_color as usize }
 }
 /// The keys page starts with these; the keybindings follow, by `SECTIONS`.
-const ACTIVATION: &[&str] = &["# activation", "Activation", "ActivateOnCapsLock"];
+const ACTIVATION: &[&str] = &["# activation", "Activation", "ActivateOnCapsLock", "# mouse", "DragModifier"];
 /// What is still being tried out, and may change or go, by the system it belongs to. (Headings are
 /// lower case, where "windows" alone would read as the windows tiler tiles.)
 const EXPERIMENTAL: &[&str] = &["# microsoft windows", "NativeSnap"];
@@ -151,13 +150,17 @@ const EXPERIMENTAL: &[&str] = &["# microsoft windows", "NativeSnap"];
 type Allowed = fn(&Settings) -> bool;
 
 /// Settings that only matter while another allows it. They are listed under that one, indented, and
-/// greyed out while it rules them out; the gap between windows is greyed out by one on another page.
+/// greyed out while it rules them out; those of `ELSEWHERE` are greyed out by one on another page.
 const DEPENDS: &[(&str, Allowed)] = &[
     ("WindowPadding", |s| !s.native_snap),
-    ("ModifierMoveWindowAutoFocus", |s| s.modifier_move_window),
+    ("ModifierMoveWindowAutoFocus", |s| !s.drag_modifier.is_empty()),
     ("AutoSplitCount", |s| s.layout == "Classic" || layout::built_in(&s.layout).is_none()),
     ("CustomAccentColor", |s| s.override_accent_color),
 ];
+
+/// What hangs on a setting of another page, and so is not indented: the gap between windows on the snapped
+/// look (experimental), focusing a window dragged from anywhere on the keys for that (keys).
+const ELSEWHERE: [&str; 2] = ["WindowPadding", "ModifierMoveWindowAutoFocus"];
 
 type Shade = fn(&mut Theme) -> &mut u32;
 type Length = fn(&mut Theme) -> &mut i32;
@@ -190,8 +193,8 @@ const HELP: &[(&str, &str)] = &[
     ("ActivateOnCapsLock", "Tapping Caps Lock also starts a command."),
     ("Autostart", "Start tiler automatically when you sign in."),
     ("MultiMonitorSupport", "Turn this off to tile only your main display."),
-    ("ModifierMoveWindow", "Hold Alt and drag anywhere in a window to move it."),
-    ("ModifierMoveWindowAutoFocus", "Also focus the window when you move it this way."),
+    ("DragModifier", "Hold these keys and drag anywhere in a window to move it. Del turns it off."),
+    ("ModifierMoveWindowAutoFocus", "Also focus a window you drag from anywhere. Set the keys for that on the keys page."),
     ("ShowCommandPrompt", "After you press the hotkey, a pop-up asks you to press a command key."),
     ("ShowContextHints", "After you press the hotkey, a pop-up lists the commands you can use."),
     ("ShowStartupWindow", "Shows a reminder of the hotkey each time tiler starts."),
@@ -208,12 +211,13 @@ const HELP: &[(&str, &str)] = &[
     ("ThemeFile", "Where this theme is kept. Click to show it in the file browser."),
     ("NewTheme", "Copies this theme to a new one of your own, and uses the copy."),
     ("ResetTheme", "Puts a built-in theme back as it came, or deletes one of yours. It asks first."),
-    ("Rules", "Opens the rules this layout places new windows by, as text you can change."),
+    ("LayoutText", "Opens everything this layout says about new windows as text you can change."),
     ("LayoutFile", "Where this layout is kept. Click to show it in the file browser."),
     ("NewLayout", "Copies this layout to a new one of your own, and uses the copy."),
     ("ResetLayout", "Puts a built-in layout back as it came, or deletes one of yours. It asks first."),
-    ("Grid", "The grid windows fill first on this display. An empty cell takes no room."),
-    ("Cell", "Click a cell to choose it, or go through them here. Right-click it for more."),
+    ("Display", "Choose the display to shape: click it, press its number, or use the arrows."),
+    ("Grid", "The grid on this display. The arrows choose another, and Enter opens the grid's menu."),
+    ("Cell", "The arrows choose a cell, and Enter opens its menu. Ctrl+arrows add a cell on that side."),
     ("ColumnWidth", "Its column's share of the display's width. You can also drag the line beside it."),
     ("CellHeight", "Its share of its column's height. You can also drag the line below it."),
     ("RowHeight", "Its row's share of the display's height. You can also drag the line below it."),
@@ -232,6 +236,20 @@ const HELP: &[(&str, &str)] = &[
     ("AccentColor", "From the theme, the system, or the custom color below. Lightened if too dark to read."),
     ("CustomAccentColor", "Click to pick a color."),
     ("NativeSnap", "Square corners and no gaps between tiles. The snap keys put a window on half the display."),
+    ("Rule", "Enter opens this rule. The arrows change what it does, and Space turns it on or off."),
+    ("PickWindow", "Click this, then a window: a rule for its app goes at the top of the list."),
+    ("AddRule", "Adds an empty rule at the top of the list, to type the app or window class it matches."),
+    ("Match", "What of the window you picked this rule matches: its app, its window class, or both."),
+    ("App", "The app's name, or a regular expression. Empty means any app."),
+    ("Class", "The window class, or a regular expression. Empty means any window class."),
+    ("Does", "Never tile them, open them floating, or tile them even where tiler would float them."),
+    ("RuleOn", "A rule that is off is skipped, as if it weren't there."),
+    ("Place", "The first rule that matches a window decides. The arrows move this one up or down."),
+    ("RemoveRule", "Removes this rule. Ctrl+Z on the list brings it back."),
+    ("DoorKeys", "Opens the keys page: the hotkey, and the key for each command."),
+    ("DoorGrid", "Opens the grid page: the cells windows fill on each display."),
+    ("DoorRules", "Opens the rules page: what tiler does with the windows of an app."),
+    ("DoorTheme", "Opens the appearance page: the theme, its colors, and the outline."),
 ];
 
 /// What each layout that is built in does, in the order of `LAYOUTS`.
@@ -242,25 +260,160 @@ const POLICY_HELP: [&str; 5] = [
     "Each new window takes half of the focused tile.",
     "One big main window, with the others in a column next to it.",
 ];
-const OWN_LAYOUT_HELP: &str = "A layout of your own. Its rules are one row down.";
-const KEYS_HELP: &str = "Keys marked direct work without pressing the hotkey first.";
+const OWN_LAYOUT_HELP: &str = "A layout of your own. Edit it as text one row down.";
+const KEYS_HELP: &str = "Keys marked direct work without the hotkey. The arrows or a click on direct switch it.";
 const IDLE: &str = "Changes save automatically.";
-/// What the pages without rows of their own say at the foot.
-const EXCLUSIONS_HELP: &str = "Never tiled. Regular expressions work. Pick a window adds the window you click next.";
-const GRID_HELP: &str = "Windows go in by number. Click a cell to choose it, or right-click it for more.";
-const NOT_TILED: &str = "Only the main display is tiled. Turn on tile on every display to tile this one too.";
+const HOME_HELP: &str = "Tab goes through every page. The logo at the top left brings you back here.";
+/// What the about pop-up of the tray menu said, before it opened this page.
+const ABOUT_HELP: &str = "A tiling window manager, open source under the MIT license.";
+/// What the keys page says of keys it won't take, and why.
+const IS_HOTKEY: &str = "The keys didn't change: they're the activation hotkey.";
+const DRAG_SHIFT: &str = "The keys didn't change: Shift+drag already moves a whole row or column.";
+const HOTKEY_DRAGS: &str = "The hotkey didn't change: holding those keys drags a window from anywhere.";
+const NO_KEYS_YET: &str = "Set its keys first, then make them direct.";
+fn direct_needs() -> String {
+    format!("a direct key needs Ctrl, Alt, Shift or {} and one other key", super::SUPER_KEY)
+}
+fn drag_needs() -> String {
+    format!("The keys didn't change: only Ctrl, Alt and {} can be held to drag a window.", super::SUPER_KEY)
+}
+
+/// The license tiler is under, and where the project is.
+const LICENSE: &str = include_str!("../../../LICENSE");
+const PROJECT: &str = "https://github.com/remiteeple/tiler";
+/// What tiler is built with, as Cargo.toml lists it, and the license of each as `cargo metadata` gives it.
+const BUILT_WITH: [(&str, &str); 5] = [("cosmic-text", "MIT or Apache-2.0"), ("regex-lite", "MIT or Apache-2.0"), ("serde_json", "MIT or Apache-2.0"), ("tiny-skia", "BSD-3-Clause"), ("windows-sys", "MIT or Apache-2.0")];
+
+/// What a line of the about page opens when it is clicked.
+#[derive(Clone, Debug, PartialEq)]
+enum Opens {
+    Nothing,
+    Web(String),
+    License,
+    Path(PathBuf),
+}
+
+/// The lines of the about page: the section each is in, what it says and shows, what a click on it
+/// opens, and what the foot of the window says of it.
+fn facts() -> Vec<(&'static str, &'static str, String, Opens, &'static str)> {
+    let web = |path: &str| (format!("{}{path}", PROJECT.trim_start_matches("https://")), Opens::Web(format!("{PROJECT}{path}")));
+    let build = super::desktops::os_build();
+    let copyright = LICENSE.lines().find_map(|line| line.strip_prefix("Copyright ")).unwrap_or_default();
+    let (folder, file) = (settings::path().parent().map(Path::to_path_buf).unwrap_or_default(), settings::path());
+    let log = file.with_file_name("tiler.log");
+    let mut facts = vec![
+        ("tiler", "version", env!("CARGO_PKG_VERSION").to_string(), Opens::Nothing, "The version of tiler that is running. Releases, below, has the newest."),
+        ("tiler", "built for", std::env::consts::ARCH.to_string(), Opens::Nothing, "The kind of processor this copy of tiler runs on."),
+        ("tiler", "running on", format!("Windows {} (build {build})", if build >= 22000 { 11 } else { 10 }), Opens::Nothing, "The system tiler is running on, as it names itself."),
+        ("tiler", "runs as administrator", (if unsafe { IsUserAnAdmin() } != 0 { "yes" } else { "no" }).into(), Opens::Nothing, "As administrator, tiler can tile the windows of programs that run that way too."),
+    ];
+    let (project, releases, issues) = (web(""), web("/releases"), web("/issues"));
+    facts.extend([
+        ("made by", "author", "Remi Teeple".to_string(), Opens::Nothing, "Who made tiler."),
+        ("made by", "project page", project.0, project.1, "Opens the project page in your browser: the code, and how tiler is made."),
+        ("made by", "releases", releases.0, releases.1, "Opens the releases in your browser, to get the newest version."),
+        ("made by", "report a problem", issues.0, issues.1, "Opens the project's issues in your browser, to report a problem or ask for something."),
+        ("open source", "license", "MIT".to_string(), Opens::License, "tiler is free to use, change and share under the MIT license. Click to read it."),
+        ("open source", "copyright", copyright.to_string(), Opens::Nothing, "Who holds the copyright, as the license says."),
+    ]);
+    let crate_page = |name: &str| Opens::Web(format!("https://crates.io/crates/{name}"));
+    facts.extend(BUILT_WITH.map(|(name, license)| ("built with", name, license.to_string(), crate_page(name), "A library tiler is built with, and its license. Click to see it in your browser.")));
+    facts.extend([
+        ("files", "settings folder", folder.display().to_string(), Opens::Path(folder), "Opens the folder your settings, themes and layouts are kept in."),
+        ("files", "settings.json", file.display().to_string(), Opens::Path(file), "Opens your settings as a file. What you change here is written there."),
+        ("files", "log", log.display().to_string(), Opens::Path(log), "Opens what tiler noted as it ran. It helps to send it along when you report a problem."),
+    ]);
+    facts
+}
+/// What the pages say at the foot while there is nothing else to say.
+const RULES_HELP: &str = "Rules say what tiler does with an app's windows. The first one that matches decides.";
+const GRID_HELP: &str = "Drag a line to resize, or a cell onto another to swap them. Right-click a cell for more.";
+/// What the gallery says of none while it is not in use.
+const NONE_HELP: &str = "Takes the grid off this display. The layout places its windows then.";
 const SHARING_HELP: &str = "A code holds your settings, your theme and your layout. Only what you changed is in it.";
+/// What the rules page says of what was done.
+const PICKING: &str = "Click the window to make a rule for. Right-click or press any key to cancel.";
+const PICKED: &str = "Added a rule that never tiles windows like it. Choose what it matches and what it does.";
+const CANCELLED: &str = "Cancelled: nothing was added.";
+const OWN_WINDOW: &str = "That's tiler's own window, which is never tiled anyway.";
+const NO_NAME: &str = "Couldn't tell which app that window belongs to, so nothing was added.";
+const ADDED: &str = "Added an empty rule at the top. Type the app or window class it matches.";
+const REMOVED: &str = "Removed the rule. Ctrl+Z brings it back.";
+const RESTORED: &str = "The rule is back where it was.";
+/// The row of the rules page the rules start at, under the buttons that make a new one and their headings.
+const FIRST_RULE: usize = 4;
 /// How far the rows of a page travel when it is opened.
 const PAGE_SLIDE: f64 = 14.0;
 
 thread_local! {
     static VIEW: RefCell<View> = RefCell::new(View::default());
+    /// The window opens on the page it was closed on; the first time after tiler starts, on home.
+    static LAST_PAGE: std::cell::Cell<usize> = const { std::cell::Cell::new(HOME) };
 }
 
 /// What is wrong with text in the editor, as a sentence at the foot of the window.
 fn sentence(problem: &str) -> String {
     let mut letters = problem.chars();
     letters.next().map_or(String::new(), |first| first.to_uppercase().chain(letters).collect::<String>() + ".")
+}
+
+/// What a rule matches, as the list says it: "firefox", "class Chrome_WidgetWin_1", "steam, class SDL_app".
+fn matches_text(app: &str, class: &str) -> String {
+    match (app.is_empty(), class.is_empty()) {
+        (true, true) => "nothing yet".into(),
+        (false, true) => app.into(),
+        (true, false) => format!("class {class}"),
+        (false, false) => format!("{app}, class {class}"),
+    }
+}
+
+/// The rule a picked window makes: it never tiles the window's app, or where that cannot be told, its
+/// window class. Or why it makes none: it is tiler's own, or there is no telling what it is.
+fn picked_rule(own: bool, app: &str, class: &str) -> Result<Rule, &'static str> {
+    match (own, app.is_empty(), class.is_empty()) {
+        (true, ..) => Err(OWN_WINDOW),
+        (_, true, true) => Err(NO_NAME),
+        (_, true, false) => Ok(Rule { app: String::new(), class: class.into(), does: Does::NeverTile, on: true }),
+        _ => Ok(Rule { app: app.into(), class: String::new(), does: Does::NeverTile, on: true }),
+    }
+}
+
+/// What is said under a rule that is open: a pattern that is matched as a plain name, which of the
+/// windows that are open it matches (a few of their names), and how many of those a rule above it
+/// decides first.
+fn rule_note(rules: &[Rule], at: usize, open: &[(String, String)]) -> String {
+    let Some(rule) = rules.get(at) else { return String::new() };
+    let mut lines: Vec<String> = [&rule.app, &rule.class].into_iter().filter(|pattern| Matcher::new(pattern).is_plain()).map(|pattern| format!("\"{pattern}\" isn't a valid regular expression, so it's matched as a plain name.")).collect();
+    if rule.app.is_empty() && rule.class.is_empty() {
+        lines.push("With both boxes empty, this rule matches nothing.".into());
+    } else {
+        let (this, above) = (Matchers::new(&[Rule { on: true, ..rule.clone() }]), Matchers::new(&rules[..at]));
+        let matched: Vec<&(String, String)> = open.iter().filter(|(app, class)| this.first(app, class).is_some()).collect();
+        let mut names: Vec<&str> = Vec::new();
+        for (app, class) in &matched {
+            let name = if app.is_empty() { class } else { app };
+            if !names.contains(&name.as_str()) {
+                names.push(name);
+            }
+        }
+        let more = if names.len() > 4 { format!(" and {} more", names.len() - 3) } else { String::new() };
+        let names = names.iter().take(if more.is_empty() { 4 } else { 3 }).copied().collect::<Vec<_>>().join(", ");
+        lines.push(match matched.len() {
+            0 => "It matches none of the windows that are open now.".into(),
+            1 => format!("It matches 1 window that is open now: {names}."),
+            count => format!("It matches {count} windows that are open now: {names}{more}."),
+        });
+        lines.extend(match (matched.iter().filter(|(app, class)| above.first(app, class).is_some()).count(), matched.len()) {
+            (0, _) => None,
+            (_, 1) => Some("A rule above this one matches it first, and decides.".into()),
+            (first, all) if first == all => Some("Rules above this one match all of them first, and decide.".into()),
+            (first, _) => Some(format!("Rules above this one match {first} of them first, and decide.")),
+        });
+    }
+    if !rule.on {
+        lines.push("It is off, so it decides nothing.".into());
+    }
+    lines.join("\n")
 }
 
 unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -297,8 +450,8 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 view.mouse = (x, y);
                 let (now, cursor) = (view.hit(x, y), view.cursor);
                 view.hover();
-                // A button that comes under the mouse says what it does, in place of what was just done.
-                view.notice &= before == now || !matches!(now, Some(Hit::Button(_)));
+                // A tool or a grid that comes under the mouse says what it does, in place of what was just done.
+                view.notice &= before == now || !matches!(now, Some(Hit::Tool(..) | Hit::Grid(_)));
                 before != now || cursor != view.cursor
             });
             if changed {
@@ -338,18 +491,19 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 event(EV_GRID, 0);
             }
         }
-        // A line shows which way it goes.
+        // A line shows which way it goes, and a cell that is carried that it is held.
         WM_SETCURSOR if lparam & 0xFFFF == HTCLIENT as isize => {
             // (Asked before the move itself arrives: where the mouse is now, not where it was last seen.)
             let mut at = POINT { x: 0, y: 0 };
             GetCursorPos(&mut at);
             ScreenToClient(hwnd, &mut at);
-            let line = VIEW.with_borrow(|view| match (view.grab, view.hit(at.x, at.y)) {
-                (Some(Grab::Line(_, row)), _) | (None, Some(Hit::Line(_, row))) => Some(row.is_none() == view.sideways),
+            let shape = VIEW.with_borrow(|view| match (view.grab, view.hit(at.x, at.y)) {
+                (Some(Grab::Line(_, row)), _) | (None, Some(Hit::Line(_, row))) => Some(if row.is_none() == view.sideways { IDC_SIZEWE } else { IDC_SIZENS }),
+                (Some(Grab::Cell(.., true)), _) => Some(IDC_SIZEALL),
                 _ => None,
             });
-            match line {
-                Some(along_x) => _ = SetCursor(LoadCursorW(null_mut(), if along_x { IDC_SIZEWE } else { IDC_SIZENS })),
+            match shape {
+                Some(shape) => _ = SetCursor(LoadCursorW(null_mut(), shape)),
                 None => return DefWindowProcW(hwnd, msg, wparam, lparam),
             }
             return 1;
@@ -362,15 +516,23 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             Some(Hit::Clear(row)) => event(EV_CLEAR, row),
             Some(Hit::Direct(row)) => event(EV_DIRECT, row),
             Some(Hit::Reset) => event(EV_RESET, 0),
-            Some(Hit::Pick(list)) => event(EV_PICK, list),
+            Some(Hit::Order(row, down)) => event(EV_ORDER, row << 1 | down as usize),
             Some(Hit::Edit(which)) => event(EV_EDIT, which),
             Some(Hit::File) => event(EV_FILE, 0),
             Some(Hit::Display(display)) => event(EV_DISPLAY, display),
-            Some(Hit::Button(tool)) => event(EV_TOOL, tool),
+            Some(Hit::Grid(number)) => event(EV_CHOOSE, number),
+            // A control of a cell is for that cell, which is then the chosen one.
+            Some(Hit::Tool(tool, cell)) => {
+                if let Some(cell) = cell {
+                    VIEW.with_borrow_mut(|view| view.selected = Some(cell));
+                }
+                event(EV_TOOL, tool as usize);
+            }
             Some(Hit::Cell(..) | Hit::Line(..)) | None => {}
         },
         // The menu of the grid page: a right click on a cell, which is then the chosen one, or on the
-        // picture around the cells; or the menu key or Shift+F10 (-1), for the chosen cell.
+        // picture around the cells or the grid in use; or the menu key or Shift+F10 (-1), for the chosen
+        // cell, or for the grid where the keyboard is on the grids.
         WM_CONTEXTMENU => {
             let which = VIEW.with_borrow_mut(|view| {
                 let mut at = POINT { x, y };
@@ -378,11 +540,12 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 let picture = view.picture;
                 match view.hit(at.x, at.y) {
                     _ if view.page != GRID => None,
-                    _ if lparam == -1 => Some(2 | !view.cells.is_empty() as usize),
-                    Some(Hit::Cell(column, row)) => {
+                    _ if lparam == -1 => Some(2 | (!view.cells.is_empty() && cursor_field(view) != Some(Field::Grid)) as usize),
+                    Some(Hit::Cell(column, row) | Hit::Tool(_, Some((column, row)))) => {
                         view.selected = Some((column, row));
                         Some(1)
                     }
+                    Some(Hit::Grid(number)) => (number == view.in_use).then_some(0),
                     _ => ((picture.left..picture.right).contains(&at.x) && (picture.top..picture.bottom).contains(&at.y)).then_some(0),
                 }
             });
@@ -407,18 +570,45 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             redraw();
         }
         WM_KEYDOWN => {
-            let (page, cursor) = VIEW.with_borrow(|view| (view.page, view.cursor));
-            match (wparam as u16, cursor) {
-                // Out of the editor first, then out of the window.
-                (VK_ESCAPE, _) if VIEW.with_borrow(|view| view.editor()) => event(EV_EDIT, 0),
+            // A key that goes from row to row, or out, takes the keyboard out of a text box it comes from (see
+            // the message loop), and the cursor goes on from the box's row.
+            let (key, focus, ctrl) = (wparam as u16, GetFocus(), GetKeyState(VK_CONTROL as i32) < 0);
+            let typing = !focus.is_null() && GetParent(focus) == hwnd;
+            if typing && matches!(key, VK_UP | VK_DOWN | VK_RETURN | VK_TAB) {
+                let box_row = Field::Pattern((GetDlgCtrlID(focus) as usize).wrapping_sub(ID_APP));
+                VIEW.with_borrow_mut(|view| view.cursor = view.rows.iter().position(|row| row.field == box_row).or(view.cursor));
+                SetFocus(hwnd);
+            }
+            let (page, cursor, open, field) = VIEW.with_borrow(|view| (view.page, view.cursor, view.rule.is_some(), cursor_field(view)));
+            match (key, cursor) {
+                // A drag in the picture of the grid is called off: what it held goes back where it was.
+                (VK_ESCAPE, _) if VIEW.with_borrow_mut(|view| view.grab.take().is_some()) => {
+                    ReleaseCapture();
+                    event(EV_GRID, 0);
+                }
+                // Out of the editor or the rule first, then out of the window.
+                (VK_ESCAPE, _) if open || VIEW.with_borrow(|view| view.editor()) => event(EV_EDIT, 0),
                 (VK_ESCAPE, _) => event(EV_CLOSE, 0),
-                (VK_TAB, _) => event(EV_NAV, (page + if GetKeyState(VK_SHIFT as i32) < 0 { PAGES.len() - 1 } else { 1 }) % PAGES.len()),
+                (VK_RETURN, _) if typing => {}
+                (VK_TAB, _) => {
+                    // Home, the pages as they are listed, then about, and round again.
+                    let order: Vec<usize> = [HOME].into_iter().chain(0..PAGES.len()).chain([ABOUT]).collect();
+                    let at = order.iter().position(|&shown| shown == page).unwrap_or(0);
+                    event(EV_NAV, order[(at + if GetKeyState(VK_SHIFT as i32) < 0 { order.len() - 1 } else { 1 }) % order.len()]);
+                }
                 // On the grid page a digit chooses a display, the chosen cell goes, and what was changed
                 // there is taken back or done again.
                 (key @ 0x31..=0x39, _) if page == GRID => event(EV_DISPLAY, (key - 0x31) as usize),
                 (VK_DELETE | VK_BACK, _) if page == GRID => event(EV_TOOL, Tool::DeleteCell as usize),
-                (0x5A /* Z */, _) if page == GRID && GetKeyState(VK_CONTROL as i32) < 0 => event(EV_UNDO, (GetKeyState(VK_SHIFT as i32) < 0) as usize),
+                // Ctrl and an arrow add a cell on that side of the chosen one; Enter on the grids or the
+                // picture opens the menu of the grid, or of the chosen cell.
+                (VK_LEFT | VK_RIGHT | VK_UP | VK_DOWN, _) if page == GRID && ctrl => event(EV_TOOL, [Tool::AddLeft, Tool::AddAbove, Tool::AddRight, Tool::AddBelow][(key - VK_LEFT) as usize] as usize),
+                (VK_SPACE | VK_RETURN, Some(_)) if matches!(field, Some(Field::Grid | Field::Cell)) => event(EV_MENU, 2 | (field == Some(Field::Cell)) as usize),
+                (0x5A /* Z */, _) if (page == GRID || page == RULES) && ctrl => event(EV_UNDO, (GetKeyState(VK_SHIFT as i32) < 0) as usize),
                 (0x59 /* Y */, _) if page == GRID && GetKeyState(VK_CONTROL as i32) < 0 => event(EV_UNDO, 1),
+                // On the rules page, Ctrl moves the rule up or down the list, and space turns it on or off.
+                (VK_UP | VK_DOWN, Some(row)) if page == RULES && ctrl => event(EV_ORDER, row << 1 | (key == VK_DOWN) as usize),
+                (VK_SPACE, Some(row)) if matches!(field, Some(Field::Rule(_))) => event(EV_DIRECT, row),
                 (VK_UP | VK_DOWN, _) => {
                     VIEW.with_borrow_mut(|view| view.move_cursor(if wparam as u16 == VK_UP { -1 } else { 1 }));
                     redraw();
@@ -432,10 +622,12 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         }
         WM_COMMAND => match (wparam & 0xFFFF, (wparam >> 16) as u32) {
             (ID_SEARCH, 0x0300 /* EN_CHANGE */) => event(EV_SEARCH, 0),
-            (ID_PROCESSES | ID_CLASSES, 0x0200 /* EN_KILLFOCUS */) => event(EV_LISTS, 0),
+            (ID_APP | ID_CLASS, 0x0300 /* EN_CHANGE */) => event(EV_TYPED, 0),
+            (ID_APP | ID_CLASS, 0x0200 /* EN_KILLFOCUS */) => event(EV_TYPED, 1),
             _ => {}
         },
-        WM_CTLCOLOREDIT => {
+        // A box that can only be read (the license) asks as a static control does.
+        WM_CTLCOLOREDIT | WM_CTLCOLORSTATIC => {
             let dc = wparam as HDC;
             SetTextColor(dc, colorref(text()));
             SetBkColor(dc, colorref(surface()));
@@ -454,6 +646,11 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     0
 }
 
+/// What the row under the cursor edits.
+fn cursor_field(view: &View) -> Option<Field> {
+    view.rows.get(view.cursor?).map(|row| row.field)
+}
+
 /// The window behind the eyedropper (see `ConfigWindow::pick`).
 unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // A click picks the window under it; a right click, a key, or the user going elsewhere calls it off.
@@ -462,13 +659,13 @@ unsafe extern "system" fn picker_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
     // Once only: hiding the window deactivates it, which comes back here.
-    if let Some(list) = VIEW.with_borrow_mut(|view| view.picking.take()) {
+    if VIEW.with_borrow_mut(|view| std::mem::take(&mut view.picking)) {
         ShowWindow(hwnd, SW_HIDE); // what was clicked is underneath
         let mut point = POINT { x: 0, y: 0 };
         GetCursorPos(&mut point);
         let picked = if msg == WM_LBUTTONUP { GetAncestor(WindowFromPoint(point), GA_ROOT) } else { null_mut() };
         VIEW.with_borrow_mut(|view| view.picked = picked as isize);
-        _ = post(Msg::Ui(UiEvent::Config(EV_PICKED, list as u32)));
+        _ = post(Msg::Ui(UiEvent::Config(EV_PICKED, 0)));
         DestroyWindow(hwnd);
     }
     0
@@ -483,17 +680,18 @@ enum Armed {
 
 pub struct ConfigWindow {
     pub(super) hwnd: HWND,
-    /// Search, processes, window classes, the source of the theme or the layout, and one for the clipboard.
+    /// Search, the app and the window class of the rule that is open, the source of the theme or the
+    /// layout, and one for the clipboard.
     edits: [HWND; 5],
     /// The style sheet of the draft's theme, as it is stored.
     css: String,
-    /// The rules of the draft's layout, as they are written.
-    rules: String,
+    /// The draft's layout as text, as it is written.
+    layout_text: String,
     /// The theme changed and the settings did not: the application has to be told all the same.
     theme_changed: bool,
     /// What was clicked once and has to be clicked again, because it cannot be undone.
     armed: Option<Armed>,
-    /// What is on the clipboard, and the settings, style sheet and rules it holds if it is a code.
+    /// What is on the clipboard, and the settings, style sheet and layout it holds if it is a code.
     code: String,
     shared: Option<(Settings, Option<String>, Option<String>)>,
     draft: Settings,
@@ -508,12 +706,18 @@ pub struct ConfigWindow {
     /// What the grids were before each change made on the grid page, and after each that was taken back.
     undo: Vec<Grids>,
     redo: Vec<Grids>,
+    /// The rules removed on the rules page, and where they were: Ctrl+Z puts the last one back.
+    removed: Vec<(usize, Rule)>,
+    /// The app and window class of the window the rule that is open was made for, while it is open.
+    picked: Option<(String, String)>,
+    /// The apps and window classes of the windows that were open when the rule was opened.
+    pub(super) open_windows: Vec<(String, String)>,
 }
 
 impl Drop for ConfigWindow {
     fn drop(&mut self) {
         keys::capture_keys(false);
-        VIEW.take();
+        LAST_PAGE.set(VIEW.take().page);
         unsafe {
             DestroyWindow(self.hwnd);
             DeleteObject(self.font.get() as _);
@@ -555,20 +759,32 @@ impl ConfigWindow {
         const LINES: u32 = WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
         let edits = [
             edit(ES_AUTOHSCROLL as u32, LEFT, EDIT_TOPS[0], 256, 18, ID_SEARCH),
-            edit(LINES, LEFT, EDIT_TOPS[1], RIGHT - LEFT + 8, 140, ID_PROCESSES),
-            edit(LINES, LEFT, EDIT_TOPS[2], RIGHT - LEFT + 8, 140, ID_CLASSES),
-            edit(LINES, LEFT, EDIT_TOPS[3], RIGHT - LEFT + 8, EDITOR_BOTTOM - EDITOR_TOP - 16, ID_SOURCE),
+            edit(ES_AUTOHSCROLL as u32, BOX_LEFT, 0, BOX_RIGHT - BOX_LEFT, 18, ID_APP),
+            edit(ES_AUTOHSCROLL as u32, BOX_LEFT, 0, BOX_RIGHT - BOX_LEFT, 18, ID_CLASS),
+            edit(LINES, LEFT, EDIT_TOPS[1], RIGHT - LEFT + 8, EDITOR_BOTTOM - EDITOR_TOP - 16, ID_SOURCE),
             edit(LINES, 0, 0, 10, 10, ID_CODE),
         ];
         // 0xC5: EM_SETLIMITTEXT. A code with a theme and a layout in it is longer than an edit control takes by default.
         unsafe { SendMessageW(edits[4], 0xC5, 0, 0) };
-        unsafe { SendMessageW(edits[0], EM_SETCUEBANNER, 1, wide("search").as_ptr() as LPARAM) };
-        VIEW.with_borrow_mut(|view| *view = View { scale, status: IDLE.into(), mouse: (-1, -1), marker_y: NAV_TOP as f64, fade: 255.0, ..View::default() });
+        // What an empty box means, said in it.
+        for (edit, cue) in [(edits[0], "search"), (edits[1], "any app"), (edits[2], "any window class")] {
+            unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as LPARAM) };
+        }
+        // Home opens with the tiles of the logo coming together.
+        let page = LAST_PAGE.get();
+        VIEW.with_borrow_mut(|view| *view = View { scale, page, status: IDLE.into(), mouse: (-1, -1), marker_y: nav_y(page) as f64, apart: if page == HOME { 100.0 } else { 0.0 }, fade: 255.0, ..View::default() });
         let autostart = window::is_autostart_enabled();
-        let mut window = ConfigWindow { hwnd, edits, css: String::new(), rules: String::new(), theme_changed: false, armed: None, code: String::new(), shared: None, draft: Settings::default(), saved: Settings::default(), autostart, saved_autostart: autostart, custom_colors: [0xFFFFFF; 16], font: std::cell::Cell::new(0), displays: Vec::new(), undo: Vec::new(), redo: Vec::new() };
+        let mut window = ConfigWindow { hwnd, edits, css: String::new(), layout_text: String::new(), theme_changed: false, armed: None, code: String::new(), shared: None, draft: Settings::default(), saved: Settings::default(), autostart, saved_autostart: autostart, custom_colors: [0xFFFFFF; 16], font: std::cell::Cell::new(0), displays: Vec::new(), undo: Vec::new(), redo: Vec::new(), removed: Vec::new(), picked: None, open_windows: Vec::new() };
         window.read_displays();
         window.reload(settings);
+        window.status(window.idle());
         window
+    }
+
+    /// Opens the about page, as the tray menu asks.
+    pub fn show_about(&mut self) {
+        self.focus();
+        self.on_event(EV_NAV, ABOUT as u32);
     }
 
     /// Brings the window to the front.
@@ -579,12 +795,17 @@ impl ConfigWindow {
         }
     }
 
-    /// The edit controls are windows of their own: they travel with the page they are on.
+    /// The edit controls are windows of their own: they travel with the page they are on, and the text
+    /// boxes of a rule with their rows.
     fn place_edits(&self) {
-        let (scale, shift) = VIEW.with_borrow(|view| (view.scale, view.shift));
+        let (scale, shift, rows) = VIEW.with_borrow(|view| {
+            let top = |part| view.rows.iter().position(|row| row.field == Field::Pattern(part)).map_or(0.0, |at| (view.rows_top() + ROW * at as i32 + 5) as f64 - view.scroll_y);
+            (view.scale, view.shift, [top(0), top(1)])
+        });
         let s = |v: f64| (v * scale).round() as i32;
-        for (&edit, top) in self.edits.iter().zip(EDIT_TOPS) {
-            unsafe { SetWindowPos(edit, null_mut(), s(LEFT as f64), s(top as f64 + shift), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
+        let places = [(LEFT, EDIT_TOPS[0] as f64), (BOX_LEFT, rows[0]), (BOX_LEFT, rows[1]), (LEFT, EDIT_TOPS[1] as f64)];
+        for (&edit, (left, top)) in self.edits.iter().zip(places) {
+            unsafe { SetWindowPos(edit, null_mut(), s(left as f64), s(top + shift), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
         }
     }
 
@@ -614,11 +835,14 @@ impl ConfigWindow {
     /// The settings changed behind the window's back (the file was edited).
     pub fn reload(&mut self, settings: &Settings) {
         (self.draft, self.saved) = (settings.clone(), settings.clone());
-        // What was done to the grids before is not what is there now.
-        (self.undo, self.redo) = (Vec::new(), Vec::new());
+        // What was done to the grids and the rules before is not what is there now.
+        (self.undo, self.redo, self.removed) = (Vec::new(), Vec::new(), Vec::new());
         self.read_css();
-        self.read_rules();
-        self.show_lists();
+        self.read_layout();
+        if VIEW.with_borrow(|view| view.rule).is_some_and(|at| at >= self.draft.window_rules.len()) {
+            self.open_rule(None, None);
+        }
+        self.show_rule();
         // What is being typed in the editor is not taken away (0xB8: EM_GETMODIFY).
         if unsafe { SendMessageW(self.edits[3], 0xB8, 0, 0) } == 0 {
             self.show_source();
@@ -626,10 +850,56 @@ impl ConfigWindow {
         self.refresh();
     }
 
-    /// Puts the draft's ignore lists into their edit controls.
-    fn show_lists(&self) {
-        for (edit, lines) in [(self.edits[1], &self.draft.process_ignore_list), (self.edits[2], &self.draft.class_ignore_list)] {
-            unsafe { SetWindowTextW(edit, wide(&lines.join("\r\n")).as_ptr()) };
+    /// Puts the app and window class of the rule that is open into the text boxes.
+    fn show_rule(&self) {
+        let open = self.opened().map(|(_, rule)| [rule.app.as_str(), rule.class.as_str()]).unwrap_or_default();
+        // Only where it differs: each change is reported as typed.
+        for (edit, pattern) in [self.edits[1], self.edits[2]].into_iter().zip(open).filter(|(edit, pattern)| self.text(*edit) != *pattern) {
+            unsafe { SetWindowTextW(edit, wide(pattern).as_ptr()) };
+        }
+    }
+
+    /// Takes what is typed in the text boxes as the app and window class of the rule that is open.
+    fn take_typed(&mut self) {
+        let typed = [self.edits[1], self.edits[2]].map(|edit| self.text(edit).trim().to_string());
+        if let Some(rule) = VIEW.with_borrow(|view| view.rule).and_then(|at| self.draft.window_rules.get_mut(at)) {
+            [rule.app, rule.class] = typed;
+        }
+    }
+
+    /// The rule that is open, and where it is on the list.
+    fn opened(&self) -> Option<(usize, &Rule)> {
+        let at = VIEW.with_borrow(|view| view.rule)?;
+        Some((at, self.draft.window_rules.get(at)?))
+    }
+
+    /// Opens a rule in place of the list, or with none, goes back to the list, to the rule that was open;
+    /// `picked` is the window it was made for. What it matches is told among the windows that are open now.
+    fn open_rule(&mut self, at: Option<usize>, picked: Option<(String, String)>) {
+        let last = self.draft.window_rules.len().saturating_sub(1);
+        VIEW.with_borrow_mut(|view| {
+            let cursor = match at {
+                Some(_) => Some(0),
+                None => view.rule.map(|was| FIRST_RULE + was.min(last)),
+            };
+            view.rule = at;
+            // Back on the list, the rule that was open is in view.
+            let scroll = cursor.filter(|_| at.is_none()).map_or(0, |row| (row + 1).saturating_sub(view.visible()));
+            (view.cursor, view.scroll, view.scroll_y) = (cursor, scroll, scroll as f64 * ROW as f64);
+        });
+        self.picked = picked;
+        if at.is_some() {
+            self.look_at_windows();
+        }
+        self.show_rule();
+    }
+
+    /// Notes the apps and window classes of the windows that are open, as tiler sees them: all but its own. Tests never look at the user's.
+    fn look_at_windows(&mut self) {
+        if !cfg!(test) {
+            let desktops = super::Desktops::new();
+            let open = window::top_level_windows().into_iter().filter(|&hwnd| window::is_top_level_visible(hwnd, &desktops) && !window::is_own(hwnd));
+            self.open_windows = open.map(|hwnd| (window::process_name(hwnd), window::class_name(hwnd))).collect();
         }
     }
 
@@ -667,7 +937,7 @@ impl ConfigWindow {
                 let value = Value::Keys { text: binding.map_or(String::new(), |b| lower(&keys::keys_label(&b.keys))), direct: binding.is_some_and(|b| b.is_direct_mode) };
                 ("", lower(&Action::all()[i].label), value)
             }
-            Field::Edit(Subject::Layout) => ("Rules", "rules".into(), button("edit")),
+            Field::Edit(Subject::Layout) => ("LayoutText", "layout as text".into(), button("edit")),
             Field::Edit(Subject::Theme) => ("ThemeText", "theme as text".into(), button("edit")),
             Field::File(subject) => (if subject == Subject::Layout { "LayoutFile" } else { "ThemeFile" }, "file".into(), Value::Link(self.file(subject).display().to_string())),
             Field::New(Subject::Layout) => ("NewLayout", "copy it to a layout of your own".into(), button("copy")),
@@ -682,27 +952,58 @@ impl ConfigWindow {
                 let found = self.shared.as_ref().map(|_| format!("{}\u{2026}", &self.code[..self.code.len().min(22)]));
                 ("Clipboard", "code on the clipboard".into(), Value::Link(found.unwrap_or("none found".into())))
             }
-            Field::Grid => {
-                // Grids that are alike are told apart by their places on the list.
-                let (number, upright) = (self.draft.grid_number(&self.display().id), !self.sideways());
-                let label = self.grid().map(|grid| grid.label(upright));
-                let alike = self.draft.grids.iter().filter(|grid| Some(grid.label(upright)) == label).count() > 1;
-                let shown = label.map_or("none".into(), |label| if alike { format!("grid {number} \u{00B7} {label}") } else { label });
-                ("Grid", "grid on this display".into(), Value::Choice(shown))
-            }
-            Field::Cell => {
-                let cells = self.cells();
-                let at = self.chosen().and_then(|(_, column, row)| cells.iter().position(|cell| (cell.column, cell.row) == (column, row)));
-                ("Cell", "cell".into(), Value::Choice(at.map_or("none".into(), |at| format!("{} of {}", at + 1, cells.len()))))
-            }
+            // The grid page's displays, grids and picture: what they show is drawn, not said.
+            Field::Display => ("Display", "display".into(), Value::None),
+            Field::Grid => ("Grid", "grid".into(), Value::None),
+            Field::Cell => ("Cell", "cell".into(), Value::None),
             Field::CellShare(part) => {
                 let share = self.chosen().map_or(0, |(grid, column, row)| grid.share(column, (part == 1).then_some(row)));
-                // Named for what is seen: on an upright display the columns are rows.
-                let names = if self.sideways() { [("ColumnWidth", "column width"), ("CellHeight", "cell height")] } else { [("RowHeight", "row height"), ("CellWidth", "cell width")] };
-                (names[part.min(1)].0, names[part.min(1)].1.into(), Value::Choice(format!("{share}%")))
+                let cells = self.cells();
+                let number = self.chosen().and_then(|(_, column, row)| cells.iter().position(|cell| (cell.column, cell.row) == (column, row))).map_or(0, |at| at + 1);
+                // As it is seen: on an upright display a column is a row, and its share is a height.
+                let (name, what) = [[("RowHeight", "height"), ("CellWidth", "width")], [("ColumnWidth", "width"), ("CellHeight", "height")]][self.sideways() as usize][part.min(1)];
+                (name, format!("{what} of cell {number}"), Value::Choice(format!("{share}%")))
             }
             Field::Import(0) => ("Import", "everything in it".into(), sure("import")),
             Field::Import(part) => ("Import", format!("only {}", PAGES[(part - 1).min(PAGES.len() - 1)]), sure("import")),
+            Field::Rule(at) => {
+                let rule = &self.draft.window_rules[at];
+                ("Rule", matches_text(&rule.app, &rule.class), Value::Rule { on: rule.on, does: DOES[rule.does as usize].2.into() })
+            }
+            Field::PickWindow => ("PickWindow", "for a window you click".into(), button("pick a window")),
+            Field::AddRule => ("AddRule", "by typing what it matches".into(), button("add a rule")),
+            // As the list says it, but an app is named as one: "app explorer" next to "class Progman".
+            Field::Match => {
+                let said = |(app, class): &(String, String)| if app.is_empty() { matches_text(app, class) } else { format!("app {}", matches_text(app, class)) };
+                let chosen = self.match_choices().and_then(|choices| self.matched(&choices).map(|now| said(&choices[now])));
+                ("Match", "match".into(), Value::Choice(chosen.unwrap_or("as typed".into())))
+            }
+            Field::Pattern(0) => ("App", "app".into(), Value::Typed),
+            Field::Pattern(_) => ("Class", "window class".into(), Value::Typed),
+            Field::Does => ("Does", "what tiler does".into(), Value::Choice(self.opened().map_or("", |(_, rule)| DOES[rule.does as usize].2).into())),
+            Field::RuleOn => ("RuleOn", "use this rule".into(), Value::Toggle(self.opened().is_some_and(|(_, rule)| rule.on))),
+            Field::Place => ("Place", "place in the list".into(), Value::Choice(format!("{} of {}", self.opened().map_or(0, |(at, _)| at) + 1, self.draft.window_rules.len()))),
+            Field::RemoveRule => ("RemoveRule", "remove this rule".into(), button("remove")),
+            Field::DragKeys => {
+                let text = if draft.drag_modifier.is_empty() { String::new() } else { lower(&keys::keys_label(&draft.drag_modifier)) + " + drag" };
+                ("DragModifier", "drag a window from anywhere".into(), Value::Keys { text, direct: false })
+            }
+            // What each opens, as it is now.
+            Field::Door(page) => match page {
+                KEYS => {
+                    let hotkey = draft.activation_hotkey.as_ref().map(keys::keys_label).or(draft.activate_on_caps_lock.then(|| "Caps Lock".into()));
+                    ("DoorKeys", "change the keys".into(), Value::Link(hotkey.map_or("no hotkey yet".into(), |hotkey| lower(&hotkey))))
+                }
+                GRID => ("DoorGrid", "shape a grid".into(), Value::Link(self.grid().map_or("none".into(), |grid| grid.label(!self.sideways())))),
+                RULES => ("DoorRules", "add a rule".into(), Value::Link(match self.draft.window_rules.len() {
+                    0 => "none yet".into(),
+                    1 => "1 rule".into(),
+                    rules => format!("{rules} rules"),
+                })),
+                _ => ("DoorTheme", "pick a theme".into(), Value::Link(lower(&draft.theme))),
+            },
+            // Made with the about page (see `rows`).
+            Field::About(_) => ("", String::new(), Value::None),
         };
         let help = match field {
             Field::Policy => LAYOUTS.iter().position(|l| l.0 == draft.layout).map_or(OWN_LAYOUT_HELP, |i| POLICY_HELP[i]),
@@ -710,19 +1011,16 @@ impl ConfigWindow {
             _ => HELP.iter().find(|h| h.0 == name).map_or("", |h| h.1),
         };
         let depends = DEPENDS.iter().find(|depends| depends.0 == name);
-        let mut row = Row { field, label, value, help, nested: depends.is_some_and(|depends| depends.0 != "WindowPadding"), enabled: depends.is_none_or(|depends| depends.1(&draft)), armed };
+        let mut row = Row { field, label, value, help, nested: depends.is_some_and(|depends| !ELSEWHERE.contains(&depends.0)), enabled: depends.is_none_or(|depends| depends.1(&draft)), armed };
         // What is about the layout, the theme or the code as a whole stands under the row that names it.
         match field {
             Field::Edit(_) | Field::File(_) | Field::New(_) => row.nested = true,
             // Nothing to undo about what is as it came, and nothing to import where no code is.
             Field::Reset(subject) => (row.nested, row.enabled) = (true, self.changed(subject)),
             Field::Import(_) => (row.nested, row.enabled) = (true, self.shared.is_some()),
-            // A cell needs a grid, and a share of it more than one to share it out among.
-            Field::Cell => row.enabled = self.grid().is_some(),
-            Field::CellShare(part) => {
-                let counts = self.chosen().map(|(grid, column, _)| (grid.columns().len(), grid.columns()[column].rows().len()));
-                (row.nested, row.enabled) = (true, counts.is_some_and(|(columns, rows)| if part == 0 { columns } else { rows } > 1));
-            }
+            // Waiting for a window to be clicked; one rule has no other place to go.
+            Field::PickWindow => row.armed = VIEW.with_borrow(|view| view.picking),
+            Field::Place => row.enabled = self.draft.window_rules.len() > 1,
             _ => {}
         }
         row
@@ -738,7 +1036,7 @@ impl ConfigWindow {
                 "OutlineCorners" => Some(Field::Corners),
                 "AccentColor" => Some(Field::Accent),
                 "Theme" => Some(Field::Theme),
-                "Rules" => Some(Field::Edit(Subject::Layout)),
+                "LayoutText" => Some(Field::Edit(Subject::Layout)),
                 "LayoutFile" => Some(Field::File(Subject::Layout)),
                 "NewLayout" => Some(Field::New(Subject::Layout)),
                 "ResetLayout" => Some(Field::Reset(Subject::Layout)),
@@ -746,6 +1044,7 @@ impl ConfigWindow {
                 "ThemeFile" => Some(Field::File(Subject::Theme)),
                 "NewTheme" => Some(Field::New(Subject::Theme)),
                 "ResetTheme" => Some(Field::Reset(Subject::Theme)),
+                "DragModifier" => Some(Field::DragKeys),
                 name => match name.strip_prefix("# ") {
                     Some(title) => Some(Field::Heading(title)),
                     None => (name.strip_prefix("ThemeColor").and_then(|i| i.parse().ok()).filter(|&i| i < THEME_COLORS.len()).map(Field::ThemeColor))
@@ -758,14 +1057,43 @@ impl ConfigWindow {
             names.iter().filter_map(field).map(|field| self.row(field)).collect()
         };
         match page {
+            // The ways into the settings, under what the page itself shows.
+            HOME => [Field::Heading("set it up"), Field::Door(KEYS), Field::Door(GRID), Field::Door(RULES), Field::Door(THEME)].map(|field| self.row(field)).into(),
+            ABOUT => {
+                let (mut rows, mut section) = (Vec::new(), "");
+                for (at, (heading, label, value, _, help)) in facts().into_iter().enumerate() {
+                    if heading != section {
+                        section = heading;
+                        rows.push(self.row(Field::Heading(heading)));
+                    }
+                    rows.push(Row { field: Field::About(at), label: label.into(), value: Value::Link(value), help, nested: false, enabled: true, armed: false });
+                }
+                rows
+            }
             0 => named(GENERAL),
             LAYOUTS_PAGE => named(LAYOUT),
             THEME => named(APPEARANCE),
             EXPERIMENTS => named(EXPERIMENTAL),
-            GRID => named(GRID_SETTINGS).into_iter().chain([Field::Grid, Field::Cell, Field::CellShare(0), Field::CellShare(1)].map(|field| self.row(field))).collect(),
+            // In the order things are decided: which display, which grid, then its cells, and of the chosen
+            // one the sizes that can change. With one display, tiling every display is the last row.
+            GRID => {
+                let (many, every) = (self.displays.len() > 1, named(GRID_SETTINGS));
+                let (above, below) = if many { (every, Vec::new()) } else { (Vec::new(), every) };
+                let fields = [Field::Grid, Field::Cell].into_iter().chain(self.sizes()).map(|field| self.row(field));
+                many.then(|| self.row(Field::Display)).into_iter().chain(above).chain(fields).chain(below).collect()
+            }
             SHARING => {
                 let fields = [Field::Heading("export"), Field::Export, Field::Heading("import"), Field::Clipboard].into_iter().chain((0..PAGES.len()).map(Field::Import));
                 fields.map(|field| self.row(field)).collect()
+            }
+            // The rule that is open, and what of the window it was made for it matches; or the list (see `FIRST_RULE`).
+            RULES if VIEW.with_borrow(|view| view.rule).is_some() => {
+                let fields = self.picked.as_ref().map(|_| Field::Match).into_iter().chain([Field::Pattern(0), Field::Pattern(1), Field::Does, Field::RuleOn, Field::Place, Field::RemoveRule]);
+                fields.map(|field| self.row(field)).collect()
+            }
+            RULES => {
+                let fields = [Field::Heading("new rule"), Field::PickWindow, Field::AddRule, Field::Heading("rules, the first that matches decides")];
+                fields.into_iter().chain((0..self.draft.window_rules.len()).map(Field::Rule)).map(|field| self.row(field)).collect()
             }
             KEYS => {
                 let mut rows = named(ACTIVATION);
@@ -837,23 +1165,34 @@ impl ConfigWindow {
                 (view.grid, view.cells) = (grid, cells);
             }
         });
-        // Every display with the lines of its grid, and the buttons, greyed where they cannot be used.
+        // Every display with the lines of its grid, every grid as it would split the chosen one up, and
+        // the tools, with why they cannot be used where they cannot.
         let screens = self.displays.iter().filter(|_| page == GRID).map(|d| {
             let cells = self.draft.grid_for(&d.id).map_or(Vec::new(), |grid| grid.preview(d.work_area).into_iter().map(|cell| cell.rect).collect());
             Screen { bounds: d.bounds, cells, label: d.label.to_lowercase(), tiled: self.tiled(d) }
         });
+        let gallery = (0..=self.draft.grids.len()).filter(|_| page == GRID).map(|number| self.thumb(number)).collect();
         let (screens, buttons) = (screens.collect(), if page == GRID { TOOLS.map(|tool| self.button(tool)).into() } else { Vec::new() });
-        VIEW.with_borrow_mut(|view| (view.screens, view.buttons) = (screens, buttons));
-        let (rows, title, path) = (self.rows(page), self.editor_title(subject), self.file(subject).display().to_string());
+        let in_use = self.draft.grid_number(&self.display().id) as usize;
+        VIEW.with_borrow_mut(|view| (view.screens, view.gallery, view.in_use, view.buttons) = (screens, gallery, in_use, buttons));
+        // The license, on the about page, is kept in no file of the user's, and is only to be read (0xCF: EM_SETREADONLY).
+        let (rows, path) = (self.rows(page), if page == ABOUT { String::new() } else { self.file(subject).display().to_string() });
+        unsafe { SendMessageW(self.edits[3], 0xCF, (page == ABOUT) as WPARAM, 0) };
+        // A rule that is open is named by its place, and what it matches is told under it.
+        let open = self.opened().filter(|_| page == RULES).map(|(at, _)| at);
+        let title = if page == ABOUT { "the MIT license".into() } else { open.map_or_else(|| self.editor_title(subject), |at| format!("rule {} of {}", at + 1, self.draft.window_rules.len())) };
+        let note = open.map_or(String::new(), |at| rule_note(&self.draft.window_rules, at, &self.open_windows));
+        // Home says how a command is given, and what dragging does, as the start-up pop-up does.
+        let first_steps = crate::app::startup_rows(&self.draft).split_off(1).into_iter().map(|(keys, does)| (keys.to_lowercase(), does)).collect();
         VIEW.with_borrow_mut(|view| {
-            (view.editor_title, view.editor_path, view.reset_armed) = (title, path, self.armed == Some(Armed::Everything));
+            (view.editor_title, view.editor_path, view.reset_armed, view.rule_note, view.first_steps) = (title, path, self.armed == Some(Armed::Everything), note, first_steps);
             view.rows = rows;
             view.cursor = view.cursor.filter(|&c| c < view.rows.len());
             view.scroll = view.scroll.min(view.rows.len().saturating_sub(view.visible()));
             view.clock.tick(); // the page marker or the highlight may have somewhere to go
         });
         self.place_edits();
-        for (edit, shown) in self.edits.iter().zip([page == KEYS, page == EXCLUSIONS, page == EXCLUSIONS, editor]) {
+        for (edit, shown) in self.edits.iter().zip([page == KEYS, open.is_some(), open.is_some(), editor]) {
             unsafe { ShowWindow(*edit, if shown { SW_SHOW } else { SW_HIDE }) };
         }
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
@@ -863,12 +1202,26 @@ impl ConfigWindow {
         VIEW.with_borrow_mut(|view| view.status = text.to_string());
     }
 
-    /// Other actions that use the same keys in the same mode as this one.
-    fn conflicts(&self, index: usize) -> Vec<String> {
-        let normalized = |b: &Keybinding| (b.keys.iter().map(|&k| keys::normalize(k)).collect::<BTreeSet<_>>(), b.is_direct_mode);
+    /// The other commands that have the same keys as this one, direct or not: after the hotkey, those
+    /// keys would do both, the first one listed and the direct one.
+    fn conflicts(&self, index: usize) -> Vec<usize> {
+        let normalized = |b: &Keybinding| b.keys.iter().map(|&k| keys::normalize(k)).collect::<BTreeSet<_>>();
         let Some(mine) = self.draft.keybindings[index].1.as_ref().map(normalized) else { return Vec::new() };
         let others = self.draft.keybindings.iter().enumerate().filter(|(i, (_, b))| *i != index && b.as_ref().map(normalized).as_ref() == Some(&mine));
-        others.map(|(_, (action, _))| action.label().to_lowercase()).collect()
+        others.map(|(i, _)| i).collect()
+    }
+
+    /// Makes a keybinding direct, or not; it says why where it cannot be.
+    fn make_direct(&mut self, action: usize) -> Option<String> {
+        let binding = self.draft.keybindings[action].1.as_mut();
+        match binding {
+            None => Some(NO_KEYS_YET.into()),
+            Some(binding) if !binding.is_direct_mode && !settings::can_be_direct(&binding.keys) => Some(format!("It can't be direct: {}.", direct_needs())),
+            Some(binding) => {
+                binding.is_direct_mode = !binding.is_direct_mode;
+                None
+            }
+        }
     }
 
     /// Writes settings.json and the autostart entry. Tests must never touch the user's real ones.
@@ -887,9 +1240,6 @@ impl ConfigWindow {
 
     /// Saves what changed since the last time; `Some` with the settings to put into effect.
     fn apply(&mut self) -> Option<Settings> {
-        let lines = |text: String| text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
-        self.draft.process_ignore_list = lines(self.text(self.edits[1]));
-        self.draft.class_ignore_list = lines(self.text(self.edits[2]));
         if self.draft == self.saved && self.autostart == self.saved_autostart {
             return None;
         }
@@ -969,8 +1319,9 @@ impl ConfigWindow {
     /// What the foot of the window says of the page while there is nothing else to say.
     fn idle(&self) -> &'static str {
         match VIEW.with_borrow(|view| view.page) {
-            EXCLUSIONS => EXCLUSIONS_HELP,
-            GRID if !self.tiled(self.display()) => NOT_TILED,
+            HOME => HOME_HELP,
+            ABOUT => ABOUT_HELP,
+            RULES => RULES_HELP,
             GRID => GRID_HELP,
             SHARING => SHARING_HELP,
             _ => IDLE,
@@ -1000,6 +1351,30 @@ impl ConfigWindow {
         (row < grid.columns().get(column)?.rows().len()).then_some((grid, column, row))
     }
 
+    /// The rows of the chosen cell's size that can be changed, its width first: on an upright display
+    /// that is its share of its column, and its height is its column's share.
+    fn sizes(&self) -> Vec<Field> {
+        let Some((grid, column, _)) = self.chosen() else { return Vec::new() };
+        let (columns, rows) = (grid.columns().len(), grid.columns()[column].rows().len());
+        let parts = if self.sideways() { [(0, columns), (1, rows)] } else { [(1, rows), (0, columns)] };
+        parts.into_iter().filter(|&(_, count)| count > 1).map(|(part, _)| Field::CellShare(part)).collect()
+    }
+
+    /// A grid of the list (0 for none) as the gallery shows it, for the chosen display.
+    fn thumb(&self, number: usize) -> Thumb {
+        let (display, area) = (self.display(), self.display().work_area);
+        let grid = self.draft.grids.get(number.wrapping_sub(1));
+        let cells = grid.map_or(Vec::new(), |grid| grid.preview(Rect::new(0, 0, area.width().max(1), area.height().max(1))).into_iter().map(|cell| cell.rect).collect());
+        let others = self.displays.iter().enumerate().filter(|(_, d)| d.id != display.id && self.draft.grid_number(&d.id) as usize == number).map(|(at, _)| at + 1).collect();
+        let help = match (grid, self.draft.grid_number(&display.id) as usize == number) {
+            (None, true) => NO_GRID_HERE.into(),
+            (None, false) => NONE_HELP.into(),
+            (Some(grid), true) => format!("The grid on this display: {}.", grid.label(!self.sideways())),
+            (Some(grid), false) => format!("Puts this grid on this display: {}.", grid.label(!self.sideways())),
+        };
+        Thumb { cells, others, help }
+    }
+
     /// Changes the chosen display's grid, wherever else it is used.
     fn edit_grid(&mut self, change: impl FnOnce(&mut Grid)) {
         let at = (self.draft.grid_number(&self.display().id) as usize).wrapping_sub(1);
@@ -1008,14 +1383,14 @@ impl ConfigWindow {
         }
     }
 
-    /// What a button of the grid page says, and what the foot of the window says of it.
+    /// What a tool of the grid page is called, and what the foot of the window says it does.
     fn tool_text(&self, tool: Tool) -> (&'static str, &'static str) {
-        let sideways = self.sideways();
-        let alone = self.chosen().is_none_or(|(grid, column, _)| grid.columns()[column].rows().len() == 1);
+        let (sideways, second) = (self.sideways(), matches!(tool, Tool::AddRight | Tool::AddBelow) as usize);
         match tool {
-            Tool::SplitAcross | Tool::SplitDown if (tool == Tool::SplitAcross) == sideways && !alone => if sideways { ADD_COLUMN } else { ADD_ROW },
-            Tool::SplitAcross => SPLIT_ACROSS,
-            Tool::SplitDown => SPLIT_DOWN,
+            Tool::AddLeft | Tool::AddRight if sideways => ADD_COLUMN[second],
+            Tool::AddLeft | Tool::AddRight => ADD_CELL[2 + second],
+            Tool::AddAbove | Tool::AddBelow if sideways => ADD_CELL[second],
+            Tool::AddAbove | Tool::AddBelow => ADD_ROW[second],
             Tool::DeleteCell => DELETE_CELL,
             Tool::NewGrid if self.grid().is_none() => FIRST_GRID[!sideways as usize],
             Tool::NewGrid => NEW_GRID,
@@ -1024,14 +1399,14 @@ impl ConfigWindow {
         }
     }
 
-    /// A button of the grid page as it is shown: greyed, and saying why, where it cannot be used now.
+    /// A tool of the grid page as it is shown: what it does, and why it cannot be used now, where it cannot.
     fn button(&self, tool: Tool) -> Button {
         let (label, help) = self.tool_text(tool);
         let tried = self.work(tool, &mut self.draft.clone(), &mut VIEW.with_borrow(|view| view.selected));
-        Button { label: label.into(), help: tried.err().unwrap_or(help).into(), enabled: tried.is_ok() }
+        Button { label: label.into(), help: help.into(), why: tried.err().unwrap_or_default().into() }
     }
 
-    /// Does what a button of the grid page does to `draft`, with `selected` the chosen cell: what there
+    /// Does what a tool of the grid page does to `draft`, with `selected` the chosen cell: what there
     /// is to say about it, or why it cannot be done. Whether it can is known by trying it on copies.
     fn work(&self, tool: Tool, draft: &mut Settings, selected: &mut Option<(usize, usize)>) -> Result<Option<&'static str>, &'static str> {
         let display = self.display();
@@ -1057,34 +1432,28 @@ impl ConfigWindow {
         let (column, row) = selected.filter(|&(column, row)| grid.columns().get(column).is_some_and(|c| row < c.rows().len())).ok_or(NO_CELL)?;
         let (sideways, columns, rows) = (self.sideways(), grid.columns().len(), grid.columns()[column].rows().len());
         let most = |of_cells: bool| MOST[of_cells as usize + if sideways { 0 } else { 2 }];
-        match tool {
-            // Across the columns: a column after this one, which this cell's half is where it stands alone.
-            Tool::SplitAcross | Tool::SplitDown if (tool == Tool::SplitAcross) == sideways => {
-                if !grid.add_column(column) {
-                    return Err(if columns >= MOST_COLUMNS { most(false) } else { TOO_SMALL });
-                }
-                *selected = Some((column + 1, 0));
+        if tool == Tool::DeleteCell {
+            if !grid.remove(column, row) {
+                return Err(LAST_CELL);
+            }
+            // The one that got its room is the chosen one now.
+            *selected = Some(if rows == 1 { (column.saturating_sub(1), 0) } else { (column, row.saturating_sub(1)) });
+            return Ok(Some(DELETED_CELL));
+        }
+        // The new cell is the chosen one; across the columns, there is room for so many of them.
+        let across = matches!(tool, Tool::AddLeft | Tool::AddRight) == sideways;
+        match add_beside(grid, (column, row), tool, sideways) {
+            Some(new) => {
+                *selected = Some(new);
                 Ok(None)
             }
-            Tool::SplitAcross | Tool::SplitDown => {
-                if !grid.add_row(column, row) {
-                    return Err(if rows >= MOST_ROWS { most(true) } else { TOO_SMALL });
-                }
-                *selected = Some((column, row + 1));
-                Ok(None)
-            }
-            _ => {
-                if !grid.remove(column, row) {
-                    return Err(LAST_CELL);
-                }
-                // The one that got its room is the chosen one now.
-                *selected = Some(if rows == 1 { (column.saturating_sub(1), 0) } else { (column, row.saturating_sub(1)) });
-                Ok(Some(DELETED_CELL))
-            }
+            None if across && columns >= MOST_COLUMNS => Err(most(false)),
+            None if !across && rows >= MOST_ROWS => Err(most(true)),
+            None => Err(TOO_SMALL),
         }
     }
 
-    /// Uses a button of the grid page, whichever way in it was asked for: what there is to say about it.
+    /// Uses a tool of the grid page, whichever way in it was asked for: what there is to say about it.
     fn use_tool(&mut self, tool: Tool) -> Option<String> {
         let (mut draft, mut selected) = (self.draft.clone(), VIEW.with_borrow(|view| view.selected));
         match self.work(tool, &mut draft, &mut selected) {
@@ -1098,14 +1467,16 @@ impl ConfigWindow {
     }
 
     /// The menu of the grid page: the chosen cell's tools and the grid's, or the grid's alone, greyed
-    /// as the buttons are; their ids are one past their places in `TOOLS`.
+    /// where they cannot be used now, with the keys that do the same; their ids are one past their
+    /// places in `TOOLS`.
     fn menu_items(&self, cell: bool) -> Vec<(usize, String, bool)> {
-        let tools = TOOLS.iter().enumerate().skip(if cell { 0 } else { 3 });
-        tools.map(|(at, &tool)| {
+        let keys = ["\tCtrl+Left", "\tCtrl+Right", "\tCtrl+Up", "\tCtrl+Down", "\tDel", "", "", ""];
+        let tools = TOOLS.iter().zip(keys).enumerate().skip(if cell { 0 } else { 5 });
+        tools.map(|(at, (&tool, key))| {
             let button = self.button(tool);
             let mut label = button.label;
             label.replace_range(..1, &label[..1].to_uppercase());
-            (at + 1, if tool == Tool::DeleteCell { label + "\tDel" } else { label }, button.enabled)
+            (at + 1, label + key, button.why.is_empty())
         }).collect()
     }
 
@@ -1115,12 +1486,14 @@ impl ConfigWindow {
         let items = self.menu_items(cell);
         let mut menu: Vec<MenuItem> = items.iter().map(|(id, label, enabled)| Some((*id, label.as_str(), false, *enabled))).collect();
         if cell {
-            menu.insert(3, None);
+            menu.insert(5, None);
         }
         let mut at = POINT { x: 0, y: 0 };
         unsafe {
             if which & 2 != 0 {
-                let place = VIEW.with_borrow(|view| view.hits.iter().find(|hit| view.selected.is_some_and(|(column, row)| hit.1 == Hit::Cell(column, row))).map_or(view.picture, |hit| hit.0));
+                // At the chosen cell, or the grid in use.
+                let wanted = VIEW.with_borrow(|view| if cell { view.selected.map(|(column, row)| Hit::Cell(column, row)) } else { Some(Hit::Grid(view.in_use)) });
+                let place = VIEW.with_borrow(|view| view.hits.iter().find(|hit| Some(hit.1) == wanted).map_or(view.picture, |hit| hit.0));
                 at = POINT { x: place.center().x, y: place.center().y };
                 ClientToScreen(self.hwnd, &mut at);
             } else {
@@ -1173,7 +1546,7 @@ impl ConfigWindow {
     fn changed(&self, subject: Subject) -> bool {
         self.own(subject)
             || match subject {
-                Subject::Layout => layout::built_in(&self.draft.layout).is_some_and(|built_in| built_in.trim() != self.rules.trim()),
+                Subject::Layout => layout::built_in(&self.draft.layout).is_some_and(|built_in| built_in.trim() != self.layout_text.trim()),
                 Subject::Theme => !self.css.is_empty(),
             }
     }
@@ -1188,20 +1561,25 @@ impl ConfigWindow {
 
     fn editor_title(&self, subject: Subject) -> String {
         match subject {
-            Subject::Layout => format!("rules of {}", LAYOUTS.iter().find(|l| l.0 == self.draft.layout).map_or(self.draft.layout.as_str(), |l| l.1).to_lowercase()),
+            Subject::Layout => format!("the {} layout as text", LAYOUTS.iter().find(|l| l.0 == self.draft.layout).map_or(self.draft.layout.as_str(), |l| l.1).to_lowercase()),
             Subject::Theme => format!("the {} theme as text", self.draft.theme.to_lowercase()),
         }
     }
 
-    /// Puts the rules of the layout, or the theme, all of it, into the editor: as they are stored,
-    /// whatever was typed there.
+    /// Puts the layout, or the theme, all of it, into the editor as text: as it is stored, whatever was
+    /// typed there.
     fn show_source(&self) {
-        let text = if VIEW.with_borrow(|view| view.page) == LAYOUTS_PAGE { self.rules.clone() } else { self.theme().to_css(None) };
+        let text = match VIEW.with_borrow(|view| view.page) {
+            LAYOUTS_PAGE => self.layout_text.clone(),
+            // Its paragraphs as the box wraps them, not as the file does.
+            ABOUT => LICENSE.replace("\r\n", "\n").split("\n\n").map(|paragraph| paragraph.split_whitespace().collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join("\n\n"),
+            _ => self.theme().to_css(None),
+        };
         unsafe { SetWindowTextW(self.edits[3], wide(&text.replace("\r\n", "\n").replace('\n', "\r\n")).as_ptr()) };
     }
 
     /// Takes what was typed in the editor as the layout or the theme (0xB8: EM_GETMODIFY); true if
-    /// there was anything. Rules that cannot be read stay in the editor, and what is wrong with them
+    /// there was anything. A layout that cannot be read stays in the editor, and what is wrong with it
     /// is the error. A theme is read onto its base, so that what the text leaves out is as the base has it.
     fn apply_text(&mut self, subject: Subject) -> Result<bool, String> {
         if unsafe { SendMessageW(self.edits[3], 0xB8, 0, 0) } == 0 {
@@ -1211,7 +1589,7 @@ impl ConfigWindow {
         match subject {
             Subject::Layout => {
                 layout::Rules::parse(&text, &Self::other_layout)?;
-                self.store_rules(text);
+                self.store_layout(text);
             }
             Subject::Theme => {
                 let mut theme = self.base_theme();
@@ -1230,7 +1608,7 @@ impl ConfigWindow {
         match subject {
             Subject::Layout => {
                 self.draft.layout = name.clone();
-                self.store_rules(self.rules.clone());
+                self.store_layout(self.layout_text.clone());
             }
             Subject::Theme => {
                 // All of it, said outright: the font too.
@@ -1252,7 +1630,7 @@ impl ConfigWindow {
                 if own {
                     self.draft.layout = LAYOUTS[0].0.to_string();
                 }
-                self.read_rules();
+                self.read_layout();
             }
             Subject::Theme => {
                 if own {
@@ -1267,15 +1645,15 @@ impl ConfigWindow {
     }
 
     /// The settings as a code, on the clipboard. What is the user's own goes along: the sheet of
-    /// the theme, and rules that are not as built in.
+    /// the theme, and a layout that is not as built in.
     fn export(&mut self) -> String {
         self.read_css();
         if !cfg!(test) {
-            self.read_rules();
+            self.read_layout();
         }
         let sheet = Some(self.css.as_str()).filter(|css| !css.is_empty());
-        let rules = self.changed(Subject::Layout).then_some(self.rules.as_str());
-        let code = self.draft.export(sheet, rules);
+        let layout = self.changed(Subject::Layout).then_some(self.layout_text.as_str());
+        let code = self.draft.export(sheet, layout);
         unsafe {
             SetWindowTextW(self.edits[4], wide(&code).as_ptr());
             // Tests leave the clipboard alone. 0xB1: EM_SETSEL, here all of it.
@@ -1304,7 +1682,7 @@ impl ConfigWindow {
     /// before `part` shows. A theme and a layout that come with it replace those of the same names.
     fn import(&mut self, part: usize) -> String {
         self.look_at_clipboard();
-        let Some((mut from, sheet, rules)) = self.shared.clone() else { return "There's no tiler code on the clipboard any more.".into() };
+        let Some((mut from, sheet, layout)) = self.shared.clone() else { return "There's no tiler code on the clipboard any more.".into() };
         let page = part.wrapping_sub(1);
         if part == 0 {
             self.draft = from.clone();
@@ -1318,14 +1696,14 @@ impl ConfigWindow {
         }
         if part == 0 || page == LAYOUTS_PAGE {
             self.draft.layout = from.layout.clone();
-            // Rules that cannot be read are left behind: the layout is then as it is here.
-            match rules.filter(|rules| layout::Rules::parse(rules, &Self::other_layout).is_ok()) {
-                Some(rules) => self.store_rules(rules),
+            // A layout that cannot be read is left behind: it is then as it is here.
+            match layout.filter(|text| layout::Rules::parse(text, &Self::other_layout).is_ok()) {
+                Some(text) => self.store_layout(text),
                 None => {
                     if !self.own(Subject::Layout) {
                         let _ = Self::keep(layout::path(&self.draft.layout), "");
                     }
-                    self.read_rules();
+                    self.read_layout();
                 }
             }
         }
@@ -1348,25 +1726,25 @@ impl ConfigWindow {
             (self.draft.grids, self.draft.grid, self.draft.display_grids) = (from.grids.clone(), from.grid, Default::default());
         }
         if part == 0 || page == KEYS {
-            (self.draft.activation_hotkey, self.draft.keybindings) = (from.activation_hotkey.clone(), from.keybindings.clone());
+            (self.draft.activation_hotkey, self.draft.keybindings, self.draft.drag_modifier) = (from.activation_hotkey.clone(), from.keybindings.clone(), from.drag_modifier.clone());
         }
-        if part == 0 || page == EXCLUSIONS {
-            (self.draft.process_ignore_list, self.draft.class_ignore_list) = (from.process_ignore_list.clone(), from.class_ignore_list.clone());
-            self.show_lists();
+        if part == 0 || page == RULES {
+            self.draft.window_rules = from.window_rules.clone();
+            self.open_rule(None, None);
         }
         self.theme_changed = true;
         if part == 0 { "Imported everything.".into() } else { format!("Imported the {} settings.", PAGES[page.min(PAGES.len() - 1)]) }
     }
 
-    /// The rules of another layout, for one that uses it. Tests never look at the user's.
+    /// Another layout as text, for one that uses it. Tests never look at the user's.
     fn other_layout(name: &str) -> Option<String> {
         if cfg!(test) { layout::built_in(name).map(String::from) } else { layout::source(name) }
     }
 
-    /// Reads the rules of the draft's layout. Tests never look at the user's.
-    fn read_rules(&mut self) {
+    /// Reads the draft's layout as text. Tests never look at the user's.
+    fn read_layout(&mut self) {
         let name = &self.draft.layout;
-        self.rules = Self::other_layout(name).unwrap_or_default();
+        self.layout_text = Self::other_layout(name).unwrap_or_default();
     }
 
     /// Writes a file of the user's (a theme, a layout), or removes it where there is nothing to keep. Not in tests.
@@ -1381,12 +1759,12 @@ impl ConfigWindow {
         }
     }
 
-    /// Makes `rules` (which were read without fault) the rules of the draft's layout and stores them: a layout
-    /// that is built in has a file only while it is not as built in.
-    fn store_rules(&mut self, rules: String) {
-        let as_built = layout::built_in(&self.draft.layout).is_some_and(|built_in| built_in.trim() == rules.trim());
-        let stored = Self::keep(layout::path(&self.draft.layout), if as_built { "" } else { &rules });
-        (self.rules, self.theme_changed) = (rules, true);
+    /// Makes `text` (which was read without fault) the draft's layout and stores it: a layout that is
+    /// built in has a file only while it is not as built in.
+    fn store_layout(&mut self, text: String) {
+        let as_built = layout::built_in(&self.draft.layout).is_some_and(|built_in| built_in.trim() == text.trim());
+        let stored = Self::keep(layout::path(&self.draft.layout), if as_built { "" } else { &text });
+        (self.layout_text, self.theme_changed) = (text, true);
         self.status(&stored.map_or_else(|error| format!("Couldn't save the layout: {error}"), |_| "Saved.".into()));
         self.show_source();
     }
@@ -1404,10 +1782,9 @@ impl ConfigWindow {
         self.show_source();
     }
 
-    /// The eyedropper: the next click, wherever it lands, picks that window for an ignore list (0: by
-    /// its process, 1: by its window class). A window over every display that is as good as
-    /// invisible takes the click, so that it does nothing else.
-    fn pick(&mut self, list: usize) {
+    /// The eyedropper: the next click, wherever it lands, picks that window for a new rule. A window over
+    /// every display that is as good as invisible takes the click, so that it does nothing else.
+    fn pick(&mut self) {
         let class_name = wide("TilerPicker");
         unsafe {
             let mut class: WNDCLASSW = std::mem::zeroed();
@@ -1418,35 +1795,73 @@ impl ConfigWindow {
             let [x, y, width, height] = [SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|metric| GetSystemMetrics(metric));
             let picker = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class_name.as_ptr(), null(), WS_POPUP, x, y, width, height, self.hwnd, null_mut(), null_mut(), null());
             SetLayeredWindowAttributes(picker, 0, 1, LWA_ALPHA);
-            VIEW.with_borrow_mut(|view| view.picking = Some(list));
+            VIEW.with_borrow_mut(|view| view.picking = true);
             ShowWindow(picker, SW_SHOW);
             SetForegroundWindow(picker);
         }
-        self.status("Click the window to add. Right-click or press any key to cancel.");
     }
 
-    /// The eyedropper is back, with a window or without: its process or its window class goes onto the list.
-    pub(super) fn picked(&mut self, list: usize, hwnd: isize) {
-        let name = if list == 0 { window::process_name(hwnd) } else { window::class_name(hwnd) };
-        // Nothing where there was no window or no telling whose it is, and never tiler itself.
-        let nothing = if hwnd == 0 {
-            Some("Cancelled: nothing was added.")
-        } else if window::is_own(hwnd) {
-            Some("That's tiler's own window, which is never tiled anyway.")
-        } else if name.is_empty() {
-            Some(if list == 0 { "Couldn't tell which app that window belongs to, so nothing was added." } else { "Couldn't read that window's class name, so nothing was added." })
+    /// The eyedropper is back, with a window or without: a new rule for it goes at the top of the list,
+    /// open. What there is to say about it.
+    pub(super) fn picked(&mut self, hwnd: isize) -> &'static str {
+        if hwnd == 0 {
+            return CANCELLED;
+        }
+        let (app, class) = (window::process_name(hwnd), window::class_name(hwnd));
+        match picked_rule(window::is_own(hwnd), &app, &class) {
+            Ok(rule) => {
+                self.draft.window_rules.insert(0, rule);
+                // What of the window to match is asked where there is a choice.
+                let both = !app.is_empty() && !class.is_empty();
+                self.open_rule(Some(0), both.then_some((app, class)));
+                PICKED
+            }
+            Err(why) => why,
+        }
+    }
+
+    /// Moves a rule up (-1) or down (1) the list; the rule that is open, or the cursor on the list, goes with it.
+    fn move_rule(&mut self, at: usize, by: isize) {
+        let to = at.saturating_add_signed(by);
+        if to == at || to >= self.draft.window_rules.len() {
+            return;
+        }
+        self.draft.window_rules.swap(at, to);
+        VIEW.with_borrow_mut(|view| match view.rule {
+            Some(_) => view.rule = Some(to),
+            None => {
+                view.cursor = Some(FIRST_RULE + to);
+                view.scroll = view.scroll.clamp((FIRST_RULE + to + 1).saturating_sub(view.visible()), FIRST_RULE + to);
+            }
+        });
+    }
+
+    /// Takes a rule off the list, for Ctrl+Z to bring back; from the rule itself, back to the list.
+    fn remove_rule(&mut self, at: usize) -> Option<String> {
+        if at >= self.draft.window_rules.len() {
+            return None;
+        }
+        self.removed.push((at, self.draft.window_rules.remove(at)));
+        if VIEW.with_borrow(|view| view.rule).is_some() {
+            self.open_rule(None, None);
         } else {
-            None
-        };
-        if let Some(nothing) = nothing {
-            return self.status(nothing);
+            // The cursor stays on its row: the rule after it now, or the last.
+            let rows = FIRST_RULE + self.draft.window_rules.len();
+            VIEW.with_borrow_mut(|view| view.cursor = view.cursor.map(|row| row.min(rows - 1)).filter(|&row| row >= FIRST_RULE));
         }
-        let edit = self.edits[1 + list.min(1)];
-        let text = self.text(edit);
-        if !text.lines().any(|line| line.trim().eq_ignore_ascii_case(&name)) {
-            let lines = format!("{}{}{name}", text.trim_end(), if text.trim().is_empty() { "" } else { "\r\n" });
-            unsafe { SetWindowTextW(edit, wide(&lines).as_ptr()) };
-        }
+        Some(REMOVED.to_string())
+    }
+
+    /// What the "match" row offers for the window the open rule was made for: its app, its window class, both.
+    fn match_choices(&self) -> Option<[(String, String); 3]> {
+        let (app, class) = self.picked.clone()?;
+        Some([(app.clone(), String::new()), (String::new(), class.clone()), (app, class)])
+    }
+
+    /// Which of those the open rule has, if it has one of them.
+    fn matched(&self, choices: &[(String, String)]) -> Option<usize> {
+        let (_, rule) = self.opened()?;
+        choices.iter().position(|(app, class)| *app == rule.app && *class == rule.class)
     }
 
     /// Changes what a row edits: `step` is -1 or 1 for the arrows and 0 for the row's main action.
@@ -1467,7 +1882,7 @@ impl ConfigWindow {
             Field::Policy => {
                 let names = layout::names();
                 self.draft.layout = names[turn(names.iter().position(|name| *name == self.draft.layout).unwrap_or(0), names.len())].clone();
-                self.read_rules();
+                self.read_layout();
             }
             Field::Theme => {
                 let names = theme::names();
@@ -1487,6 +1902,11 @@ impl ConfigWindow {
                 let length = THEME_LENGTHS[i].1(&mut theme);
                 *length = (*length + if step < 0 { -1 } else { 1 }).clamp(0, THEME_LENGTHS[i].2);
                 self.store_theme(&theme);
+            }
+            Field::Display => {
+                let next = turn(VIEW.with_borrow(|view| view.screen), self.displays.len());
+                VIEW.with_borrow_mut(|view| (view.screen, view.selected) = (next, None));
+                self.status(self.idle());
             }
             Field::Grid => {
                 let (mut draft, number) = (self.draft.clone(), turn(self.draft.grid_number(&self.display().id) as usize, self.draft.grids.len() + 1));
@@ -1518,9 +1938,35 @@ impl ConfigWindow {
                     *COLORS[color].2(&mut self.draft) = picked;
                 }
             }
-            Field::Binding(_) | Field::Activation if step == 0 => {
+            Field::Binding(_) | Field::Activation | Field::DragKeys if step == 0 => {
                 keys::capture_keys(true);
                 VIEW.with_borrow_mut(|view| view.capturing = Some(field));
+            }
+            // What a rule of the list does, or the rule that is open.
+            Field::Rule(_) | Field::Does => {
+                let at = if let Field::Rule(at) = field { Some(at) } else { self.opened().map(|(at, _)| at) };
+                if let Some(rule) = at.and_then(|at| self.draft.window_rules.get_mut(at)) {
+                    rule.does = DOES[turn(rule.does as usize, DOES.len())].0;
+                }
+            }
+            Field::RuleOn => {
+                if let Some(rule) = VIEW.with_borrow(|view| view.rule).and_then(|at| self.draft.window_rules.get_mut(at)) {
+                    rule.on = !rule.on;
+                }
+            }
+            // Where nothing of the window it was made for is matched yet, the arrows start at either end.
+            Field::Match => {
+                if let (Some(choices), Some(at)) = (self.match_choices(), VIEW.with_borrow(|view| view.rule)) {
+                    let now = self.matched(&choices).unwrap_or(if step < 0 { 0 } else { choices.len() - 1 });
+                    let (app, class) = choices[turn(now, choices.len())].clone();
+                    (self.draft.window_rules[at].app, self.draft.window_rules[at].class) = (app, class);
+                    self.show_rule();
+                }
+            }
+            Field::Place if step != 0 => {
+                if let Some((at, _)) = self.opened() {
+                    self.move_rule(at, step);
+                }
             }
             _ => {}
         }
@@ -1534,13 +1980,20 @@ impl ConfigWindow {
             // Nor does a row the editor is open over.
             view.rows.get(argument as usize).filter(|row| row.enabled && !view.editor()).map(|row| row.field)
         });
+        // What is typed in the boxes of a rule is that rule's: what it matches is told as the user types,
+        // and saved when they leave the box.
+        self.take_typed();
+        if (event, argument) == (EV_TYPED, 0) {
+            self.refresh();
+            return ConfigOutcome::Nothing;
+        }
         let (page, editing) = VIEW.with_borrow(|view| (view.page, view.editor()));
         let subject = Self::subject(page);
         // They may have been edited elsewhere. (Tests write no files: what they changed is only here.)
         if !cfg!(test) && !editing {
             match page {
                 THEME => self.read_css(),
-                LAYOUTS_PAGE => self.read_rules(),
+                LAYOUTS_PAGE => self.read_layout(),
                 _ => {}
             }
         }
@@ -1567,6 +2020,57 @@ impl ConfigWindow {
             }
             (EV_PRIMARY, Some(Field::Reset(subject))) => note = Some(self.undo(subject)),
             (EV_PRIMARY, Some(Field::Import(part))) => note = Some(self.import(part)),
+            // The rules page: a rule is opened, made, turned on or off, moved, removed and brought back.
+            (EV_PRIMARY, Some(Field::Rule(at))) => self.open_rule(Some(at), None),
+            (EV_PRIMARY, Some(Field::PickWindow)) => {
+                self.pick();
+                note = Some(PICKING.into());
+            }
+            (EV_PRIMARY, Some(Field::AddRule)) => {
+                self.draft.window_rules.insert(0, Rule { app: String::new(), class: String::new(), does: Does::NeverTile, on: true });
+                self.open_rule(Some(0), None);
+                // Shown first, to take the keyboard.
+                self.refresh();
+                unsafe { SetFocus(self.edits[1]) };
+                note = Some(ADDED.into());
+            }
+            // Into the box, after what it holds (0xB1: EM_SETSEL).
+            (EV_PRIMARY, Some(Field::Pattern(part))) => unsafe {
+                let edit = self.edits[1 + part.min(1)];
+                SetFocus(edit);
+                SendMessageW(edit, 0xB1, i32::MAX as WPARAM, i32::MAX as LPARAM);
+            },
+            (EV_DIRECT, Some(Field::Rule(at))) => self.draft.window_rules[at].on ^= true,
+            (EV_PRIMARY, Some(Field::RemoveRule)) | (EV_CLEAR, Some(_)) if page == RULES => {
+                let at = if let Some(Field::Rule(at)) = field { Some(at) } else { self.opened().map(|(at, _)| at) };
+                note = at.and_then(|at| self.remove_rule(at));
+            }
+            (EV_ORDER, _) => {
+                let at = match VIEW.with_borrow(|view| view.rows.get(argument as usize >> 1).map(|row| row.field)) {
+                    Some(Field::Rule(at)) => Some(at),
+                    _ => self.opened().map(|(at, _)| at),
+                };
+                if let Some(at) = at {
+                    self.move_rule(at, if argument & 1 == 1 { 1 } else { -1 });
+                }
+            }
+            (EV_UNDO, _) if page == RULES => {
+                note = Some(match self.removed.pop() {
+                    Some((at, rule)) => {
+                        let at = at.min(self.draft.window_rules.len());
+                        self.draft.window_rules.insert(at, rule);
+                        VIEW.with_borrow_mut(|view| match view.rule {
+                            Some(open) => view.rule = Some(open + (open >= at) as usize),
+                            None => view.cursor = Some(FIRST_RULE + at),
+                        });
+                        RESTORED
+                    }
+                    None => "Nothing to undo.",
+                }
+                .to_string());
+            }
+            (EV_EDIT, _) if page == RULES => self.open_rule(None, None),
+            (EV_LOOK, _) if page == RULES => self.look_at_windows(),
             // A cell was chosen in the picture, or the grid was given another shape there.
             (EV_GRID, _) => {
                 if let Some(edited) = VIEW.with_borrow_mut(|view| view.edited.take()) {
@@ -1574,6 +2078,11 @@ impl ConfigWindow {
                 }
             }
             (EV_TOOL, _) => note = TOOLS.get(argument as usize).and_then(|&tool| self.use_tool(tool)),
+            (EV_CHOOSE, _) if argument as usize <= self.draft.grids.len() => {
+                let mut draft = self.draft.clone();
+                self.choose(&mut draft, argument as i32);
+                self.draft = draft;
+            }
             (EV_MENU, _) => note = self.menu(argument),
             (EV_DISPLAY, _) if (argument as usize) < self.displays.len() => {
                 VIEW.with_borrow_mut(|view| (view.screen, view.selected) = (argument as usize, None));
@@ -1628,7 +2137,7 @@ impl ConfigWindow {
                 // Leaving the editor is going back from it: what cannot be read keeps the page.
                 let stays = editing.then(|| self.apply_text(subject).err()).flatten();
                 note = stays.as_ref().map(|problem| format!("{} Put it right or discard it first.", sentence(problem)));
-                let page = if stays.is_some() { page } else { (argument as usize).min(PAGES.len() - 1) };
+                let page = if stays.is_some() { page } else { (argument as usize).min(ABOUT) };
                 if page == SHARING {
                     self.look_at_clipboard();
                 }
@@ -1639,29 +2148,44 @@ impl ConfigWindow {
                         (view.screen, view.selected) = (here, None);
                     }
                     if page != view.page {
-                        // The page comes in from the side of the list it was chosen on.
-                        (view.shift, view.fade) = (if page > view.page { PAGE_SLIDE } else { -PAGE_SLIDE }, 0.0);
+                        // The page comes in from the side of the list it was chosen on; home with its logo put together.
+                        (view.shift, view.fade) = (if nav_y(page) > nav_y(view.page) { PAGE_SLIDE } else { -PAGE_SLIDE }, 0.0);
+                        view.apart = if page == HOME { 100.0 } else { 0.0 };
                         // (Another page starts at its top: nothing scrolls there.)
                         (view.cursor, view.scroll, view.scroll_y, view.editing) = (None, 0, 0.0, false);
                     }
                     view.page = page;
+                    // Out of a rule that is open, to the list or another page.
+                    if view.rule.take().is_some() {
+                        view.cursor = None;
+                    }
                 });
+                self.picked = None;
                 self.status(self.idle());
             }
+            (EV_PRIMARY, Some(Field::Door(page))) => return self.on_event(EV_NAV, page as u32),
+            (EV_PRIMARY, Some(Field::About(at))) => match facts().into_iter().nth(at).map(|fact| fact.3) {
+                Some(Opens::License) => {
+                    VIEW.with_borrow_mut(|view| view.editing = true);
+                    self.show_source();
+                    unsafe { SetFocus(self.edits[3]) };
+                }
+                // A web page opens in the browser, as a file does in its program. Not from a test.
+                Some(Opens::Web(url)) if !cfg!(test) => super::open_path(Path::new(&url)),
+                Some(Opens::Path(path)) if !cfg!(test) => super::open_path(&path),
+                _ => {}
+            },
+            // The arrows make a keybinding direct, or not, as a click on "direct" does.
+            (EV_DIRECT | EV_BACK | EV_ON, Some(Field::Binding(action))) => note = self.make_direct(action),
             (EV_PRIMARY, Some(field)) => self.change(field, 0),
             (EV_BACK, Some(field)) => self.change(field, -1),
             (EV_ON, Some(field)) => self.change(field, 1),
             (EV_CLEAR, Some(Field::Binding(action))) => self.draft.keybindings[action].1 = None,
             (EV_CLEAR, Some(Field::Activation)) => self.draft.activation_hotkey = None,
-            (EV_DIRECT, Some(Field::Binding(action))) => {
-                if let Some(binding) = &mut self.draft.keybindings[action].1 {
-                    binding.is_direct_mode = !binding.is_direct_mode;
-                }
-            }
-            (EV_PICK, _) => self.pick(argument as usize),
+            (EV_CLEAR, Some(Field::DragKeys)) => self.draft.drag_modifier.clear(),
             (EV_PICKED, _) => {
                 let hwnd = VIEW.with_borrow_mut(|view| std::mem::take(&mut view.picked));
-                self.picked(argument as usize, hwnd);
+                note = Some(self.picked(hwnd).into());
             }
             (EV_RESET, _) if armed != Some(Armed::Everything) => {
                 self.armed = Some(Armed::Everything);
@@ -1670,8 +2194,8 @@ impl ConfigWindow {
             (EV_RESET, _) => {
                 self.draft = Settings::default();
                 self.read_css();
-                self.read_rules();
-                self.show_lists();
+                self.read_layout();
+                self.open_rule(None, None);
                 note = Some("Every setting and key is as it came.".to_string());
             }
             (EV_CLOSE, _) => {
@@ -1684,7 +2208,7 @@ impl ConfigWindow {
                     None => ConfigOutcome::Close,
                 };
             }
-            _ => {} // the search box or a list changed, the window came to the front, or the row is gone
+            _ => {} // the search box changed, a text box was left, the window came to the front, or the row is gone
         }
         // A change made to the grids on their page can be taken back; one made elsewhere (a reset, an
         // import) starts afresh. The list is shared: a grid that is changed is changed wherever it is used.
@@ -1704,8 +2228,6 @@ impl ConfigWindow {
         }
         // A theme or a layout that changed is put into effect like settings that did.
         let settings = self.apply().or(std::mem::take(&mut self.theme_changed).then(|| self.draft.clone()));
-        // That the display shown is not tiled says more than that a change was saved.
-        let note = note.or_else(|| (self.idle() == NOT_TILED).then(|| NOT_TILED.into()));
         if let Some(note) = note {
             self.status(&note);
             VIEW.with_borrow_mut(|view| view.notice = true);
@@ -1715,26 +2237,56 @@ impl ConfigWindow {
     }
 
     /// The key combination asked for with the main action of a keybinding or of the activation hotkey arrived.
+    /// Keys that cannot work there, or would do two things at once, are not taken, and the foot says why;
+    /// keys another command had are taken from it.
     pub fn on_captured(&mut self, keys: BTreeSet<Key>) -> ConfigOutcome {
-        let mut note = None;
-        match VIEW.with_borrow_mut(|view| view.capturing.take()) {
+        // Either side will do for a modifier.
+        let normalized: BTreeSet<Key> = keys.iter().map(|&k| keys::normalize(k)).collect();
+        let hotkey = self.draft.activation_hotkey.clone().unwrap_or_default();
+        let note = match VIEW.with_borrow_mut(|view| view.capturing.take()) {
             Some(Field::Binding(action)) if action < self.draft.keybindings.len() => {
                 let is_direct_mode = self.draft.keybindings[action].1.as_ref().is_some_and(|b| b.is_direct_mode);
-                self.draft.keybindings[action].1 = Some(Keybinding { keys, is_direct_mode });
-                let conflicts = self.conflicts(action);
-                note = (!conflicts.is_empty()).then(|| format!("Saved. These use the same keys: {}.", conflicts.join(", ")));
+                if normalized == hotkey {
+                    Some(IS_HOTKEY.to_string())
+                } else if is_direct_mode && !settings::can_be_direct(&normalized) {
+                    Some(format!("The keys didn't change: {}.", direct_needs()))
+                } else {
+                    self.draft.keybindings[action].1 = Some(Keybinding { keys, is_direct_mode });
+                    let taken = self.conflicts(action);
+                    for &other in &taken {
+                        self.draft.keybindings[other].1 = None;
+                    }
+                    let names: Vec<String> = taken.iter().map(|&other| Action::all()[other].label.clone()).collect();
+                    (!names.is_empty()).then(|| format!("Saved. {} had these keys, and {} none now.", names.join(" and "), if names.len() > 1 { "have" } else { "has" }))
+                }
             }
             Some(Field::Activation) => {
-                // Either side will do for a modifier.
-                let keys: BTreeSet<Key> = keys.into_iter().map(keys::normalize).collect();
-                if settings::is_activation(&keys) {
-                    self.draft.activation_hotkey = Some(keys);
+                let bound = self.draft.keybindings.iter().position(|(_, b)| b.as_ref().is_some_and(|b| b.keys.iter().map(|&k| keys::normalize(k)).collect::<BTreeSet<_>>() == normalized));
+                if !settings::is_activation(&normalized) {
+                    Some(format!("The hotkey didn't change: it needs Ctrl, Alt, Shift or {} together with one other key.", super::SUPER_KEY))
+                } else if normalized == self.draft.drag_modifier {
+                    Some(HOTKEY_DRAGS.to_string())
+                } else if let Some(bound) = bound {
+                    Some(format!("The hotkey didn't change: {} has those keys.", Action::all()[bound].label))
                 } else {
-                    note = Some(format!("The hotkey didn't change: it needs Ctrl, Alt, Shift or {} together with one other key.", super::SUPER_KEY));
+                    self.draft.activation_hotkey = Some(normalized);
+                    None
+                }
+            }
+            Some(Field::DragKeys) => {
+                if !normalized.iter().all(|&k| keys::is_modifier(k)) {
+                    Some(drag_needs())
+                } else if normalized.contains(&keys::LSHIFT) {
+                    Some(DRAG_SHIFT.to_string())
+                } else if normalized == hotkey {
+                    Some(IS_HOTKEY.to_string())
+                } else {
+                    self.draft.drag_modifier = normalized;
+                    None
                 }
             }
             _ => return ConfigOutcome::Nothing,
-        }
+        };
         let outcome = self.apply().map_or(ConfigOutcome::Nothing, |settings| ConfigOutcome::Saved { settings: Box::new(settings), close: false });
         if let Some(note) = note {
             self.status(&note);
@@ -1793,11 +2345,17 @@ impl ConfigWindow {
         self.spot_of(row.map_or(Hit::Line(column, None), |row| Hit::Cell(column, row)))
     }
 
-    /// Where in the window something that can be clicked is, as a mouse message says it.
+    /// Where in the window something that can be clicked is, as a mouse message says it: its middle.
     #[cfg(test)]
     pub(super) fn spot_of(&self, wanted: Hit) -> LPARAM {
-        let r = VIEW.with_borrow(|view| view.hits.iter().find(|hit| hit.1 == wanted).map(|hit| hit.0)).expect("it is in the window");
+        let r = self.place_of(wanted);
         ((((r.top + r.bottom) / 2) << 16) | ((r.left + r.right) / 2)) as LPARAM
+    }
+
+    /// Where in the window something that can be clicked was painted.
+    #[cfg(test)]
+    pub(super) fn place_of(&self, wanted: Hit) -> Rect {
+        VIEW.with_borrow(|view| view.hits.iter().find(|hit| hit.1 == wanted).map(|hit| hit.0)).expect("it is in the window")
     }
 
     /// The id of the display the grid page shows.
@@ -1852,9 +2410,18 @@ mod tests {
     /// The foot of the window has room for two lines of about fifty characters.
     #[test]
     fn help_fits_its_place() {
-        let tools = [SPLIT_ACROSS, SPLIT_DOWN, ADD_COLUMN, ADD_ROW, DELETE_CELL, NEW_GRID, FIRST_GRID[0], FIRST_GRID[1], EVEN_OUT, DELETE_GRID].map(|tool| tool.1);
-        let notes = [NO_GRID, NO_CELL, LAST_CELL, TOO_SMALL, ALL_GRIDS, NEW_GRID_NOTE, DELETED_CELL, DELETED_GRID, "Deleted the cell. Ctrl+Z brings it back. Also used on displays 1, 3 and 4."];
-        let texts = HELP.iter().map(|help| help.1).chain(POLICY_HELP).chain([KEYS_HELP, OWN_LAYOUT_HELP, IDLE, EXCLUSIONS_HELP, GRID_HELP, NOT_TILED, SHARING_HELP]).chain(tools).chain(notes).chain(MOST);
+        let tools = ADD_COLUMN.into_iter().chain(ADD_ROW).chain(ADD_CELL).chain([DELETE_CELL, NEW_GRID, FIRST_GRID[0], FIRST_GRID[1], EVEN_OUT, DELETE_GRID]).map(|tool| tool.1);
+        // The longest name a grid can have, in what the gallery says of it.
+        let long = Grid::of(&[(1, vec![1]), (1, vec![1, 1]), (3, vec![1; 4]), (1, vec![1; 4]), (1, vec![1; 4]), (1, vec![1; 4])]).label(false);
+        let grids = [format!("Puts this grid on this display: {long}."), format!("The grid on this display: {long}.")];
+        let notes = [NO_GRID, NO_CELL, LAST_CELL, TOO_SMALL, ALL_GRIDS, NEW_GRID_NOTE, DELETED_CELL, DELETED_GRID, "Deleted the cell. Ctrl+Z brings it back. Also used on displays 1, 3 and 4.", NO_GRID_HERE, NONE_HELP];
+        let rules = [RULES_HELP, PICKING, PICKED, CANCELLED, OWN_WINDOW, NO_NAME, ADDED, REMOVED, RESTORED];
+        // What the keys page says of keys it won't take or took from another command, the longest there can be.
+        let longest = Action::all().iter().map(|info| info.label.as_str()).max_by_key(|label| label.len()).unwrap_or_default();
+        let keys = [format!("The keys didn't change: {}.", direct_needs()), format!("It can't be direct: {}.", direct_needs()), drag_needs(), format!("Saved. {longest} had these keys, and has none now."), format!("The hotkey didn't change: {longest} has those keys.")];
+        let about = facts().into_iter().map(|fact| fact.4);
+        let home = [HOME_HELP, ABOUT_HELP, IS_HOTKEY, DRAG_SHIFT, HOTKEY_DRAGS, NO_KEYS_YET, crate::render::settings::CREDIT_HELP];
+        let texts = HELP.iter().map(|help| help.1).chain(POLICY_HELP).chain([KEYS_HELP, OWN_LAYOUT_HELP, IDLE, GRID_HELP, SHARING_HELP]).chain(tools).chain(notes).chain(MOST).chain(rules).chain(home).chain(about).chain(keys.iter().chain(&grids).map(String::as_str));
         assert_eq!(None, texts.clone().filter(|text| text.chars().count() > 96).max_by_key(|text| text.len()));
         // Two lines as they are drawn, in the system's text and monospaced fonts at the usual scales.
         let mut over = Vec::new();
@@ -1875,8 +2442,8 @@ mod tests {
             assert!(HELP.iter().any(|help| help.0 == name.trim_end_matches(char::is_numeric)), "{name}");
         }
         // What depends on another setting is listed under one: not first on its page, nor right under a
-        // heading. The gap between windows hangs on one on another page, and is not indented.
-        for (name, _) in DEPENDS.iter().filter(|depends| depends.0 != "WindowPadding") {
+        // heading. What hangs on one on another page is not indented.
+        for (name, _) in DEPENDS.iter().filter(|depends| !ELSEWHERE.contains(&depends.0)) {
             let follows = |page: &&[&str]| page.windows(2).any(|pair| pair[1] == *name && !pair[0].starts_with('#'));
             assert!([GENERAL, LAYOUT, APPEARANCE].iter().any(follows), "{name}");
         }
@@ -1897,67 +2464,97 @@ mod tests {
         config
     }
 
-    /// The buttons as they are shown: what they say, and whether they can be used.
-    fn buttons() -> Vec<(String, bool)> {
-        VIEW.with_borrow(|view| view.buttons.iter().map(|button| (button.label.clone(), button.enabled)).collect())
+    /// Whether each tool of the grid page can be used now, in the order of `TOOLS`.
+    fn usable() -> Vec<bool> {
+        VIEW.with_borrow(|view| view.buttons.iter().map(|button| button.why.is_empty()).collect())
+    }
+
+    /// The chosen cell of the grid page.
+    fn selected() -> Option<(usize, usize)> {
+        VIEW.with_borrow(|view| view.selected)
+    }
+
+    /// Ctrl, held down or not, as the window procedure reads it. (A message cannot hold it down.)
+    fn ctrl(down: bool) {
+        unsafe {
+            let mut keyboard = [0u8; 256];
+            GetKeyboardState(keyboard.as_mut_ptr());
+            keyboard[VK_CONTROL as usize] = if down { 0x80 } else { 0 };
+            SetKeyboardState(keyboard.as_ptr());
+        }
+    }
+
+    /// What the window procedure reports for these mouse messages, done as the application does it.
+    fn clicked(config: &mut ConfigWindow, moves: &[(u32, LPARAM)]) {
+        moves.iter().for_each(|&(message, at)| _ = unsafe { SendMessageW(config.hwnd, message, 0, at) });
+        let events: Vec<UiEvent> = super::super::QUEUE.with_borrow_mut(|queue| queue.drain(..).filter_map(|msg| if let Msg::Ui(event) = msg { Some(event) } else { None }).collect());
+        for UiEvent::Config(event, argument) in events {
+            config.on_event(event, argument);
+        }
+        let _ = config.picture();
     }
 
     const WIDE: Rect = Rect::new(0, 0, 1920, 1080);
     const UPRIGHT: Rect = Rect::new(1920, 0, 3000, 1920);
 
-    /// Each button of the grid page does what it says, and so do its menu item and its key, which come
-    /// the same way: the menu offers the same, greyed the same, by their places among the buttons.
+    /// Each tool of the grid page does what it says, however it is asked for: the menu offers the same,
+    /// greyed the same, with the keys that do it too, and a control of a cell is for that cell.
     #[test]
     fn the_grid_tools_do_what_they_say() {
         let settings = Settings { grid: 1, grids: vec![Grid::regular(2, 1, Wide::None, 50)], ..Settings::default() };
         let mut config = grid_page(&settings, &[WIDE, UPRIGHT]);
-        let columns = |config: &ConfigWindow| config.draft.grid_for("display 1").map(|grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>());
+        let columns = |config: &ConfigWindow, display: &str| config.draft.grid_for(display).map(|grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>());
+        let labels = |items: Vec<(usize, String, bool)>| items.into_iter().map(|item| item.1).collect::<Vec<_>>();
         let menu = config.menu_items(true);
-        assert_eq!(buttons().iter().map(|button| button.1).collect::<Vec<_>>(), menu.iter().map(|item| item.2).collect::<Vec<_>>());
-        assert_eq!(vec![1, 2, 3, 4, 5, 6], menu.iter().map(|item| item.0).collect::<Vec<_>>());
-        assert_eq!(vec!["New grid", "Even out", "Delete grid"], config.menu_items(false).iter().map(|item| item.1.as_str()).collect::<Vec<_>>());
-        assert_eq!("Delete cell\tDel", menu[2].1);
-        // A cell alone in its column splits left / right into two columns, and top / bottom into two cells.
+        assert_eq!((usable(), (1..=8).collect::<Vec<_>>()), (menu.iter().map(|item| item.2).collect(), menu.iter().map(|item| item.0).collect()));
+        assert_eq!(["Add a column to the left\tCtrl+Left", "Add a column to the right\tCtrl+Right", "Add a cell above\tCtrl+Up", "Add a cell below\tCtrl+Down", "Delete cell\tDel"], labels(menu)[..5]);
+        assert_eq!(vec!["New grid", "Even out", "Delete grid"], labels(config.menu_items(false)));
+        // A column left of the first, a cell below that, one above the new one, and a column right of
+        // the first: each new cell is the chosen one.
         VIEW.with_borrow_mut(|view| view.selected = Some((0, 0)));
-        config.on_event(EV_TOOL, Tool::SplitAcross as u32);
-        assert_eq!((Some(vec![1, 1, 1]), Some((1, 0))), (columns(&config), VIEW.with_borrow(|view| view.selected)));
-        config.on_event(EV_TOOL, Tool::SplitDown as u32);
-        assert_eq!((Some(vec![1, 2, 1]), Some((1, 1))), (columns(&config), VIEW.with_borrow(|view| view.selected)));
-        // One that shares its column cannot be split left / right: a column is added beside its own.
-        assert_eq!(("add a column".to_string(), true), buttons()[0]);
-        config.on_event(EV_TOOL, Tool::SplitAcross as u32);
-        assert_eq!(Some(vec![1, 2, 1, 1]), columns(&config));
-        // Delete, as the key has it; the cell beside takes its room.
+        let mut done = Vec::new();
+        for tool in [Tool::AddLeft, Tool::AddBelow, Tool::AddAbove, Tool::AddRight] {
+            config.on_event(EV_TOOL, tool as u32);
+            done.push((columns(&config, "display 1").unwrap(), selected().unwrap()));
+        }
+        assert_eq!(vec![(vec![1, 1, 1], (0, 0)), (vec![2, 1, 1], (0, 1)), (vec![3, 1, 1], (0, 1)), (vec![3, 1, 1, 1], (1, 0))], done);
+        // A control of the cell the mouse is over is for that cell.
+        let _ = config.picture();
+        let fourth = config.spot(3, Some(0));
+        clicked(&mut config, &[(WM_MOUSEMOVE, fourth)]);
+        let below = config.spot_of(Hit::Tool(Tool::AddBelow, Some((3, 0))));
+        clicked(&mut config, &[(WM_MOUSEMOVE, below), (WM_LBUTTONDOWN, below), (WM_LBUTTONUP, below)]);
+        assert_eq!((Some(vec![3, 1, 1, 2]), Some((3, 1))), (columns(&config, "display 1"), selected()));
+        // Delete, as the key has it: the cell beside takes its room. Display 2 uses this grid too, and the note says so.
         unsafe { SendMessageW(config.hwnd, WM_KEYDOWN, VK_DELETE as WPARAM, 0) };
-        let events: Vec<UiEvent> = super::super::QUEUE.with_borrow_mut(|queue| queue.drain(..).filter_map(|msg| if let Msg::Ui(event) = msg { Some(event) } else { None }).collect());
-        let [UiEvent::Config(EV_TOOL, tool)] = events[..] else { panic!("{events:?}") };
-        config.on_event(EV_TOOL, tool);
-        // Display 2 uses the main display's grid: it changes there too, and the note says so.
-        assert_eq!((Some(vec![1, 2, 1]), format!("{DELETED_CELL} Also used on display 2.")), (columns(&config), config.said()));
+        clicked(&mut config, &[]);
+        assert_eq!((Some(vec![3, 1, 1, 1]), format!("{DELETED_CELL} Also used on display 2.")), (columns(&config, "display 1"), config.said()));
         config.on_event(EV_TOOL, Tool::EvenOut as u32);
         let grid = config.draft.grid_for("display 1").unwrap();
-        assert_eq!([33, 33, 33, 50], [grid.share(0, None), grid.share(1, None), grid.share(2, None), grid.share(1, Some(0))]);
-        // A grid of its own, on the main display: what a display not yet seen starts with too.
-        // A display the window has not seen yet starts with it; display 2 keeps the one it had.
+        assert_eq!([25, 25, 25, 25, 33], [grid.share(0, None), grid.share(1, None), grid.share(2, None), grid.share(3, None), grid.share(0, Some(0))]);
+        // A grid of its own, on the main display: what a display not yet seen starts with too. Display 2
+        // keeps the one it had.
         config.on_event(EV_TOOL, Tool::NewGrid as u32);
         assert_eq!((2, 2, 2, Some(grid)), (config.draft.grids.len(), config.draft.grid_number("display 1"), config.draft.grid, config.draft.grid_for("display 1")));
         assert_eq!((1, 2), (config.draft.grid_number("display 2"), config.draft.grid_number("not seen yet")));
         config.on_event(EV_TOOL, Tool::DeleteGrid as u32);
         assert_eq!((1, 0, 0), (config.draft.grids.len(), config.draft.grid_number("display 1"), config.draft.grid));
         // With no grid, only a new one can be made, and the others say why not.
-        assert_eq!(vec![false, false, false, true, false, false], buttons().iter().map(|button| button.1).collect::<Vec<_>>());
-        assert!(VIEW.with_borrow(|view| view.buttons[0].help == NO_GRID));
-        // On an upright display, left / right is across its columns' cells: the cell is split side by side.
+        assert_eq!(vec![false, false, false, false, false, true, false, false], usable());
+        assert_eq!(NO_GRID, VIEW.with_borrow(|view| view.buttons[0].why.clone()));
+        // On an upright display left and right are along its columns: a cell beside this one, in its row,
+        // as the menu says; above and below, a row.
         config.on_event(EV_DISPLAY, 1);
         VIEW.with_borrow_mut(|view| view.selected = Some((0, 0)));
-        config.on_event(EV_TOOL, Tool::SplitAcross as u32);
-        assert_eq!(Some(vec![2, 2, 1]), config.draft.grid_for("display 2").map(|grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>()));
-        assert_eq!("add a row", buttons()[1].0);
-        // Its grid is named as it is seen there.
-        assert_eq!("3 rows, 2 columns, tall bottom", config.value_of("grid on this display"));
+        assert_eq!(["Add a cell to the left\tCtrl+Left", "Add a cell to the right\tCtrl+Right", "Add a row above\tCtrl+Up", "Add a row below\tCtrl+Down"], labels(config.menu_items(true))[..4]);
+        config.on_event(EV_TOOL, Tool::AddRight as u32);
+        assert_eq!((Some(vec![4, 1, 1, 1]), Some((0, 1))), (columns(&config, "display 2"), selected()));
+        config.on_event(EV_TOOL, Tool::AddLeft as u32);
+        assert_eq!((MOST[3].to_string(), Some(vec![4, 1, 1, 1])), (config.said(), columns(&config, "display 2")));
     }
 
-    /// What cannot be done is greyed, says why, and is not done when it is asked for anyway.
+    /// What cannot be done is greyed, says why, and is not done when it is asked for anyway; and the
+    /// controls of a cell are only those that can be used.
     #[test]
     fn the_grid_tools_are_greyed_where_they_cannot_be_used() {
         let at = |grid: Grid, selected| {
@@ -1968,20 +2565,24 @@ mod tests {
             let config = grid_page(&settings, &[WIDE]);
             VIEW.with_borrow_mut(|view| view.selected = Some(selected).filter(|at| *at != (9, 9)));
             config.refresh();
-            (config, VIEW.with_borrow(|view| view.buttons.iter().map(|button| (button.enabled, button.help.clone())).collect::<Vec<_>>()))
+            (config, VIEW.with_borrow(|view| view.buttons.iter().map(|button| (button.why.is_empty(), button.why.clone())).collect::<Vec<_>>()))
         };
         // The last cell stays; Delete says to delete the grid instead.
         let (mut config, last) = at(Grid::regular(1, 1, Wide::None, 50), (0, 0));
-        assert_eq!((false, LAST_CELL.to_string()), last[2]);
+        assert_eq!((false, LAST_CELL.to_string()), last[Tool::DeleteCell as usize]);
         config.on_event(EV_TOOL, Tool::DeleteCell as u32);
         assert_eq!((LAST_CELL.to_string(), 1), (config.said(), config.draft.grids[0].columns().len()));
-        // Six columns, four cells in a column, twelve grids: no more.
-        assert_eq!((false, MOST[0].to_string()), at(Grid::regular(6, 1, Wide::None, 50), (0, 0)).1[0]);
-        assert_eq!((false, MOST[1].to_string()), at(Grid::regular(2, 4, Wide::None, 50), (0, 0)).1[1]);
-        assert_eq!((false, ALL_GRIDS.to_string()), at(Grid::regular(2, 1, Wide::None, 50), (9, 9)).1[3]);
-        // Halves of what is already small would be too small.
-        let thin = Grid::of(&[(60, vec![1]), (940, vec![1])]);
-        assert_eq!((false, TOO_SMALL.to_string()), at(thin, (0, 0)).1[0]);
+        // Six columns, four cells in a column, twelve grids: no more, on either side.
+        let (_, full) = at(Grid::regular(6, 1, Wide::None, 50), (0, 0));
+        assert_eq!([(false, MOST[0].to_string()), (false, MOST[0].to_string())], [full[0].clone(), full[1].clone()]);
+        assert_eq!((false, MOST[1].to_string()), at(Grid::regular(2, 4, Wide::None, 50), (0, 0)).1[Tool::AddAbove as usize]);
+        assert_eq!((false, ALL_GRIDS.to_string()), at(Grid::regular(2, 1, Wide::None, 50), (9, 9)).1[Tool::NewGrid as usize]);
+        // Halves of what is already small would be too small; that cell offers no control to the sides.
+        let (config, thin) = at(Grid::of(&[(60, vec![1, 1]), (940, vec![1])]), (0, 0));
+        assert_eq!((false, TOO_SMALL.to_string()), thin[Tool::AddLeft as usize]);
+        let _ = config.picture();
+        let offered = VIEW.with_borrow(|view| view.hits.iter().filter_map(|hit| if let Hit::Tool(tool, Some(_)) = hit.1 { Some(tool) } else { None }).collect::<Vec<_>>());
+        assert!(!offered.contains(&Tool::AddLeft) && !offered.contains(&Tool::AddRight), "{offered:?}");
     }
 
     /// Every change made to the grids on their page is taken back by Ctrl+Z, one at a time, a display's
@@ -1993,14 +2594,16 @@ mod tests {
         let mut states = vec![config.grids()];
         let mut change = |config: &mut ConfigWindow, event: usize, argument: u32| {
             config.on_event(event, argument);
-            assert!(states.last() != Some(&config.grids()), "nothing changed");
+            assert!(states.last() != Some(&config.grids()), "nothing changed: {event} {argument}");
             states.push(config.grids());
         };
-        let choice = config.row_of("grid on this display");
-        change(&mut config, EV_ON, choice);
-        change(&mut config, EV_TOOL, Tool::SplitAcross as u32);
-        change(&mut config, EV_TOOL, Tool::SplitDown as u32);
-        let share = config.row_of("row height");
+        change(&mut config, EV_CHOOSE, 2);
+        let grids = config.row_of("grid");
+        change(&mut config, EV_ON, grids);
+        VIEW.with_borrow_mut(|view| view.selected = Some((0, 0)));
+        change(&mut config, EV_TOOL, Tool::AddLeft as u32);
+        change(&mut config, EV_TOOL, Tool::AddBelow as u32);
+        let share = VIEW.with_borrow(|view| view.rows.iter().position(|row| matches!(row.field, Field::CellShare(_)))).unwrap() as u32;
         change(&mut config, EV_ON, share);
         VIEW.with_borrow_mut(|view| view.edited = Some(Grid::regular(2, 2, Wide::None, 50)));
         change(&mut config, EV_GRID, 0);
@@ -2008,6 +2611,8 @@ mod tests {
         change(&mut config, EV_TOOL, Tool::EvenOut as u32);
         change(&mut config, EV_TOOL, Tool::NewGrid as u32);
         change(&mut config, EV_TOOL, Tool::DeleteGrid as u32);
+        change(&mut config, EV_CHOOSE, 1);
+        change(&mut config, EV_CHOOSE, 0);
         for state in states.iter().rev().skip(1) {
             config.on_event(EV_UNDO, 0);
             assert!(*state == config.grids());
@@ -2024,31 +2629,444 @@ mod tests {
         assert_eq!("Nothing to redo.", config.said());
     }
 
-    /// A display that is not tiled says so, and what tiles it; its grid can be shaped all the same.
+    /// A click on a grid of the gallery puts it on the chosen display alone: the others keep theirs, and
+    /// a display not seen yet starts with the main display's. Under each grid are the other displays
+    /// that use it.
+    #[test]
+    fn the_gallery_chooses_for_one_display() {
+        let mut config = grid_page(&Settings { grid: 1, ..Settings::default() }, &[WIDE, UPRIGHT, Rect::new(0, -1080, 1920, 0)]);
+        let numbers = |config: &ConfigWindow| ["display 1", "display 2", "display 3", "not seen yet"].map(|display| config.draft.grid_number(display));
+        let gallery = || VIEW.with_borrow(|view| (view.in_use, view.gallery.iter().map(|thumb| thumb.others.clone()).collect::<Vec<_>>()));
+        config.on_event(EV_DISPLAY, 1);
+        let _ = config.picture();
+        let third = config.spot_of(Hit::Grid(3));
+        clicked(&mut config, &[(WM_LBUTTONDOWN, third), (WM_LBUTTONUP, third)]);
+        assert_eq!(([1, 3, 1, 1], (3, vec![vec![], vec![1, 3], vec![], vec![], vec![]])), (numbers(&config), gallery()));
+        // None, on the display above; then the fourth on the main one, which a display not seen yet follows.
+        config.on_event(EV_DISPLAY, 2);
+        let none = config.spot_of(Hit::Grid(0));
+        clicked(&mut config, &[(WM_LBUTTONDOWN, none), (WM_LBUTTONUP, none)]);
+        config.on_event(EV_DISPLAY, 0);
+        let fourth = config.spot_of(Hit::Grid(4));
+        clicked(&mut config, &[(WM_LBUTTONDOWN, fourth), (WM_LBUTTONUP, fourth)]);
+        assert_eq!(([4, 3, 0, 4], (4, vec![vec![3], vec![], vec![], vec![2], vec![]])), (numbers(&config), gallery()));
+        // As many grids as the list holds, and one more to make: all in their row, apart, on an upright display too.
+        config.draft.grids = vec![Grid::regular(6, 4, Wide::None, 50); settings::MOST_GRIDS];
+        for display in [0, 1] {
+            config.on_event(EV_DISPLAY, display);
+            let _ = config.picture();
+            let drawn = VIEW.with_borrow(|view| view.hits.iter().filter(|hit| matches!(hit.1, Hit::Grid(_) | Hit::Tool(Tool::NewGrid, None))).map(|hit| hit.0).collect::<Vec<_>>());
+            assert_eq!(settings::MOST_GRIDS + 2, drawn.len());
+            assert!(drawn.windows(2).all(|pair| pair[0].right < pair[1].left && pair[0].top == pair[1].top) && drawn[0].left >= LEFT && drawn.last().unwrap().right <= RIGHT, "{drawn:?}");
+        }
+    }
+
+    /// Everything on the grid page can be done with keys alone: the arrows choose a display, a grid and a
+    /// cell and change its size, Ctrl and an arrow add a cell on that side, Del deletes it, Enter opens
+    /// the menu of the cell or the grid, Ctrl+Z and Ctrl+Y take back and do again, and Esc calls a drag off.
+    #[test]
+    fn the_grid_page_works_with_keys() {
+        let mut config = grid_page(&Settings { grid: 1, ..Settings::default() }, &[WIDE, UPRIGHT]);
+        let press = |config: &mut ConfigWindow, key: u16| {
+            unsafe { SendMessageW(config.hwnd, WM_KEYDOWN, key as WPARAM, 0) };
+            clicked(config, &[]);
+        };
+        let labels = || VIEW.with_borrow(|view| view.rows.iter().map(|row| row.label.clone()).collect::<Vec<_>>());
+        let columns = |config: &ConfigWindow| config.draft.grid_for("display 1").map(|grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>());
+        assert_eq!(vec!["display", "tile on every display", "grid", "cell", "width of cell 1"], labels());
+        // The displays: the second, and back.
+        press(&mut config, VK_DOWN);
+        press(&mut config, VK_RIGHT);
+        assert_eq!("display 2", config.shown());
+        press(&mut config, VK_LEFT);
+        // The grids: the next on the list.
+        press(&mut config, VK_DOWN);
+        press(&mut config, VK_DOWN);
+        press(&mut config, VK_RIGHT);
+        assert_eq!(2, config.draft.grid_number("display 1"));
+        // The cells, in the order windows fill them: the second.
+        press(&mut config, VK_DOWN);
+        press(&mut config, VK_RIGHT);
+        let second = VIEW.with_borrow(|view| (view.cells[1].column, view.cells[1].row));
+        assert_eq!(Some(second), selected());
+        assert!(matches!(keyed(&config, VK_RETURN)[..], [UiEvent::Config(EV_MENU, 3)]));
+        // A cell below it, and deleted again; its width a hundredth wider.
+        ctrl(true);
+        press(&mut config, VK_DOWN);
+        ctrl(false);
+        let mut two = vec![1, 1, 1];
+        two[second.0] = 2;
+        assert_eq!((Some(two), Some((second.0, 1))), (columns(&config), selected()));
+        press(&mut config, VK_DELETE);
+        assert_eq!(Some(vec![1, 1, 1]), columns(&config));
+        let width = |config: &ConfigWindow| config.draft.grid_for("display 1").unwrap().share(second.0, None);
+        let before = width(&config);
+        press(&mut config, VK_DOWN);
+        press(&mut config, VK_RIGHT);
+        assert_eq!(before + 1, width(&config));
+        // Taken back, and done again.
+        ctrl(true);
+        press(&mut config, 0x5A);
+        let undone = width(&config);
+        press(&mut config, 0x59);
+        ctrl(false);
+        assert_eq!((before, before + 1), (undone, width(&config)));
+        // On the grids, Enter opens the grid's menu.
+        press(&mut config, VK_UP);
+        press(&mut config, VK_UP);
+        assert!(matches!(keyed(&config, VK_RETURN)[..], [UiEvent::Config(EV_MENU, 2)]));
+        // A line taken hold of and dragged is put back by Esc.
+        let grid = config.draft.grid_for("display 1");
+        let line = config.place_of(Hit::Line(0, None));
+        let at = |x: i32| ((line.top + line.height() / 4) << 16 | x) as LPARAM;
+        clicked(&mut config, &[(WM_LBUTTONDOWN, at(line.center().x)), (WM_MOUSEMOVE, at(line.center().x + 60))]);
+        assert!(VIEW.with_borrow(|view| view.grid) != grid);
+        press(&mut config, VK_ESCAPE);
+        assert!(VIEW.with_borrow(|view| (view.grab.is_none(), view.grid)) == (true, grid) && config.draft.grid_for("display 1") == grid);
+    }
+
+    /// A display that is not tiled is drawn so (the picture says why under it), and the row that tiles
+    /// it is right under the displays; its grid can be shaped all the same.
     #[test]
     fn a_display_that_is_not_tiled_says_so() {
         let mut config = grid_page(&Settings { grid: 1, multi_monitor_support: false, ..Settings::default() }, &[WIDE, UPRIGHT]);
-        assert_eq!(GRID_HELP, config.said());
+        let tiled = || VIEW.with_borrow(|view| view.screens.iter().map(|screen| screen.tiled).collect::<Vec<_>>());
         config.on_event(EV_DISPLAY, 1);
-        assert_eq!((NOT_TILED, vec![true, false]), (config.said().as_str(), VIEW.with_borrow(|view| view.screens.iter().map(|screen| screen.tiled).collect::<Vec<_>>())));
-        assert!(buttons()[0].1, "the buttons work there too");
-        // Turned on, it is tiled; turned off again, the foot says so in place of "Saved.".
+        assert_eq!((vec![true, false], 1), (tiled(), config.row_of("tile on every display")));
+        assert!(usable()[0], "the tools work there too");
         let every = config.row_of("tile on every display");
         config.on_event(EV_ON, every);
-        assert_eq!("Saved.", config.said());
-        config.on_event(EV_ON, every);
-        assert_eq!(NOT_TILED, config.said());
+        assert_eq!((vec![true, true], "Saved."), (tiled(), config.said().as_str()));
+    }
+
+
+    /// A picked window makes a rule that never tiles its app, or its window class where its app cannot be
+    /// told; never one for tiler's own windows, nor one for a window there is no telling anything about.
+    #[test]
+    fn a_picked_window_makes_a_rule() {
+        let rule = |app: &str, class: &str| Ok(Rule { app: app.into(), class: class.into(), does: Does::NeverTile, on: true });
+        assert_eq!(rule("firefox", ""), picked_rule(false, "firefox", "MozillaWindowClass"));
+        assert_eq!(rule("", "SDL_app"), picked_rule(false, "", "SDL_app"));
+        assert_eq!((Err(NO_NAME), Err(OWN_WINDOW)), (picked_rule(false, "", ""), picked_rule(true, "tiler", "TilerSettings")));
+    }
+
+    /// Under a rule that is open: which of the windows that are open it matches, what rules above it
+    /// match first, and a pattern that is matched as a plain name.
+    #[test]
+    fn an_open_rule_says_what_it_matches() {
+        let rule = |app: &str, class: &str| Rule { app: app.into(), class: class.into(), does: Does::NeverTile, on: true };
+        let open: Vec<(String, String)> = [("firefox", "MozillaWindowClass"), ("firefox", "MozillaWindowClass"), ("Code", "Chrome_WidgetWin_1"), ("chrome", "Chrome_WidgetWin_1"), ("steam", "SDL_app")].map(|(app, class)| (app.into(), class.into())).into();
+        let rules = [rule("code", ""), rule("", "^Chrome_"), rule("fire(", ""), rule("", ""), Rule { on: false, ..rule("steam", "") }];
+        assert_eq!("It matches 1 window that is open now: Code.", rule_note(&rules, 0, &open));
+        assert_eq!("It matches 2 windows that are open now: Code, chrome.\nRules above this one match 1 of them first, and decide.", rule_note(&rules, 1, &open));
+        assert_eq!("\"fire(\" isn't a valid regular expression, so it's matched as a plain name.\nIt matches none of the windows that are open now.", rule_note(&rules, 2, &open));
+        assert_eq!("With both boxes empty, this rule matches nothing.", rule_note(&rules, 3, &open));
+        assert_eq!("It matches 1 window that is open now: steam.\nIt is off, so it decides nothing.", rule_note(&rules, 4, &open));
+        assert_eq!(("firefox", "class SDL_app", "steam, class SDL_app", "nothing yet"), (matches_text("firefox", "").as_str(), matches_text("", "SDL_app").as_str(), matches_text("steam", "SDL_app").as_str(), matches_text("", "").as_str()));
+    }
+
+    /// The keys a key event of the settings window turns into, as the window procedure reports them.
+    fn keyed(config: &ConfigWindow, key: u16) -> Vec<UiEvent> {
+        unsafe { SendMessageW(config.hwnd, WM_KEYDOWN, key as WPARAM, 0) };
+        super::super::QUEUE.with_borrow_mut(|queue| queue.drain(..).filter_map(|msg| if let Msg::Ui(event) = msg { Some(event) } else { None }).collect())
+    }
+
+    /// Everything the rules page does can be done with keys alone: a rule is added and typed, what it
+    /// does and whether it is on changed, it is moved, closed, removed and brought back with Ctrl+Z.
+    #[test]
+    fn the_rules_page_works_with_keys() {
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        config.on_event(EV_NAV, RULES as u32);
+        let count = |config: &ConfigWindow| config.draft.window_rules.len();
+        // What the last of the events says: those before are what was typed, reported.
+        let pressed = |config: &mut ConfigWindow, key| keyed(config, key).into_iter().map(|UiEvent::Config(event, argument)| config.on_event(event, argument)).last();
+        // Down to "add a rule", past the heading, and Enter: an empty rule at the top, open, its app box in focus.
+        pressed(&mut config, VK_DOWN);
+        pressed(&mut config, VK_DOWN);
+        pressed(&mut config, VK_RETURN);
+        assert_eq!((4, Some(0), ADDED), (count(&config), VIEW.with_borrow(|view| view.rule), config.said().as_str()));
+        assert_eq!(config.edits[1], unsafe { GetFocus() });
+        unsafe { SetWindowTextW(config.edits[1], wide("notepad").as_ptr()) };
+        // Down, out of the box: what was typed is the rule's, and what it does changes with the arrows.
+        pressed(&mut config, VK_DOWN);
+        assert_eq!(("notepad", Some(1)), (config.draft.window_rules[0].app.as_str(), VIEW.with_borrow(|view| view.cursor)));
+        pressed(&mut config, VK_DOWN);
+        pressed(&mut config, VK_RIGHT);
+        assert_eq!(Does::OpenFloating, config.draft.window_rules[0].does);
+        pressed(&mut config, VK_DOWN);
+        pressed(&mut config, VK_RETURN);
+        assert!(!config.draft.window_rules[0].on);
+        // Its place: down the list, one step.
+        pressed(&mut config, VK_DOWN);
+        pressed(&mut config, VK_RIGHT);
+        assert_eq!((Some(1), "notepad"), (VIEW.with_borrow(|view| view.rule), config.draft.window_rules[1].app.as_str()));
+        // Back on the list, the rule is under the cursor: on again, moved up with Ctrl, removed, and back.
+        pressed(&mut config, VK_ESCAPE);
+        assert_eq!((None, Some(FIRST_RULE + 1)), VIEW.with_borrow(|view| (view.rule, view.cursor)));
+        let Some(ConfigOutcome::Saved { settings, .. }) = pressed(&mut config, VK_SPACE) else { panic!("not saved") };
+        assert!(settings.window_rules[1].on);
+        // (A message cannot hold Ctrl down: what Ctrl+Up makes.)
+        config.on_event(EV_ORDER, (FIRST_RULE as u32 + 1) << 1);
+        assert_eq!(("notepad", Some(FIRST_RULE)), (config.draft.window_rules[0].app.as_str(), VIEW.with_borrow(|view| view.cursor)));
+        pressed(&mut config, VK_DELETE);
+        assert_eq!((3, REMOVED), (count(&config), config.said().as_str()));
+        config.on_event(EV_UNDO, 0);
+        assert_eq!((4, "notepad", RESTORED), (count(&config), config.draft.window_rules[0].app.as_str(), config.said().as_str()));
+        config.on_event(EV_UNDO, 0);
+        assert_eq!("Nothing to undo.", config.said());
+    }
+
+    /// After a pick, the rule asks what of the window to match: its app, its window class, or both,
+    /// which fills the boxes and the rule; and what the open windows are that it matches.
+    #[test]
+    fn a_picked_rule_asks_what_to_match() {
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        config.on_event(EV_NAV, RULES as u32);
+        config.open_windows = vec![("firefox".into(), "MozillaWindowClass".into()), ("firefox".into(), "MozillaDialogClass".into())];
+        config.draft.window_rules.insert(0, picked_rule(false, "firefox", "MozillaWindowClass").unwrap());
+        config.open_rule(Some(0), Some(("firefox".into(), "MozillaWindowClass".into())));
+        config.refresh();
+        assert_eq!(("app firefox".to_string(), "rule 1 of 4".to_string()), (config.value_of("match"), VIEW.with_borrow(|view| view.editor_title.clone())));
+        assert!(VIEW.with_borrow(|view| view.rule_note.starts_with("It matches 2 windows")));
+        let row = config.row_of("match");
+        config.on_event(EV_ON, row);
+        assert_eq!(("", "MozillaWindowClass", "class MozillaWindowClass"), (config.draft.window_rules[0].app.as_str(), config.text(config.edits[2]).as_str(), config.value_of("match").as_str()));
+        assert!(VIEW.with_borrow(|view| view.rule_note.starts_with("It matches 1 window")));
+        config.on_event(EV_ON, row);
+        assert_eq!("app firefox, class MozillaWindowClass", config.value_of("match"));
+        // Typed over, it is neither.
+        unsafe { SetWindowTextW(config.edits[1], wide("fire").as_ptr()) };
+        config.on_event(EV_TYPED, 0);
+        assert_eq!("as typed", config.value_of("match"));
     }
 
     /// A grid that other displays use too says so when it is changed: the change is theirs as well.
     #[test]
     fn a_shared_grid_says_so() {
         let mut config = grid_page(&Settings { grid: 1, ..Settings::default() }, &[WIDE, UPRIGHT, Rect::new(0, -1080, 1920, 0)]);
-        config.on_event(EV_TOOL, Tool::SplitDown as u32);
+        config.on_event(EV_TOOL, Tool::AddBelow as u32);
         assert_eq!("Also used on displays 2 and 3.", config.said());
         config.on_event(EV_TOOL, Tool::NewGrid as u32);
         assert_eq!(NEW_GRID_NOTE, config.said());
-        config.on_event(EV_TOOL, Tool::SplitDown as u32);
+        config.on_event(EV_TOOL, Tool::AddBelow as u32);
         assert!(!config.said().contains("Also"), "{}", config.said());
+    }
+
+    /// The keys of a row of the keys page, as it shows them.
+    fn keys_of(label: &str) -> String {
+        VIEW.with_borrow(|view| match view.rows.iter().find(|row| row.label == label).map(|row| &row.value) {
+            Some(Value::Keys { text, .. }) => text.clone(),
+            _ => panic!("no keys row \"{label}\""),
+        })
+    }
+
+    /// Keys pressed for the row with this label, as the window asks for them.
+    fn press(config: &mut ConfigWindow, label: &str, keys: &[Key]) {
+        let row = config.row_of(label);
+        config.on_event(EV_PRIMARY, row);
+        config.on_captured(keys.iter().copied().collect());
+    }
+
+    /// Every command has a row on the keys page, named as the command is, in the order there is.
+    #[test]
+    fn every_command_has_a_row_on_the_keys_page() {
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        config.on_event(EV_NAV, KEYS as u32);
+        let mut bound: Vec<String> = VIEW.with_borrow(|view| view.rows.iter().filter(|row| matches!(row.field, Field::Binding(_))).map(|row| row.label.clone()).collect());
+        let mut commands: Vec<String> = Action::all().iter().map(|info| info.label.to_lowercase()).collect();
+        bound.sort();
+        commands.sort();
+        assert_eq!(commands, bound);
+    }
+
+    /// Keys the window would take twice, or that cannot work where they are set, are caught there: the
+    /// foot says what was done instead, and why.
+    #[test]
+    fn keys_are_never_set_twice() {
+        const LEFT: Key = 0x25;
+        let label = |action: Action| Action::all().iter().find(|info| info.action == action).unwrap().label.clone();
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        config.on_event(EV_NAV, KEYS as u32);
+        // Another command's keys move here, and that one is left with none.
+        press(&mut config, "move focus up", &[LEFT]);
+        assert_eq!((format!("Saved. {} had these keys, and has none now.", label(Action::MoveFocus(crate::tree::Direction::Left))), "left".to_string(), String::new()), (config.said(), keys_of("move focus up"), keys_of("move focus left")));
+        // The hotkey's keys are not a command's, nor a command's the hotkey's.
+        press(&mut config, "show desktop", &[keys::RSHIFT, keys::LWIN]);
+        assert_eq!((IS_HOTKEY.to_string(), "d".to_string()), (config.said(), keys_of("show desktop")));
+        press(&mut config, "activation hotkey", &[keys::LCTRL, LEFT]);
+        assert_eq!((format!("The hotkey didn't change: {} has those keys.", label(Action::Move(crate::tree::Direction::Left))), "shift + win".to_string()), (config.said(), keys_of("activation hotkey")));
+        // Direct needs a modifier and one other key: F11 alone can't be, and keys without one aren't taken for a direct key.
+        let pause = config.row_of("pause or resume tiling");
+        config.on_event(EV_ON, pause);
+        assert_eq!(format!("It can't be direct: {}.", direct_needs()), config.said());
+        press(&mut config, "pause or resume tiling", &[keys::LALT, 0x7A]);
+        config.on_event(EV_BACK, pause);
+        press(&mut config, "pause or resume tiling", &[0x7A]);
+        assert_eq!((format!("The keys didn't change: {}.", direct_needs()), "alt + f11".to_string()), (config.said(), keys_of("pause or resume tiling")));
+        config.on_event(EV_CLEAR, pause);
+        config.on_event(EV_DIRECT, pause);
+        assert_eq!(NO_KEYS_YET, config.said());
+        // The drag keys: modifiers but Shift, and not the hotkey's; nor the hotkey theirs. Del turns them off.
+        for (keys, said) in [(&[keys::LSHIFT][..], DRAG_SHIFT.to_string()), (&[keys::LALT, 0x41], drag_needs()), (&[keys::LSHIFT, keys::RWIN], DRAG_SHIFT.to_string())] {
+            press(&mut config, "drag a window from anywhere", keys);
+            assert_eq!((said, String::new()), (config.said(), keys_of("drag a window from anywhere")));
+        }
+        press(&mut config, "drag a window from anywhere", &[keys::RCTRL, keys::LWIN]);
+        assert_eq!("ctrl + win + drag", keys_of("drag a window from anywhere"));
+        press(&mut config, "activation hotkey", &[keys::LCTRL, keys::RWIN]);
+        assert_eq!(HOTKEY_DRAGS, config.said());
+        press(&mut config, "activation hotkey", &[keys::LCTRL, keys::LALT]);
+        press(&mut config, "drag a window from anywhere", &[keys::RALT, keys::LCTRL]);
+        assert_eq!((IS_HOTKEY, "ctrl + win + drag".to_string()), (config.said().as_str(), keys_of("drag a window from anywhere")));
+        let drag = config.row_of("drag a window from anywhere");
+        config.on_event(EV_CLEAR, drag);
+        assert_eq!((String::new(), BTreeSet::new()), (keys_of("drag a window from anywhere"), config.draft.drag_modifier.clone()));
+    }
+
+    /// Every line of the key legend of every page does what it says: the key it names gives the event it
+    /// stands for. (The grid page's menu, Shift+F10 or the menu key, its cell row's help tells.)
+    #[test]
+    fn every_legend_line_does_what_it_says() {
+        use crate::render::settings::{legend, REORDER};
+        let rules = vec![Rule { app: "a".into(), class: String::new(), does: Does::NeverTile, on: true }, Rule { app: "b".into(), class: String::new(), does: Does::NeverTile, on: true }];
+        let mut config = ConfigWindow::hidden(&Settings { window_rules: rules, grid: 1, ..Settings::default() }, 1.0);
+        config.set_displays(displays(&[WIDE, UPRIGHT]));
+        let named = |events: &[UiEvent]| events.iter().map(|UiEvent::Config(event, _)| *event).collect::<Vec<_>>();
+        let states: [(usize, &str); 14] = [(HOME, ""), (0, ""), (LAYOUTS_PAGE, ""), (LAYOUTS_PAGE, "editor"), (GRID, ""), (THEME, ""), (KEYS, ""), (RULES, ""), (RULES, "open"), (EXPERIMENTS, ""), (SHARING, ""), (ABOUT, ""), (ABOUT, "editor"), (THEME, "editor")];
+        for (page, state) in states {
+            config.on_event(EV_NAV, HOME as u32);
+            config.on_event(EV_NAV, page as u32);
+            match state {
+                "open" => config.on_event(EV_PRIMARY, FIRST_RULE as u32),
+                "editor" => {
+                    let row = VIEW.with_borrow(|view| view.rows.iter().position(|row| matches!(row.field, Field::Edit(_)) || row.label == "license")).unwrap();
+                    config.on_event(EV_PRIMARY, row as u32)
+                }
+                _ => ConfigOutcome::Nothing,
+            };
+            // The cursor on the first row a key can change; on the list of rules, on a rule; on the grid page, on the picture.
+            let first = VIEW.with_borrow(|view| view.rows.iter().position(|row| row.enabled && !matches!(row.field, Field::Heading(_) | Field::Pattern(_)) && (page != RULES || state == "open" || matches!(row.field, Field::Rule(_))) && (page != GRID || row.field == Field::Cell)));
+            VIEW.with_borrow_mut(|view| view.cursor = first.filter(|_| !view.editor()));
+            for (key, does) in VIEW.with_borrow(legend) {
+                let what = format!("{page} {state}: {key} {does}");
+                // What the window said before this key is not the key's.
+                keyed(&config, 0);
+                let sent: Vec<usize> = match key {
+                    "\u{2191}\u{2193}" => {
+                        // (Where there is more than one row to go to.)
+                        let (before, rows) = VIEW.with_borrow(|view| (view.cursor, view.rows.iter().filter(|row| row.enabled && !matches!(row.field, Field::Heading(_))).count()));
+                        keyed(&config, VK_DOWN);
+                        assert!(rows < 2 || before != VIEW.with_borrow(|view| view.cursor), "{what}");
+                        keyed(&config, VK_UP);
+                        continue;
+                    }
+                    "\u{2190}\u{2192}" => [named(&keyed(&config, VK_LEFT)), named(&keyed(&config, VK_RIGHT))].concat(),
+                    "enter" => named(&keyed(&config, VK_RETURN)),
+                    "space" => named(&keyed(&config, VK_SPACE)),
+                    "tab" => named(&keyed(&config, VK_TAB)),
+                    "esc" => named(&keyed(&config, VK_ESCAPE)),
+                    "del" => named(&keyed(&config, VK_DELETE)),
+                    "1\u{2013}9" => named(&keyed(&config, 0x32)),
+                    "ctrl+z" | "ctrl+y" | REORDER => {
+                        ctrl(true);
+                        let sent = named(&keyed(&config, match key { "ctrl+z" => 0x5A, "ctrl+y" => 0x59, _ => VK_DOWN }));
+                        ctrl(false);
+                        sent
+                    }
+                    _ => panic!("{what}: no such key"),
+                };
+                let wanted = match (key, does) {
+                    ("\u{2190}\u{2192}", _) => vec![EV_BACK, EV_ON],
+                    ("enter", "menu") => vec![EV_MENU],
+                    ("enter", _) => vec![EV_PRIMARY],
+                    ("space", _) => vec![EV_DIRECT],
+                    ("tab", _) => vec![EV_NAV],
+                    ("esc", "back") => vec![EV_EDIT],
+                    ("esc", _) => vec![EV_CLOSE],
+                    ("del", _) if page == GRID => vec![EV_TOOL],
+                    ("del", _) => vec![EV_CLEAR],
+                    ("1\u{2013}9", _) => vec![EV_DISPLAY],
+                    ("ctrl+z" | "ctrl+y", _) => vec![EV_UNDO],
+                    _ => vec![EV_ORDER],
+                };
+                assert_eq!(wanted, sent, "{what}");
+            }
+            if VIEW.with_borrow(|view| view.editor()) {
+                config.on_event(EV_EDIT, 0);
+            }
+        }
+    }
+
+    /// The README says the keys as they come.
+    #[test]
+    fn the_readme_says_the_keys_as_they_come() {
+        use crate::tree::Direction::Left;
+        let readme = include_str!("../../../README.md");
+        let keys = |action: Action| keys::keys_label(&Action::all().iter().find(|info| info.action == action).unwrap().default_keys.iter().copied().collect());
+        let hotkey = keys::keys_label(Settings::default().activation_hotkey.as_ref().unwrap());
+        let said = [
+            format!("Press the hotkey, **{hotkey}**"),
+            format!("**{}** floats it", keys(Action::ToggleFloating)),
+            format!("**{}** or **{}** says the next window", keys(Action::OpenNextBeside), keys(Action::OpenNextBelow)),
+            format!("**{}** calls it off", keys(Action::Cancel)),
+            format!("then **{}**, switches the current desktop to the next grid", keys(Action::NextGrid)),
+            format!("then **{}**, puts every window back", keys(Action::RetileDesktop)),
+            format!("**{} + arrows**\nmove the window", keys(Action::Move(Left)).trim_end_matches(" + Left")),
+            format!("**{} + arrows** swap it", keys(Action::Swap(Left)).trim_end_matches(" + Left")),
+        ];
+        let readme = readme.replace("\r\n", "\n");
+        for said in said {
+            assert!(readme.contains(&said), "{said}");
+        }
+        assert_eq!(("Left", "F"), (keys(Action::MoveFocus(Left)).as_str(), keys(Action::ToggleFloating).as_str()));
+    }
+
+    /// The about page names every library tiler is built with, as Cargo.toml has them, and no other.
+    #[test]
+    fn about_names_every_library_tiler_is_built_with() {
+        let manifest = include_str!("../../../Cargo.toml");
+        let mut listed = Vec::new();
+        let mut in_dependencies = false;
+        for line in manifest.lines().map(str::trim) {
+            if line.starts_with('[') {
+                in_dependencies = line.ends_with("dependencies]") && !line.contains("dev-") && !line.contains("build-");
+            } else if let Some((name, _)) = line.split_once('=').filter(|_| in_dependencies && !line.starts_with('#')) {
+                listed.push(name.trim().to_string());
+            }
+        }
+        listed.sort();
+        assert_eq!(listed, BUILT_WITH.map(|(name, _)| name.to_string()));
+    }
+
+    /// Home and about: the logo opens home, the credit about; Tab goes from home through the pages to
+    /// about and round again; a way into the settings opens its page; the license is read, not changed;
+    /// and the window opens again on the page it was closed on.
+    #[test]
+    fn home_and_about_are_found_both_ways() {
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        let page = || VIEW.with_borrow(|view| view.page);
+        assert_eq!(HOME, page());
+        let mut seen = vec![page()];
+        for _ in 0..PAGES.len() + 2 {
+            let [UiEvent::Config(EV_NAV, next)] = keyed(&config, VK_TAB)[..] else { panic!() };
+            config.on_event(EV_NAV, next);
+            seen.push(page());
+        }
+        assert_eq!([vec![HOME], (0..PAGES.len()).collect(), vec![ABOUT, HOME]].concat(), seen);
+        config.animate(false);
+        let _ = config.picture();
+        assert!(VIEW.with_borrow(|view| view.hits.iter().any(|hit| hit.1 == Hit::Nav(ABOUT) && hit.0.top > 400)), "the credit");
+        let door = config.row_of("shape a grid");
+        config.on_event(EV_PRIMARY, door);
+        assert_eq!(GRID, page());
+        config.on_event(EV_NAV, ABOUT as u32);
+        let license = config.row_of("license");
+        config.on_event(EV_PRIMARY, license);
+        assert!(VIEW.with_borrow(|view| view.editor()) && config.source().starts_with("MIT License"));
+        assert_ne!(0, unsafe { GetWindowLongW(config.edits[3], GWL_STYLE) } as u32 & ES_READONLY as u32);
+        assert!(matches!(config.on_event(EV_EDIT, 0), ConfigOutcome::Nothing));
+        drop(config);
+        let config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        assert_eq!((ABOUT, ABOUT_HELP.to_string()), (page(), config.said()));
     }
 }

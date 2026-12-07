@@ -1034,8 +1034,8 @@ mod tests {
                 let (column, row) = (rng.below(6), rng.below(4));
                 match rng.below(4) {
                     0 => grid.divide(column, rng.flip().then_some(row), rng.range(0, 1000) as f64 / 1000.0),
-                    1 => _ = grid.add_column(column),
-                    2 => _ = grid.add_row(column, row),
+                    1 => _ = grid.add_column(column, rng.flip()),
+                    2 => _ = grid.add_row(column, row, rng.flip()),
                     _ => _ = grid.remove(column, row),
                 }
             }

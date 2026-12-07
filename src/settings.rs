@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
+use regex_lite::Regex;
 use serde_json::{Map, Value};
 
 use crate::keys::{self, Action, Hotkey, Key, LALT, LCTRL, LSHIFT, LWIN};
@@ -15,6 +16,76 @@ pub struct Keybinding {
     pub keys: BTreeSet<Key>,
     /// Triggers without the activation hotkey.
     pub is_direct_mode: bool,
+}
+
+/// What tiler does with the windows a rule matches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Does {
+    NeverTile,
+    /// Floating to begin with, as dialogs and games are: the float command tiles it.
+    OpenFloating,
+    /// Tiled where tiler would float it or leave it out for what it takes it to be.
+    AlwaysTile,
+}
+
+/// What a rule can say: JSON name, and what the settings window calls it.
+pub const DOES: [(Does, &str, &str); 3] = [(Does::NeverTile, "NeverTile", "never tile"), (Does::OpenFloating, "OpenFloating", "open floating"), (Does::AlwaysTile, "AlwaysTile", "always tile")];
+
+/// A rule about the windows of an app (its process name) and of a window class: each a name or a
+/// regular expression, case-insensitive, and empty for any. One with neither matches nothing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Rule {
+    pub app: String,
+    pub class: String,
+    pub does: Does,
+    pub on: bool,
+}
+
+/// A pattern of a rule, ready to match: the name itself, or the regular expression it is, if it is one.
+pub struct Matcher {
+    pattern: String,
+    regex: Option<Regex>,
+}
+
+impl Matcher {
+    pub fn new(pattern: &str) -> Self {
+        let regex = if pattern.is_empty() { None } else { Regex::new(&format!("(?i){pattern}")).ok() };
+        Matcher { pattern: pattern.to_string(), regex }
+    }
+
+    /// Empty, it matches any name.
+    pub fn matches(&self, name: &str) -> bool {
+        self.pattern.is_empty() || name.eq_ignore_ascii_case(&self.pattern) || self.regex.as_ref().is_some_and(|r| r.is_match(name))
+    }
+
+    /// It is not a valid regular expression, and matches that name alone.
+    pub fn is_plain(&self) -> bool {
+        !self.pattern.is_empty() && self.regex.is_none()
+    }
+}
+
+/// The rules that are on, in order, ready to be asked about windows.
+pub struct Matchers(Vec<(Matcher, Matcher, Does)>);
+
+impl Matchers {
+    pub fn new(rules: &[Rule]) -> Self {
+        let usable = rules.iter().filter(|rule| rule.on && !(rule.app.is_empty() && rule.class.is_empty()));
+        Matchers(usable.map(|rule| (Matcher::new(&rule.app), Matcher::new(&rule.class), rule.does)).collect())
+    }
+
+    /// What the first rule that matches a window of this app and window class says of it.
+    pub fn first(&self, app: &str, class: &str) -> Option<Does> {
+        self.0.iter().find(|(a, c, _)| a.matches(app) && c.matches(class)).map(|rule| rule.2)
+    }
+}
+
+/// What the two lists the rules took the place of held by default: apps, then window classes, never tiled.
+const NEVER_TILED: [&[&str]; 2] = [&["Taskmgr"], &["OperationStatusWindow", "RAIL_WINDOW"]];
+
+/// Rules that never tile these apps, then these window classes, as the two lists did.
+fn never_tiled(apps: Vec<String>, classes: Vec<String>) -> Vec<Rule> {
+    let rule = |(app, class)| Rule { app, class, does: Does::NeverTile, on: true };
+    apps.into_iter().map(|app| (app, String::new())).chain(classes.into_iter().map(|class| (String::new(), class))).map(rule).collect()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -35,7 +106,9 @@ pub struct Settings {
     /// Games and programs that render in 3D start untiled.
     pub float_games: bool,
     pub animate_window_movement: bool,
-    pub modifier_move_window: bool,
+    /// The keys that, held down, let a window be dragged from anywhere in it: modifiers only, by their
+    /// left-hand codes; none when that is off.
+    pub drag_modifier: BTreeSet<Key>,
     pub modifier_move_window_auto_focus: bool,
     pub window_padding: i32,
     /// Of the focus outline and the drop preview, in unscaled pixels.
@@ -58,8 +131,8 @@ pub struct Settings {
     /// 0xRRGGBB
     pub custom_accent_color: u32,
     pub keybindings: Vec<(Action, Option<Keybinding>)>,
-    pub process_ignore_list: Vec<String>,
-    pub class_ignore_list: Vec<String>,
+    /// What tiler does with the windows of an app or a window class: the first rule that is on and matches decides.
+    pub window_rules: Vec<Rule>,
     /// After the hotkey: the line that asks for a command key, and the list of commands under it.
     pub show_command_prompt: bool,
     pub show_context_hints: bool,
@@ -90,8 +163,7 @@ pub const FLAGS: &[(&str, &str, Flag)] = &[
     ("AutoFloatNewWindows", "Open new windows floating", |s| &mut s.auto_float_new_windows),
     ("FloatGames", "Open games and 3D apps floating", |s| &mut s.float_games),
     ("AnimateWindowMovement", "Animations", |s| &mut s.animate_window_movement),
-    ("ModifierMoveWindow", "Move windows with Alt + drag", |s| &mut s.modifier_move_window),
-    ("ModifierMoveWindowAutoFocus", "Focus the window you Alt + drag", |s| &mut s.modifier_move_window_auto_focus),
+    ("ModifierMoveWindowAutoFocus", "Focus the window you drag from anywhere", |s| &mut s.modifier_move_window_auto_focus),
     ("ShowFocus", "Outline the focused window", |s| &mut s.show_focus),
     ("ShowFocusDuringAction", "Outline it while waiting for a command", |s| &mut s.show_focus_during_action),
     ("ShowAffectedWindows", "Show where other windows will move", |s| &mut s.show_affected_windows),
@@ -138,7 +210,7 @@ impl Default for Settings {
             auto_float_new_windows: false,
             float_games: true,
             animate_window_movement: true,
-            modifier_move_window: false,
+            drag_modifier: BTreeSet::new(),
             modifier_move_window_auto_focus: false,
             window_padding: 4,
             outline_width: 2,
@@ -154,8 +226,7 @@ impl Default for Settings {
             group_similar_windows: true,
             custom_accent_color: 0x0064FF,
             keybindings: default_keybindings(),
-            process_ignore_list: vec!["Taskmgr".into()],
-            class_ignore_list: vec!["OperationStatusWindow".into(), "RAIL_WINDOW".into()],
+            window_rules: never_tiled(NEVER_TILED[0].iter().map(|name| name.to_string()).collect(), NEVER_TILED[1].iter().map(|name| name.to_string()).collect()),
             show_command_prompt: true,
             show_context_hints: true,
             multi_monitor_support: true,
@@ -186,11 +257,20 @@ pub fn is_activation(keys: &BTreeSet<Key>) -> bool {
     modifiers >= 1 && keys.len() >= 2 && keys.len() - modifiers <= 1
 }
 
-/// "LeftCtrl+Space" or, as it used to be written, "Shift_Win". `Some(None)` is a hotkey that is turned off.
-fn parse_activation(text: &str) -> Option<Option<BTreeSet<Key>>> {
-    if text == ACTIVATION_DISABLED {
-        return Some(None);
-    }
+/// Whether these keys can work without the hotkey first, as a direct keybinding: a modifier or more,
+/// and exactly one other key, which is the one that is hidden from the program.
+pub fn can_be_direct(keys: &BTreeSet<Key>) -> bool {
+    keys.len() > 1 && keys.iter().filter(|&&k| !keys::is_modifier(k)).count() == 1
+}
+
+/// Whether these keys can be held to drag a window from anywhere in it: modifiers, one or more. Not
+/// Shift, which already has a meaning while dragging (the whole row or column goes along).
+pub fn is_drag_modifier(keys: &BTreeSet<Key>) -> bool {
+    !keys.is_empty() && keys.iter().all(|&k| keys::is_modifier(k) && keys::normalize(k) != LSHIFT)
+}
+
+/// "LeftCtrl+Space" or, as it used to be written, "Shift_Win"; modifiers by their left-hand codes.
+fn parse_keys(text: &str) -> Option<BTreeSet<Key>> {
     let key = |name: &str| match name.trim_start_matches("Left").trim_start_matches('L') {
         "Ctrl" => Some(LCTRL),
         "Alt" => Some(LALT),
@@ -198,8 +278,15 @@ fn parse_activation(text: &str) -> Option<Option<BTreeSet<Key>>> {
         "Win" | "Super" => Some(LWIN),
         _ => keys::parse_key(name).map(keys::normalize),
     };
-    let keys: BTreeSet<Key> = text.split(['_', '+']).map(|name| key(name.trim())).collect::<Option<_>>()?;
-    is_activation(&keys).then_some(Some(keys))
+    text.split(['_', '+']).map(|name| key(name.trim())).collect()
+}
+
+/// An activation hotkey as `parse_keys` reads it; `Some(None)` is one that is turned off.
+fn parse_activation(text: &str) -> Option<Option<BTreeSet<Key>>> {
+    if text == ACTIVATION_DISABLED {
+        return Some(None);
+    }
+    parse_keys(text).filter(is_activation).map(Some)
 }
 
 impl Settings {
@@ -222,13 +309,15 @@ impl Settings {
                 *field(&mut s) = v.clamp(min as i64, max as i64) as i32;
             }
         }
-        let strings = |name: &str, target: &mut Vec<String>| {
-            if let Some(v) = get(name).and_then(Value::as_array) {
-                *target = v.iter().filter_map(|x| x.as_str().map(String::from)).collect();
+        match get("WindowRules").and_then(Value::as_array) {
+            // A rule that says nothing tiler knows to do (from a newer version, probably) is left out.
+            Some(rules) => s.window_rules = rules.iter().filter_map(parse_rule).collect(),
+            // A file from before the rules: its two lists, apps first, never tile what they name.
+            None => {
+                let names = |name: &str, usual: &[&str]| get(name).and_then(Value::as_array).map_or(usual.iter().map(|name| name.to_string()).collect(), |list| list.iter().filter_map(|x| x.as_str().map(String::from)).collect());
+                s.window_rules = never_tiled(names("ProcessIgnoreList", NEVER_TILED[0]), names("ClassIgnoreList", NEVER_TILED[1]));
             }
-        };
-        strings("ProcessIgnoreList", &mut s.process_ignore_list);
-        strings("ClassIgnoreList", &mut s.class_ignore_list);
+        }
         if let Some(name) = get("LayoutPolicy").and_then(Value::as_str).filter(|name| theme::is_name(name)) {
             let name = layout::current_name(name);
             s.layout = LAYOUTS.iter().find(|layout| layout.0.eq_ignore_ascii_case(name)).map_or(name, |layout| layout.0).to_string();
@@ -252,6 +341,11 @@ impl Settings {
         if let Some(hotkey) = get("ActivationHotkey").and_then(Value::as_str).and_then(parse_activation) {
             s.activation_hotkey = hotkey;
         }
+        // Before it could be other keys, dragging from anywhere was on or off, and Alt.
+        s.drag_modifier = match (get("DragModifier"), get("ModifierMoveWindow").and_then(Value::as_bool)) {
+            (Some(keys), _) => keys.as_str().and_then(parse_keys).filter(is_drag_modifier).unwrap_or_default(),
+            (None, on) => on.filter(|&on| on).map_or_else(BTreeSet::new, |_| BTreeSet::from([LALT])),
+        };
         if let Some(list) = get("Grids").and_then(Value::as_array) {
             let number = |of: &Value, name: &str, usual: i32| of.get(name).and_then(Value::as_i64).map_or(usual, |n| n.clamp(0, 100) as i32);
             // (However the middle is spelled.)
@@ -300,6 +394,7 @@ impl Settings {
             set(name, Value::from(*field(&mut copy)));
         }
         set("ActivationHotkey", Value::from(self.activation_hotkey.as_ref().map_or(ACTIVATION_DISABLED.to_string(), keys_text)));
+        set("DragModifier", if self.drag_modifier.is_empty() { Value::Null } else { Value::from(keys_text(&self.drag_modifier)) });
         set("LayoutPolicy", Value::from(self.layout.clone()));
         set("Theme", Value::from(self.theme.clone()));
         set("OutlineCorners", Value::from(CORNERS.iter().find(|c| c.0 == self.outline_corners).map_or("Window", |c| c.1)));
@@ -310,8 +405,17 @@ impl Settings {
         set("DisplayGrids", Value::Object(self.display_grids.iter().map(|(id, &number)| (id.clone(), Value::from(number))).collect()));
         let grid = |s: &Grid| serde_json::json!({ "Columns": s.columns().iter().map(|column| serde_json::json!({ "Width": column.width, "Rows": column.rows() })).collect::<Vec<Value>>() });
         set("Grids", Value::from(self.grids.iter().map(grid).collect::<Vec<Value>>()));
-        set("ProcessIgnoreList", Value::from(self.process_ignore_list.clone()));
-        set("ClassIgnoreList", Value::from(self.class_ignore_list.clone()));
+        // Left out where it is as usual: any app, any window class, on.
+        let rule = |rule: &Rule| {
+            let mut out = Map::new();
+            out.extend([("App", &rule.app), ("Class", &rule.class)].into_iter().filter(|(_, text)| !text.is_empty()).map(|(name, text)| (name.to_string(), Value::from(text.as_str()))));
+            out.insert("Do".into(), Value::from(DOES.iter().find(|does| does.0 == rule.does).map_or("NeverTile", |does| does.1)));
+            if !rule.on {
+                out.insert("On".into(), Value::from(false));
+            }
+            Value::Object(out)
+        };
+        set("WindowRules", Value::from(self.window_rules.iter().map(rule).collect::<Vec<Value>>()));
         let bindings: Map<String, Value> = (self.keybindings.iter().zip(Action::all()))
             .map(|((_, binding), info)| {
                 let text = binding.as_ref().map(|b| format!("{}{}", if b.is_direct_mode { "" } else { "Activation " }, keys_text(&b.keys)));
@@ -335,7 +439,7 @@ impl Settings {
     }
 
     /// A code that holds these settings, for another tiler to import: what differs from the defaults
-    /// and, where they are the user's own, the style sheet of the theme and the rules of the layout.
+    /// and, where they are the user's own, the style sheet of the theme and the layout as text.
     pub fn export(&self, theme: Option<&str>, layout: Option<&str>) -> String {
         let read = |settings: &Settings| serde_json::from_str::<Map<String, Value>>(&settings.to_json(Map::new())).unwrap_or_default();
         let (mut mine, usual) = (read(self), read(&Settings::default()));
@@ -350,7 +454,7 @@ impl Settings {
         format!("{CODE}{}", base64(serde_json::to_string(&mine).unwrap_or_default().as_bytes()))
     }
 
-    /// The settings a code holds, with the style sheet and the rules that came with them. None for
+    /// The settings a code holds, with the style sheet and the layout that came with them. None for
     /// what is not such a code: it comes from somewhere else, and is read as carefully as a file.
     pub fn import(code: &str) -> Option<(Settings, Option<String>, Option<String>)> {
         let json = String::from_utf8(unbase64(code.trim().strip_prefix(CODE).filter(|code| code.len() < 200_000)?)?).ok()?;
@@ -420,12 +524,9 @@ impl Settings {
             out.push(Hotkey::caps_lock());
         }
         for (action, binding) in &self.keybindings {
-            let Some(binding) = binding.as_ref().filter(|b| b.is_direct_mode) else { continue };
+            let Some(binding) = binding.as_ref().filter(|b| b.is_direct_mode && can_be_direct(&b.keys)) else { continue };
             let (modifiers, others): (Vec<Key>, Vec<Key>) = binding.keys.iter().partition(|&&k| keys::is_modifier(k));
-            // Direct hotkeys need at least one modifier and exactly one other key.
-            if let (false, &[key]) = (modifiers.is_empty(), others.as_slice()) {
-                out.push(Hotkey::direct(modifiers, key, *action));
-            }
+            out.push(Hotkey::direct(modifiers, others[0], *action));
         }
         // Like snapped windows, tiles go to a half with the system's snap keys, unless those are taken.
         let taken = |chord: &BTreeSet<Key>| {
@@ -486,6 +587,13 @@ pub fn parse_color(text: &str) -> Option<u32> {
         8 => Some(value >> 8),
         _ => None,
     }
+}
+
+/// { "App": "steam", "Class": "SDL_app", "Do": "AlwaysTile", "On": false }, any of it but "Do" left out.
+fn parse_rule(value: &Value) -> Option<Rule> {
+    let text = |name: &str| value.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let does = value.get("Do").and_then(Value::as_str).and_then(|name| DOES.iter().find(|does| does.1.eq_ignore_ascii_case(name)))?.0;
+    Some(Rule { app: text("App"), class: text("Class"), does, on: value.get("On").and_then(Value::as_bool).unwrap_or(true) })
 }
 
 fn parse_keybinding(value: &Value) -> Option<Keybinding> {
@@ -565,9 +673,10 @@ pub fn administrator_mode() -> PathBuf {
 }
 
 /// Settings there are no more, under the names they had: tiles always fill the display, a group of
-/// one is never kept, there are no tabs, and a drop beside a window needs no wait at its edge. A file
-/// that has them still reads; they are not written back.
-const RETIRED: [&str; 9] = ["AllocateNewPanelSpace", "AutoCollapsePanels", "TabBarHeight", "PanelHeight", "TabBarFontSize", "PanelFontSize", "GroupSimilarAs", "GroupSimilarMode", "SplitDelay"];
+/// one is never kept, there are no tabs, a drop beside a window needs no wait at its edge, and rules
+/// took the place of the lists of what is never tiled, and the keys to drag a window from anywhere took
+/// the place of Alt + drag on or off. A file that has them still reads; they are not written back.
+const RETIRED: [&str; 12] = ["AllocateNewPanelSpace", "AutoCollapsePanels", "TabBarHeight", "PanelHeight", "TabBarFontSize", "PanelFontSize", "GroupSimilarAs", "GroupSimilarMode", "SplitDelay", "ProcessIgnoreList", "ClassIgnoreList", "ModifierMoveWindow"];
 
 /// Settings by the names they had before, and their names now: a file that has the old ones reads
 /// as it did, and is written back with the new ones.
@@ -628,6 +737,24 @@ mod tests {
         assert_eq!(parsed, Settings::parse(&written).unwrap());
     }
 
+    /// Alt + drag on or off, from before the keys could be others, reads as Alt or none, and is written
+    /// back as the keys alone. Either side of a key will do; Shift, or what is not modifiers, turns it off.
+    #[test]
+    fn alt_drag_on_or_off_reads_as_the_drag_keys() {
+        let old = r#"{ "ModifierMoveWindow": true, "ModifierMoveWindowAutoFocus": true }"#;
+        let on = Settings::parse(old).unwrap();
+        assert_eq!((BTreeSet::from([LALT]), true), (on.drag_modifier.clone(), on.modifier_move_window_auto_focus));
+        assert!(Settings::parse(r#"{ "ModifierMoveWindow": false }"#).unwrap().drag_modifier.is_empty());
+        let written = on.to_json(serde_json::from_str(old).unwrap());
+        assert!(!written.contains("\"ModifierMoveWindow\"") && written.contains(r#""DragModifier": "LeftAlt""#), "{written}");
+        assert_eq!(on, Settings::parse(&written).unwrap());
+        assert_eq!(BTreeSet::from([LCTRL, LWIN]), Settings::parse(r#"{ "DragModifier": "RightCtrl+LeftWin", "ModifierMoveWindow": true }"#).unwrap().drag_modifier);
+        for off in ["null", r#""LeftShift""#, r#""LeftAlt+RightShift""#, r#""LeftAlt+A""#, r#""""#, "1"] {
+            let text = format!(r#"{{ "DragModifier": {off}, "ModifierMoveWindow": true }}"#);
+            assert!(Settings::parse(&text).unwrap().drag_modifier.is_empty(), "{off}");
+        }
+    }
+
     /// Tiling like snapped windows brings the snap keys along, but not over a chord the user has bound
     /// to something else.
     #[test]
@@ -658,9 +785,9 @@ mod tests {
             s.layout = ["Auto", "Spiral", "MainAndColumn", "my layout"][rng.below(4)].to_string();
             s.theme = ["Terminal", "System", "my theme", "night-2"][rng.below(4)].to_string();
             s.outline_corners = CORNERS[rng.below(CORNERS.len())].0;
-            s.process_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
-            s.class_ignore_list = (0..rng.below(4)).map(|_| text(rng)).collect();
+            s.window_rules = (0..rng.below(4)).map(|_| Rule { app: [String::new(), text(rng)][rng.below(2)].clone(), class: [String::new(), text(rng)][rng.below(2)].clone(), does: DOES[rng.below(3)].0, on: rng.flip() }).collect();
             s.activation_hotkey = [None, Some(BTreeSet::from([LCTRL, 0x20])), Some(BTreeSet::from([LALT, LSHIFT, LWIN]))][rng.below(3)].clone();
+            s.drag_modifier = [BTreeSet::new(), BTreeSet::from([LALT]), BTreeSet::from([LCTRL, LWIN]), BTreeSet::from([LCTRL, LALT, LWIN])][rng.below(4)].clone();
             s.grids = (0..rng.below(5)).map(|_| Grid::of(&(0..rng.range(1, 6)).map(|_| (rng.range(1, 2000) as i64, (0..rng.range(1, 4)).map(|_| rng.range(1, 2000) as i64).collect())).collect::<Vec<_>>())).collect();
             s.grid = rng.range(0, s.grids.len() as i32);
             s.display_grids = (0..rng.below(4)).map(|_| (text(rng), rng.range(0, s.grids.len() as i32))).collect();
@@ -671,9 +798,9 @@ mod tests {
             assert_eq!(json, strip_comments(&json));
             assert_eq!(s, Settings::parse(&json).unwrap());
             // And they come out of a code as they went in, with what was sent along.
-            let (sheet, rules) = (rng.flip().then(|| text(rng)), rng.flip().then(|| text(rng)));
+            let (sheet, layout) = (rng.flip().then(|| text(rng)), rng.flip().then(|| text(rng)));
             let shared = Settings { display_grids: BTreeMap::new(), ..s.clone() };
-            assert_eq!(Some((shared, sheet.clone(), rules.clone())), Settings::import(&s.export(sheet.as_deref(), rules.as_deref())));
+            assert_eq!(Some((shared, sheet.clone(), layout.clone())), Settings::import(&s.export(sheet.as_deref(), layout.as_deref())));
         });
     }
 
@@ -729,7 +856,7 @@ mod tests {
         let named = |name: &str| Settings::parse(&format!(r#"{{"Theme": "{name}"}}"#)).unwrap().theme;
         assert_eq!(("my theme".to_string(), "Terminal".to_string()), (named("my theme"), named("../../secrets")));
         assert_eq!((Corners::Window, Corners::Square), (s.outline_corners, Settings::parse(r#"{"OutlineCorners": "square"}"#).unwrap().outline_corners));
-        assert_eq!(vec!["a//b", "c\"/*d"], s.process_ignore_list);
+        assert_eq!(vec!["a//b", "c\"/*d"], s.window_rules.iter().take(2).map(|rule| rule.app.as_str()).collect::<Vec<_>>());
         assert_eq!(Some(BTreeSet::from([LCTRL, LALT, LWIN])), s.activation_hotkey);
         assert_eq!(Some(0x123456), parse_color("#123456"));
         assert_eq!(Some(0xAABBCC), parse_color("#aabbccdd"));
@@ -745,6 +872,56 @@ mod tests {
         assert_eq!(custom, Settings::parse(&custom.to_json(Map::new())).unwrap());
         // A modifier alone, or two other keys, would get in the way of typing.
         assert!(!is_activation(&BTreeSet::from([LSHIFT])) && !is_activation(&BTreeSet::from([LCTRL, 0x41, 0x42])));
+    }
+
+    /// A file from before the rules reads its two lists as rules that never tile, apps first, in their
+    /// order; a list it does not have is as it was by default. Written back, it has the rules alone.
+    #[test]
+    fn the_old_lists_are_read_as_rules() {
+        let never = |app: &str, class: &str| Rule { app: app.into(), class: class.into(), does: Does::NeverTile, on: true };
+        let old = r#"{ "ProcessIgnoreList": ["steam", "^Code"], "classignorelist": ["SDL_app"] }"#;
+        let s = Settings::parse(old).unwrap();
+        assert_eq!(vec![never("steam", ""), never("^Code", ""), never("", "SDL_app")], s.window_rules);
+        assert_eq!(vec![never("Taskmgr", ""), never("", "x")], Settings::parse(r#"{ "ClassIgnoreList": ["x"] }"#).unwrap().window_rules);
+        assert_eq!(Settings::default().window_rules, vec![never("Taskmgr", ""), never("", "OperationStatusWindow"), never("", "RAIL_WINDOW")]);
+        let written = s.to_json(serde_json::from_str(old).unwrap());
+        assert!(!written.to_ascii_lowercase().contains("ignorelist"), "{written}");
+        assert_eq!(s, Settings::parse(&written).unwrap());
+        // As the file has it: what is as usual left out, "Do" always there.
+        let file: Value = serde_json::from_str(&default_json()).unwrap();
+        assert_eq!(serde_json::json!([{ "App": "Taskmgr", "Do": "NeverTile" }, { "Class": "OperationStatusWindow", "Do": "NeverTile" }, { "Class": "RAIL_WINDOW", "Do": "NeverTile" }]), file["WindowRules"]);
+        // The rules win where a file has both; an empty list of them is a list.
+        assert!(Settings::parse(r#"{ "WindowRules": [], "ProcessIgnoreList": ["steam"] }"#).unwrap().window_rules.is_empty());
+        // What a rule says is read however it is written; one that says nothing tiler knows to do is left out.
+        let read = Settings::parse(r#"{ "WindowRules": [{ "App": "firefox", "Do": "alwaystile" }, { "Class": "^Chrome_.*", "Do": "OpenFloating", "On": false }, { "App": "x", "Do": "Teleport" }, { "App": "y" }, 7] }"#).unwrap();
+        assert_eq!(vec![Rule { does: Does::AlwaysTile, ..never("firefox", "") }, Rule { does: Does::OpenFloating, on: false, ..never("", "^Chrome_.*") }], read.window_rules);
+        // A code from before the rules still imports.
+        let code = format!("{CODE}{}", base64(br#"{"ProcessIgnoreList":["steam"]}"#));
+        assert_eq!(vec![never("steam", ""), never("", "OperationStatusWindow"), never("", "RAIL_WINDOW")], Settings::import(&code).unwrap().0.window_rules);
+    }
+
+    /// Rules are tried from the top, and the first that is on and matches decides. A rule matches when
+    /// its app and its window class both do; an empty pattern is any, and a rule with neither matches nothing.
+    #[test]
+    fn the_first_rule_that_matches_decides() {
+        let rule = |app: &str, class: &str, does, on| Rule { app: app.into(), class: class.into(), does, on };
+        let rules = Matchers::new(&[
+            rule("steam", "", Does::NeverTile, false),
+            rule("steam", "SDL_app", Does::AlwaysTile, true),
+            rule("^st", "", Does::OpenFloating, true),
+            rule("", "", Does::NeverTile, true),
+            rule("", "Chrome_WidgetWin_1", Does::NeverTile, true),
+        ]);
+        assert_eq!(Some(Does::AlwaysTile), rules.first("Steam", "sdl_APP"));
+        assert_eq!(Some(Does::OpenFloating), rules.first("steam", "steamwebhelper"));
+        assert_eq!(Some(Does::NeverTile), rules.first("code", "Chrome_WidgetWin_1"));
+        assert_eq!(None, rules.first("notepad", "Notepad"));
+        // A name or a regular expression, case-insensitive; what is not a valid regular expression
+        // matches that name alone. A name matches the names that have it in them, as it always did.
+        let (regex, plain) = (Matcher::new("^fire(fox)?$"), Matcher::new("a(b"));
+        assert!(regex.matches("FireFox") && regex.matches("fire") && !regex.matches("firefox2") && !regex.is_plain());
+        assert!(plain.is_plain() && plain.matches("A(B") && !plain.matches("ab"));
+        assert!(Matcher::new("code").matches("VSCode") && Matcher::new("").matches("anything") && !Matcher::new("").is_plain());
     }
 
     #[test]

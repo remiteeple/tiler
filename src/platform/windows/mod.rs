@@ -439,7 +439,11 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
         let mut msg: MSG = std::mem::zeroed();
         'running: while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
             // Esc in a text box of the settings window is meant for the window: out of the editor, or closed.
-            if msg.message == WM_KEYDOWN && msg.wParam == windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE as WPARAM && GetWindowLongW(msg.hwnd, GWL_STYLE) as u32 & WS_CHILD != 0 {
+            // So are the keys that go from row to row, or to another page, in a box of one line.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP};
+            let style = GetWindowLongW(msg.hwnd, GWL_STYLE) as u32;
+            let leaves = |key: u16| key == VK_ESCAPE || style & ES_MULTILINE as u32 == 0 && [VK_UP, VK_DOWN, VK_RETURN, VK_TAB].contains(&key);
+            if msg.message == WM_KEYDOWN && style & WS_CHILD != 0 && leaves(msg.wParam as u16) {
                 msg.hwnd = GetParent(msg.hwnd);
             }
             TranslateMessage(&msg);

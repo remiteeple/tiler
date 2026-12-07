@@ -72,8 +72,8 @@ pub(crate) fn startup_rows(settings: &Settings) -> Vec<ToastRow> {
     let mut rows = headline("Tiler is running");
     rows.push(match hotkey {
         Some(hotkey) => (hotkey, "then a command key".into()),
-        // Without one, the settings are where to give it one.
-        None => ("Tray icon".into(), "click it for the settings, to set a hotkey".into()),
+        // Without one, the keys page of the settings is where to give it one.
+        None => ("Tray icon".into(), "click it, then set a hotkey on the keys page".into()),
     });
     rows.push(("Drag".into(), "a window onto another to swap, onto an edge to go beside it".into()));
     rows.push(("Shift + drag".into(), "moves its whole row or column".into()));
@@ -184,7 +184,7 @@ pub struct App {
     config: Option<ConfigWindow>,
     /// The activation hotkey was pressed and no command has arrived yet.
     command_pending: bool,
-    /// Alt-drag in progress: the window, where in it the cursor grabbed, and where the window was then.
+    /// A drag from anywhere in progress: the window, where in it the cursor grabbed, and where the window was then.
     drag: Option<(WindowId, i32, i32, Rect)>,
     frame_timer: bool,
     /// Whether the poll currently runs at the busy rate, and until when it should.
@@ -244,7 +244,7 @@ impl App {
     fn apply_settings(&mut self) {
         // With the command list on screen there is more to read before choosing.
         let timeout = if self.settings.show_context_hints { 3 * keys::COMMAND_TIMEOUT } else { keys::COMMAND_TIMEOUT };
-        keys::configure(self.settings.hotkeys(), timeout, self.settings.modifier_move_window);
+        keys::configure(self.settings.hotkeys(), timeout, self.settings.drag_modifier.clone());
         for service in &mut self.services {
             service.apply_settings(&mut self.world, &self.settings);
         }
@@ -547,13 +547,10 @@ impl App {
             }
             MENU_LOG => platform::open_path(&settings::path().with_file_name("tiler.log")),
             MENU_ABOUT => {
-                let line = |text: String| (String::new(), text);
-                let rows = vec![
-                    line(format!("tiler {}", env!("CARGO_PKG_VERSION"))),
-                    line("a tiling window manager".into()),
-                    line("open source under the MIT license - see the LICENSE file".into()),
-                ];
-                self.toast(rows, 4 * TOAST_MS);
+                self.open_settings();
+                if let Some(config) = &mut self.config {
+                    config.show_about();
+                }
             }
             MENU_ADMIN => {
                 // The file is the setting, and `main` reads it when tiler starts: start again.
@@ -610,7 +607,7 @@ impl App {
         out
     }
 
-    /// Alt + left button went down: grab the window under the cursor.
+    /// The left button went down with the drag keys held: grab the window under the cursor.
     fn begin_drag(&mut self, pt: Point) {
         let w = &self.world;
         let under_cursor = |h: &WindowId| w.windows.get(h).is_some_and(|x| x.state != WinState::Minimized && x.position.contains(pt));
@@ -618,7 +615,8 @@ impl App {
         if self.world.state(hwnd) != WinState::Restored {
             self.world.set_state(hwnd, WinState::Restored);
         }
-        if self.settings.modifier_move_window_auto_focus || win::is_ctrl_down() {
+        // Ctrl focuses it too, unless Ctrl is one of the drag keys.
+        if self.settings.modifier_move_window_auto_focus || win::is_ctrl_down() && !self.settings.drag_modifier.contains(&keys::LCTRL) {
             win::force_activate(hwnd);
         }
         let position = self.world.position(hwnd);
@@ -901,7 +899,7 @@ impl Handler for App {
                 }
                 // While another desktop (the lock screen, a secure one) has the input, the button's release
                 // goes there and the hook never sees it: a drag ends where it is, as if let go.
-                if !win::has_input() && keys::left_button_event(false, false, 0, 0, 0) {
+                if !win::has_input() && keys::left_button_event(false, |_| false, 0, 0, 0) {
                     self.handle(Msg::Input);
                 }
                 // Held seams follow the cursor, all that gives way in one update a frame.
@@ -1080,6 +1078,20 @@ pub(crate) mod tests {
     #[test]
     fn the_command_list_puts_families_of_commands_on_one_row() {
         assert_eq!(DEFAULT.to_vec(), rows(&settings::default_keybindings(), &available()));
+    }
+
+    /// Every command is in the list: where its keys follow no pattern of its family, on a row of its own.
+    #[test]
+    fn every_command_is_in_the_list() {
+        let all: Vec<Action> = Action::all().iter().map(|info| info.action).collect();
+        // Two keys that are not modifiers are no pattern.
+        let unlike = |at: usize| Some(Keybinding { keys: BTreeSet::from([0x41 + (at % 26) as Key, 0x30 + (at / 26) as Key]), is_direct_mode: false });
+        let bindings: Vec<(Action, Option<Keybinding>)> = all.iter().enumerate().map(|(at, &action)| (action, unlike(at))).collect();
+        let shown = rows(&bindings, &all);
+        assert_eq!(all.len(), shown.len());
+        for info in Action::all() {
+            assert!(shown.iter().any(|row| row.ends_with(&format!("  {}", info.label.to_lowercase()))), "{}", info.name);
+        }
     }
 
     /// A key bound to something else breaks the pattern of its family, which is listed command by

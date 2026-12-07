@@ -172,7 +172,7 @@ unsafe extern "system" fn overlay_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpa
         // A release that reaches the cover is one the mouse hook did not take (the system drops hooks
         // that were slow): it ends the seam drag all the same.
         WM_LBUTTONUP if kind == KIND_COVER => {
-            if crate::keys::left_button_event(false, false, 0, 0, 0) {
+            if crate::keys::left_button_event(false, |_| false, 0, 0, 0) {
                 post(Msg::Input);
             }
         }
@@ -581,8 +581,8 @@ mod tests {
     #[test]
     #[ignore = "opens windows on the live desktop"]
     fn live_editing_and_sharing() {
-        use super::super::config::{EV_BACK, EV_EDIT, EV_GRID, EV_NAV, EV_ON, EV_PRIMARY, EV_RESET, EV_TOOL};
-        use crate::render::settings::{GRID, LAYOUTS_PAGE, SHARING, THEME};
+        use super::super::config::{EV_BACK, EV_CHOOSE, EV_EDIT, EV_GRID, EV_NAV, EV_ON, EV_PRIMARY, EV_RESET, EV_TOOL};
+        use crate::render::settings::{Hit, Tool, GRID, LAYOUTS_PAGE, SHARING, THEME};
         unsafe { windows_sys::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         let mut config = ConfigWindow::open(&Settings::default(), 1.0);
         let show = |config: &mut ConfigWindow, name: &str| {
@@ -632,12 +632,12 @@ mod tests {
         show(&mut config, "tiler-scrolled.bmp");
         unsafe { SendMessageW(config.hwnd, WM_MOUSEWHEEL, (360u32 as WPARAM) << 16, 0) };
 
-        // The layout page: the rules of the layout are edited the same way. Rules that cannot be read
-        // change nothing and keep the editor open, with what is wrong with them below.
+        // The layout page: the layout is edited as text the same way. A layout that cannot be read
+        // changes nothing and keeps the editor open, with what is wrong with it below.
         config.on_event(EV_NAV, LAYOUTS_PAGE as u32);
         show(&mut config, "tiler-layout.bmp");
-        let rules = config.row_of("rules");
-        config.on_event(EV_PRIMARY, rules);
+        let as_text = config.row_of("layout as text");
+        config.on_event(EV_PRIMARY, as_text);
         assert!(config.source().contains("<use layout=\"MainAndColumn\"/>"), "{}", config.source());
         type_in(&config, "<layout><place into=\"biggest\"/></layout>");
         assert!(matches!(config.on_event(EV_EDIT, 0), ConfigOutcome::Nothing));
@@ -646,17 +646,19 @@ mod tests {
         type_in(&config, "<layout>\r\n  <place when=\"tiles below 2\" new=\"tile\" main=\"70%\"/>\r\n  <place into=\"last\"/>\r\n</layout>");
         assert!(matches!(config.on_event(EV_EDIT, 0), ConfigOutcome::Saved { close: false, .. }));
 
-        // Grid: one is chosen for the display the window is on, and shaped in the picture of it.
+        // Grid: one is chosen from the gallery for the display the window is on, and shaped in the picture of it.
         config.on_event(EV_NAV, GRID as u32);
         show(&mut config, "tiler-grid-none.bmp");
-        let in_use = config.row_of("grid on this display");
-        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_ON, in_use) else { panic!("not applied") };
+        let first_grid = config.spot_of(Hit::Grid(1));
+        unsafe { (SendMessageW(config.hwnd, WM_LBUTTONDOWN, 0, first_grid), SendMessageW(config.hwnd, WM_LBUTTONUP, 0, first_grid)) };
+        assert!(matches!(take_ui_events()[..], [UiEvent::Config(EV_CHOOSE, 1)]));
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_CHOOSE, 1) else { panic!("not applied") };
         let shown = config.shown();
         let grid = |settings: &Settings| settings.grid_for(&shown).unwrap();
         assert_eq!("3 columns", grid(&settings).label(false));
         // The cell that takes the first window is the chosen one until another is clicked.
         show(&mut config, "tiler-grid.bmp");
-        assert_eq!("1 of 3", config.value_of("cell"));
+        config.row_of("width of cell 1");
         // What the mouse does in the picture reaches the application as one event, when it lets go.
         let mouse = |config: &mut ConfigWindow, moves: &[(u32, LPARAM)]| {
             moves.iter().for_each(|&(message, at)| _ = unsafe { SendMessageW(config.hwnd, message, 0, at) });
@@ -668,17 +670,17 @@ mod tests {
         };
         let first = config.spot(0, Some(0));
         assert!(matches!(mouse(&mut config, &[(WM_LBUTTONDOWN, first), (WM_LBUTTONUP, first)]), ConfigOutcome::Nothing));
-        assert_eq!("2 of 3", config.value_of("cell"));
+        config.row_of("width of cell 2");
         // The line after the first column is dragged to the right: the column is wider, the next narrower.
         let line = config.spot(0, None);
         let ConfigOutcome::Saved { settings, .. } = mouse(&mut config, &[(WM_LBUTTONDOWN, line), (WM_MOUSEMOVE, line + 60), (WM_LBUTTONUP, line + 60)]) else { panic!("not applied") };
         let split = grid(&settings);
         assert!(split.share(0, None) > 40 && split.share(1, None) < 27 && split.share(2, None) == 33, "{split:?}");
-        // The arrows of a row do the same a hundredth at a time, and the chosen cell is split top / bottom.
-        let share = config.row_of("column width");
+        // The arrows of a row do the same a hundredth at a time, and a cell is added below the chosen one.
+        let share = config.row_of("width of cell 2");
         let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_BACK, share) else { panic!("not applied") };
         assert_eq!(split.share(0, None) - 1, grid(&settings).share(0, None));
-        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, 1) else { panic!("not applied") };
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, Tool::AddBelow as u32) else { panic!("not applied") };
         assert_eq!("3 columns, 4 cells, wide left", grid(&settings).label(false));
         show(&mut config, "tiler-grid-shaped.bmp");
         // Carried onto a cell of another column, a cell takes its column there, and the other comes here.
@@ -689,13 +691,13 @@ mod tests {
         let ConfigOutcome::Saved { settings, .. } = mouse(&mut config, &[(WM_LBUTTONUP, onto)]) else { panic!("not applied") };
         assert_eq!((33, 2, "3 columns, 4 cells, wide right"), (grid(&settings).share(0, None), grid(&settings).columns()[2].rows().len(), grid(&settings).label(false).as_str()));
         // Deleted again, and evened out: three columns as before.
-        config.on_event(EV_TOOL, 2);
-        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, 4) else { panic!("not applied") };
+        config.on_event(EV_TOOL, Tool::DeleteCell as u32);
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, Tool::EvenOut as u32) else { panic!("not applied") };
         assert_eq!("3 columns", grid(&settings).label(false));
         // One more grid for this display alone, and deleted again: Ctrl+Z brings it back.
-        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, 3) else { panic!("not applied") };
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, Tool::NewGrid as u32) else { panic!("not applied") };
         assert_eq!((5, 5), (settings.grids.len(), settings.grid_number(&shown)));
-        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, 5) else { panic!("not applied") };
+        let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_TOOL, Tool::DeleteGrid as u32) else { panic!("not applied") };
         assert_eq!((4, None), (settings.grids.len(), settings.grid_for(&shown)));
 
         // Sharing: a code holds the settings and what the user made of the layout.
@@ -715,8 +717,8 @@ mod tests {
         let ConfigOutcome::Saved { settings, .. } = config.on_event(EV_PRIMARY, layout) else { panic!("not imported") };
         assert!(settings.show_startup_window && config.said() == "Imported the layout settings.", "{}", config.said());
         config.on_event(EV_NAV, LAYOUTS_PAGE as u32);
-        let rules = config.row_of("rules");
-        config.on_event(EV_PRIMARY, rules);
+        let as_text = config.row_of("layout as text");
+        config.on_event(EV_PRIMARY, as_text);
         assert!(config.source().contains("main=\"70%\""), "{}", config.source());
         config.on_event(EV_EDIT, 0);
         // All of it brings the rest.
@@ -806,8 +808,9 @@ mod tests {
     #[test]
     #[ignore = "writes pictures to the temp directory"]
     fn settings_sheet() {
-        use super::super::config::{EV_DISPLAY, EV_EDIT, EV_NAV, EV_ON, EV_PRIMARY};
-        use crate::render::settings::{Hit, GRID, KEYS, PAGES, THEME};
+        use super::super::config::{EV_DISPLAY, EV_EDIT, EV_NAV, EV_PRIMARY, EV_TYPED};
+        use crate::render::settings::{Hit, ABOUT, GRID, HOME, KEYS, PAGES, RULES, THEME};
+        use crate::settings::{Does, Rule};
         use crate::theme;
         for (name, look, dark, sheet) in [("terminal", "Terminal", true, ""), ("system-dark", "System", true, ""), ("system-light", "System", false, ""), ("palette", "Terminal", true, crate::render::overlay::tests::PALETTE)] {
             // A grid in use, so that its page shows every row it has.
@@ -823,8 +826,8 @@ mod tests {
                 let row = config.row_of("theme as text");
                 config.on_event(EV_PRIMARY, row);
             };
-            let open = |scale: f64| {
-                let mut config = ConfigWindow::hidden(&settings, scale);
+            let open = |settings: &Settings, scale: f64| {
+                let mut config = ConfigWindow::hidden(settings, scale);
                 // Displays of the test's own, never the system's.
                 config.set_displays(fake_displays(1));
                 if !typed.is_empty() {
@@ -837,17 +840,37 @@ mod tests {
                 }
                 config
             };
-            let mut config = open(1.0);
+            let mut config = open(&settings, 1.0);
             let take = |config: &mut ConfigWindow, what: &str, y: isize| {
                 // As if the mouse were over a row: the second, unless said otherwise.
                 unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (y << 16 | 400) as LPARAM) };
                 config.animate(false);
                 save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-{what}.bmp"));
             };
-            for (page, what) in PAGES.iter().enumerate() {
-                config.on_event(EV_NAV, page as u32);
-                take(&mut config, &format!("{page}-{what}"), 96);
+            // Home, the pages as listed, and about.
+            let pages: Vec<(usize, String)> = [(HOME, "home".into())].into_iter().chain(PAGES.iter().enumerate().map(|(page, what)| (page, format!("{page}-{what}")))).chain([(ABOUT, "about".into())]).collect();
+            for (page, what) in &pages {
+                config.on_event(EV_NAV, *page as u32);
+                take(&mut config, what, 96);
             }
+            // Home with a way into the settings under the mouse, and the license on the about page.
+            config.on_event(EV_NAV, HOME as u32);
+            take(&mut config, "home-door", 316);
+            config.on_event(EV_NAV, ABOUT as u32);
+            let license = config.row_of("license");
+            config.on_event(EV_PRIMARY, license);
+            take(&mut config, "about-license", 96);
+            config.on_event(EV_EDIT, 0);
+            // The logo, under the mouse, as the way home.
+            unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (32 << 16 | 40) as LPARAM) };
+            config.animate(false);
+            save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-about-logo.bmp"));
+            // The keys to drag a window from anywhere, set, under the mouse.
+            config.on_event(EV_NAV, KEYS as u32);
+            let drag = config.row_of("drag a window from anywhere");
+            config.on_event(EV_PRIMARY, drag);
+            config.on_captured(std::collections::BTreeSet::from([crate::keys::LALT]));
+            take(&mut config, "4-keys-mouse", 58 + 28 * 4 + 14);
             // The rest of the keys page, four rows of overlap at a time.
             config.on_event(EV_NAV, KEYS as u32);
             for part in 1..=5 {
@@ -866,12 +889,12 @@ mod tests {
             pump();
             // Every page half as large again, as a display scaled to 150% has it, in a dark look and a light one.
             if matches!(name, "terminal" | "system-light") {
-                let mut config = open(1.5);
-                for (page, what) in PAGES.iter().enumerate() {
-                    config.on_event(EV_NAV, page as u32);
+                let mut config = open(&settings, 1.5);
+                for (page, what) in &pages {
+                    config.on_event(EV_NAV, *page as u32);
                     unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (144 << 16 | 600) as LPARAM) };
                     config.animate(false);
-                    save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-x1.5-{page}-{what}.bmp"));
+                    save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-x1.5-{what}.bmp"));
                 }
                 // And the end of the appearance page.
                 config.on_event(EV_NAV, THEME as u32);
@@ -881,29 +904,77 @@ mod tests {
                 drop(config);
                 pump();
             }
-            // The grid page with one display, two side by side (the second upright, on a grid of its own),
-            // and three (one above); with only the main display tiled; and with a button under the mouse.
+            // The grid page as it is used: one display, two (the second upright, on a grid of its own, chosen)
+            // and three; the main display alone tiled, with another chosen; no grid; a cell chosen with a
+            // click, and one under the mouse; a line dragged, a cell carried onto another; the fullest grid
+            // there can be, one with a very thin column; as many grids as the list holds; and the keyboard
+            // on the picture.
             if matches!(name, "terminal" | "system-light") {
+                use crate::grid::{Grid, Wide, MOST_COLUMNS, MOST_ROWS, WIDE};
+                let fullest = Grid::regular(MOST_COLUMNS as i32, MOST_ROWS as i32, Wide::None, 50);
+                let thin = Grid::of(&[(40, vec![1]), (480, vec![1, 1]), (480, vec![1])]);
+                let many: Vec<Grid> = (0..crate::settings::MOST_GRIDS).map(|at| Grid::regular(1 + at as i32 % 4, 1 + at as i32 / 5, WIDE[at % 4].0, 60)).collect();
+                let send = |config: &ConfigWindow, message: u32, at: LPARAM| unsafe { SendMessageW(config.hwnd, message, 0, at) };
                 for scale in [1.0, 1.5] {
-                    let at = |x: f64, y: f64| (((y * scale) as isize) << 16 | (x * scale) as isize) as LPARAM;
-                    for (what, count, chosen, every) in [("one", 1, 0, true), ("two", 2, 1, true), ("three", 3, 0, true), ("main-only", 3, 2, false), ("button", 2, 0, true)] {
-                        let mut config = open(scale);
+                    for what in ["one", "two", "three", "untiled", "none", "chosen", "hovered", "dragging", "carrying", "fullest", "thin", "gallery", "keys"] {
+                        let mut state = settings.clone();
+                        let (count, chosen) = match what {
+                            "two" | "gallery" => (2, 1),
+                            "three" => (3, 0),
+                            "untiled" => (3, 2),
+                            _ => (1, 0),
+                        };
+                        match what {
+                            "two" => _ = state.display_grids.insert("display 2".into(), 4),
+                            "untiled" => state.multi_monitor_support = false,
+                            "none" => state.grid = 0,
+                            "chosen" | "dragging" => state.grid = 4,
+                            "fullest" | "thin" | "carrying" => {
+                                state.grids.push(if what == "fullest" { fullest } else { thin });
+                                state.grid = state.grids.len() as i32;
+                            }
+                            "gallery" => {
+                                (state.grids, state.grid) = (many.clone(), 6);
+                                state.display_grids.insert("display 2".into(), 9);
+                            }
+                            _ => {}
+                        }
+                        let mut config = open(&state, scale);
                         config.set_displays(fake_displays(count));
                         config.on_event(EV_NAV, GRID as u32);
                         config.on_event(EV_DISPLAY, chosen);
-                        if what == "two" {
-                            let choice = config.row_of("grid on this display");
-                            config.on_event(EV_ON, choice);
-                        }
-                        if !every {
-                            let every = config.row_of("tile on every display");
-                            config.on_event(EV_PRIMARY, every);
-                        }
-                        // (Where the buttons are is known once they are painted.)
+                        // (Where the cells and lines are is known once they are painted.)
                         config.animate(false);
                         let _ = config.picture();
-                        let mouse = if what == "button" { config.spot_of(Hit::Button(1)) } else { at(400.0, 520.0) };
-                        unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, mouse) };
+                        match what {
+                            "chosen" => {
+                                let at = config.spot_of(Hit::Cell(1, 0));
+                                send(&config, WM_LBUTTONDOWN, at);
+                                send(&config, WM_LBUTTONUP, at);
+                            }
+                            "hovered" => _ = send(&config, WM_MOUSEMOVE, config.spot_of(Hit::Cell(2, 0))),
+                            // The keyboard on the picture, the second cell chosen.
+                            "keys" => [0x28u16 /* VK_DOWN */, 0x28, 0x27 /* VK_RIGHT */].into_iter().for_each(|key| _ = unsafe { SendMessageW(config.hwnd, WM_KEYDOWN, key as WPARAM, 0) }),
+                            "dragging" => {
+                                // A quarter of the way down the line, away from the lines that meet it.
+                                let line = config.place_of(Hit::Line(0, None));
+                                let at = |x: i32| ((line.top + line.height() / 4) << 16 | x) as LPARAM;
+                                send(&config, WM_LBUTTONDOWN, at(line.center().x));
+                                send(&config, WM_MOUSEMOVE, at(line.center().x + (37.0 * scale) as i32));
+                            }
+                            "carrying" => {
+                                send(&config, WM_LBUTTONDOWN, config.spot_of(Hit::Cell(2, 0)));
+                                send(&config, WM_MOUSEMOVE, config.spot_of(Hit::Cell(1, 1)));
+                            }
+                            _ => {}
+                        }
+                        for UiEvent::Config(event, argument) in take_ui_events() {
+                            config.on_event(event, argument);
+                        }
+                        // The mouse is elsewhere, but where it holds something or is over a cell.
+                        if !matches!(what, "hovered" | "dragging" | "carrying") {
+                            send(&config, 0x02A3 /* WM_MOUSELEAVE */, 0);
+                        }
                         config.animate(false);
                         let scaled = if scale == 1.0 { String::new() } else { format!("x{scale}-") };
                         save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-grid-{scaled}{what}.bmp"));
@@ -912,6 +983,80 @@ mod tests {
                     }
                 }
             }
+            // The rules page with several rules (one off, one that matches both, each of what they do), with
+            // one open as a picked window makes it, and with none.
+            if matches!(name, "terminal" | "system-light") {
+                let rule = |app: &str, class: &str, does, on| Rule { app: app.into(), class: class.into(), does, on };
+                let several = vec![rule("firefox", "", Does::OpenFloating, true), rule("steam", "SDL_app", Does::AlwaysTile, true), rule("", "^Chrome_.*", Does::NeverTile, false), rule("Taskmgr", "", Does::NeverTile, true)];
+                for scale in [1.0, 1.5] {
+                    for (what, rules) in [("several", several.clone()), ("picked", several.clone()), ("none", Vec::new())] {
+                        let mut config = open(&Settings { window_rules: rules, ..settings.clone() }, scale);
+                        config.on_event(EV_NAV, RULES as u32);
+                        if what == "picked" {
+                            // The desktop will do, among windows that are the test's own.
+                            config.open_windows = [("explorer", "Progman"), ("explorer", "CabinetWClass"), ("firefox", "MozillaWindowClass")].map(|(app, class)| (app.into(), class.into())).into();
+                            config.picked(unsafe { GetShellWindow() } as isize);
+                            config.on_event(EV_TYPED, 0);
+                        }
+                        // Over the first rule, or the first box.
+                        let y = if what == "several" { 150.0 } else { 96.0 };
+                        unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (((y * scale) as isize) << 16 | (400.0 * scale) as isize) as LPARAM) };
+                        config.animate(false);
+                        let scaled = if scale == 1.0 { String::new() } else { format!("x{scale}-") };
+                        save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-{scaled}5-rules-{what}.bmp"));
+                        drop(config);
+                        pump();
+                    }
+                }
+            }
+        }
+    }
+
+    /// The README's pictures of the settings window, made as `render::media` makes its animations: home,
+    /// the grid page with a cell chosen, and the rules page with several rules, at twice the size (sharp
+    /// shown at the window's own) in the terminal look and its own accent. Writes target/media/settings/*.bmp:
+    ///
+    /// ```text
+    /// cargo test media_settings -- --ignored
+    /// uv run --with pillow assets/gif.py target/media/settings assets
+    /// ```
+    #[test]
+    #[ignore = "writes the pictures of the settings window in the README"]
+    fn media_settings() {
+        use super::super::config::EV_NAV;
+        use crate::render::settings::{Hit, GRID, HOME, RULES};
+        use crate::settings::{Does, Rule};
+        let rule = |app: &str, class: &str, does, on| Rule { app: app.into(), class: class.into(), does, on };
+        let rules = vec![rule("firefox", "", Does::OpenFloating, true), rule("steam", "SDL_app", Does::AlwaysTile, true), rule("", "^Chrome_.*", Does::NeverTile, false), rule("Taskmgr", "", Does::NeverTile, true)];
+        let settings = Settings { theme: "Terminal".into(), system_accent_color: false, grid: 4, window_rules: rules, ..Settings::default() };
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/target/media/settings");
+        std::fs::create_dir_all(dir).unwrap();
+        let send = |config: &ConfigWindow, message: u32, at: LPARAM| unsafe { SendMessageW(config.hwnd, message, 0, at) };
+        for (name, page) in [("home", HOME), ("grid", GRID), ("rules", RULES)] {
+            let mut config = ConfigWindow::hidden(&settings, 2.0);
+            config.set_displays(fake_displays(1));
+            config.on_event(EV_NAV, page as u32);
+            // (Where the cells are is known once they are painted.)
+            config.animate(false);
+            let _ = config.picture();
+            match page {
+                GRID => {
+                    let at = config.spot_of(Hit::Cell(1, 0));
+                    send(&config, WM_LBUTTONDOWN, at);
+                    send(&config, WM_LBUTTONUP, at);
+                    for UiEvent::Config(event, argument) in take_ui_events() {
+                        config.on_event(event, argument);
+                    }
+                    send(&config, 0x02A3 /* WM_MOUSELEAVE */, 0);
+                }
+                // Over the first rule, which shows what can be done to it.
+                RULES => _ = send(&config, WM_MOUSEMOVE, (300 << 16 | 800) as LPARAM),
+                _ => {}
+            }
+            config.animate(false);
+            save(&mut config.picture().unwrap(), &format!("{dir}/settings-{name}.bmp"));
+            drop(config);
+            pump();
         }
     }
 
@@ -962,8 +1107,8 @@ mod tests {
         snapshot(overlay.toast, "tiler-toast.bmp");
         overlay.reset();
 
-        use super::super::config::{EV_CLEAR, EV_CLOSE, EV_LISTS, EV_NAV, EV_ON, EV_PICK, EV_PRIMARY, EV_SEARCH};
-        use crate::render::settings::{EXCLUSIONS, KEYS};
+        use super::super::config::{EV_CLEAR, EV_CLOSE, EV_NAV, EV_ON, EV_PRIMARY, EV_SEARCH, EV_TYPED};
+        use crate::render::settings::{KEYS, RULES};
         let mut config = ConfigWindow::open(&Settings::default(), 1.0);
         for page in 0..8 {
             assert!(matches!(config.on_event(EV_NAV, page), ConfigOutcome::Nothing));
@@ -996,18 +1141,17 @@ mod tests {
         let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_CLEAR, 1) else { panic!("not applied") };
         assert_eq!(1, settings.keybindings.iter().filter(|(_, b)| b.is_none()).count());
         // The eyedropper covers the screen until it is used or, as here with a right click, called off.
-        config.on_event(EV_NAV, EXCLUSIONS as u32);
-        assert!(matches!(config.on_event(EV_PICK, 0), ConfigOutcome::Nothing));
+        config.on_event(EV_NAV, RULES as u32);
+        assert!(matches!(config.on_event(EV_PRIMARY, config.row_of("for a window you click")), ConfigOutcome::Nothing));
         let picker = unsafe { FindWindowW(wide("TilerPicker").as_ptr(), null()) };
         assert!(!picker.is_null());
         unsafe { SendMessageW(picker, WM_RBUTTONUP, 0, 0) };
         assert_eq!(0, unsafe { IsWindow(picker) });
-        // Back with a window (the desktop will do), its window class goes onto that list, once.
+        // Back with a window (the desktop will do), a rule that never tiles its app goes at the top, open.
         let desktop = unsafe { GetShellWindow() } as isize;
-        config.picked(1, desktop);
-        config.picked(1, desktop);
-        let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_LISTS, 0) else { panic!("not applied") };
-        assert_eq!(1, settings.class_ignore_list.iter().filter(|class| **class == window::class_name(desktop)).count());
+        config.picked(desktop);
+        let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_TYPED, 1) else { panic!("not applied") };
+        assert_eq!((window::process_name(desktop), crate::settings::Does::NeverTile), (settings.window_rules[0].app.clone(), settings.window_rules[0].does));
         // The icon is drawn in the accent colour: when that changes, the window shows another one.
         let shown = |hwnd| unsafe { SendMessageW(hwnd, WM_GETICON, ICON_BIG as WPARAM, 0) };
         let before = shown(config.hwnd);

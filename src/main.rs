@@ -24,6 +24,9 @@ mod ui;
 mod workspace;
 mod world;
 
+/// How tiler is started, as `--help` and the README say it.
+const USAGE: &str = "tiler [-v] [--action NAME]\n\n    -v               log debug messages to tiler.log, next to settings.json\n    --action NAME    run a command in the running tiler";
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let has = |flag: &str| args.iter().any(|a| a == flag);
@@ -31,7 +34,7 @@ fn main() {
         platform::attach_console();
         println!("\ntiler {} - a tiling window manager", env!("CARGO_PKG_VERSION"));
         if !has("--version") {
-            println!("\nUSAGE: tiler [-v] [--action NAME]\n\n    -v               log debug messages to tiler.log, next to settings.json\n    --action NAME    run a command in the running tiler\n\nCOMMANDS:");
+            println!("\nUSAGE: {USAGE}\n\nCOMMANDS:");
             keys::Action::all().iter().for_each(|a| println!("    {:<28}{}", a.name, a.label));
             println!("    {:<28}Open the settings window", "Settings");
         }
@@ -63,5 +66,14 @@ fn main() {
     if app::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
         // Through the shell, which starts us without administrator rights whether or not we have them now.
         platform::open_path(&std::env::current_exe().unwrap_or_default());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// The README says how tiler is started as `--help` does.
+    #[test]
+    fn the_readme_says_what_help_says() {
+        assert!(include_str!("../README.md").replace("\r\n", "\n").contains(super::USAGE));
     }
 }

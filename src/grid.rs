@@ -187,29 +187,31 @@ impl Grid {
         });
     }
 
-    /// Halves a column and puts a new one, whole, after it. False where there is no room for one.
-    pub fn add_column(&mut self, after: usize) -> bool {
-        let before = self.count;
+    /// Halves a column and puts a new one, whole, beside it: after it, or `before` it. False where
+    /// there is no room for one.
+    pub fn add_column(&mut self, at: usize, before: bool) -> bool {
+        let count = self.count;
         self.edit(true, |parts| {
-            if let Some(half) = parts.get(after).map(|part| part.0 / 2).filter(|&half| half >= LEAST.0 && parts.len() < MOST_COLUMNS) {
-                parts[after].0 -= half;
-                parts.insert(after + 1, (half, vec![1]));
+            if let Some(half) = parts.get(at).map(|part| part.0 / 2).filter(|&half| half >= LEAST.0 && parts.len() < MOST_COLUMNS) {
+                parts[at].0 -= half;
+                parts.insert(at + !before as usize, (half, vec![1]));
             }
         });
-        self.count != before
+        self.count != count
     }
 
-    /// Halves a cell and puts a new one after it in its column. False where there is no room for one.
-    pub fn add_row(&mut self, column: usize, after: usize) -> bool {
-        let before = *self;
+    /// Halves a cell and puts a new one beside it in its column: after it, or `before` it. False where
+    /// there is no room for one.
+    pub fn add_row(&mut self, column: usize, at: usize, before: bool) -> bool {
+        let was = *self;
         self.edit(true, |parts| {
             let Some(rows) = parts.get_mut(column).map(|part| &mut part.1) else { return };
-            if let Some(half) = rows.get(after).map(|row| row / 2).filter(|&half| half >= LEAST.1 && rows.len() < MOST_ROWS) {
-                rows[after] -= half;
-                rows.insert(after + 1, half);
+            if let Some(half) = rows.get(at).map(|row| row / 2).filter(|&half| half >= LEAST.1 && rows.len() < MOST_ROWS) {
+                rows[at] -= half;
+                rows.insert(at + !before as usize, half);
             }
         });
-        self.columns().get(column).map(|c| c.count) != before.columns().get(column).map(|c| c.count)
+        self.columns().get(column).map(|c| c.count) != was.columns().get(column).map(|c| c.count)
     }
 
     /// Takes a cell away: the one before it gets its room (the one after, for the first). The
@@ -359,13 +361,13 @@ mod tests {
         assert_eq!((95, 5), (grid.share(0, None), grid.share(1, None)));
         grid.even();
         // A row below the second column's cell, which is then made higher: its neighbour gives.
-        assert!(grid.add_row(1, 0) && !grid.add_row(7, 0));
+        assert!(grid.add_row(1, 0, false) && !grid.add_row(7, 0, false));
         grid.nudge(1, Some(1), 100);
         assert_eq!((40, 60, "2 columns, 3 cells", "2 rows, 3 cells"), (grid.share(1, Some(0)), grid.share(1, Some(1)), grid.label(false).as_str(), grid.label(true).as_str()));
         // (The largest cell takes the first window, then the next largest.)
         assert_eq!(vec![Rect::new(0, 0, 960, 1080), Rect::new(960, 432, 1920, 1080), Rect::new(960, 0, 1920, 432)], rects(grid, AREA));
         // A column beside the first; the columns of two cells trade places as they are.
-        assert!(grid.add_column(0));
+        assert!(grid.add_column(0, false));
         assert_eq!([25, 25, 50], [0, 1, 2].map(|column| grid.share(column, None)));
         grid.trade((0, 0), (2, 1));
         assert_eq!(([50, 25, 25], 2), ([0, 1, 2].map(|column| grid.share(column, None)), grid.columns()[0].rows().len()));
@@ -373,6 +375,24 @@ mod tests {
         assert!(grid.remove(0, 0) && grid.remove(0, 0));
         assert_eq!((2, [75, 25]), (grid.columns().len(), [0, 1].map(|column| grid.share(column, None))));
         assert!(grid.remove(1, 0) && !grid.remove(0, 0) && grid == Grid::of(&[(1000, vec![1])]));
+    }
+
+    /// A cell is added on either side of another: a column before or after its own, taking half of
+    /// it, or a cell before or after it in its column, taking half of that.
+    #[test]
+    fn cells_are_added_on_either_side() {
+        let mut grid = Grid::of(&[(600, vec![1, 1]), (400, vec![1])]);
+        let counts = |grid: &Grid| grid.columns().iter().map(|column| column.rows().len()).collect::<Vec<_>>();
+        assert!(grid.add_column(1, true));
+        assert_eq!(([60, 20, 20], vec![2, 1, 1]), ([0, 1, 2].map(|column| grid.share(column, None)), counts(&grid)));
+        assert!(grid.add_column(0, true));
+        assert_eq!(([30, 30, 20, 20], vec![1, 2, 1, 1]), ([0, 1, 2, 3].map(|column| grid.share(column, None)), counts(&grid)));
+        assert!(grid.add_row(3, 0, false) && grid.add_row(3, 0, true));
+        assert_eq!([25, 25, 50], [0, 1, 2].map(|row| grid.share(3, Some(row))));
+        // No more than there can be, on either side.
+        let mut full = Grid::regular(MOST_COLUMNS as i32, MOST_ROWS as i32, Wide::None, 50);
+        assert!(!full.add_column(0, true) && !full.add_row(0, 0, true));
+        assert_eq!(vec![MOST_ROWS; MOST_COLUMNS], counts(&full));
     }
 
     /// Whatever is made of them, by hand or in a file: the cells are all there, inside the
@@ -389,8 +409,8 @@ mod tests {
                 match rng.below(7) {
                     0 => grid.divide(column, rng.flip().then_some(row), by as f64 / 1000.0),
                     1 => grid.nudge(column, rng.flip().then_some(row), by as i64),
-                    2 => _ = grid.add_column(column),
-                    3 => _ = grid.add_row(column, row),
+                    2 => _ = grid.add_column(column, rng.flip()),
+                    3 => _ = grid.add_row(column, row, rng.flip()),
                     4 => _ = grid.remove(column, row),
                     5 => grid.trade((column, row), (rng.below(7), rng.below(5))),
                     _ => grid.even(),

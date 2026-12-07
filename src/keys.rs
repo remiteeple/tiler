@@ -284,7 +284,7 @@ pub enum HookEvent {
     Captured(BTreeSet<Key>),
     /// Shift went down or up while `watch_shift` asked to hear of it.
     Shift(bool),
-    /// Alt + left button went down at this screen position / the button changed state again.
+    /// The left button went down at this screen position with the drag keys held / it changed state again.
     DragStart(i32, i32),
     DragEnd,
     /// Esc was pressed while that button was down: the drag is called off.
@@ -436,9 +436,9 @@ struct HookState {
     command_timeout: Duration,
     /// The settings window wants the next key combination.
     capturing: bool,
-    /// Alt + drag moves windows.
-    drag_enabled: bool,
-    /// The left button is down, and its press was tiler's: an Alt-drag, or seams taken hold of.
+    /// Held down, these keys let a window be dragged from anywhere in it (none: they don't).
+    drag_keys: BTreeSet<Key>,
+    /// The left button is down, and its press was tiler's: a window dragged from anywhere, or seams taken hold of.
     dragging: bool,
     /// Tiling is on, and these are its tiles: a press on a seam between two is tiler's.
     tiling: bool,
@@ -450,11 +450,12 @@ struct HookState {
 
 impl HookState {
     /// Returns whether to swallow the left button event, which was on the top-level window `under`.
-    fn on_left_button(&mut self, is_pressed: bool, alt_down: bool, x: i32, y: i32, under: WindowId) -> bool {
+    /// `held` tells whether a key (a modifier by its left-hand code) is down, on either side.
+    fn on_left_button(&mut self, is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> bool {
         if self.dragging {
             self.dragging = false;
             self.events.push(HookEvent::DragEnd);
-        } else if self.drag_enabled && is_pressed && alt_down {
+        } else if is_pressed && !self.drag_keys.is_empty() && self.drag_keys.iter().all(|&key| held(key)) {
             self.dragging = true;
             self.events.push(HookEvent::DragStart(x, y));
         } else if let Some(edges) = seam_at(&self.grips, under, Point::new(x, y)).filter(|_| is_pressed) {
@@ -530,7 +531,7 @@ impl HookState {
             last_active: None,
             command_timeout: COMMAND_TIMEOUT,
             capturing: false,
-            drag_enabled: false,
+            drag_keys: BTreeSet::new(),
             dragging: false,
             tiling: false,
             grips: Vec::new(),
@@ -547,9 +548,9 @@ fn state() -> std::sync::MutexGuard<'static, HookState> {
 }
 
 /// Replaces the registered hotkeys and options.
-pub fn configure(hotkeys: Vec<Hotkey>, command_timeout: Duration, drag_enabled: bool) {
+pub fn configure(hotkeys: Vec<Hotkey>, command_timeout: Duration, drag_keys: BTreeSet<Key>) {
     let mut state = state();
-    (state.hotkeys, state.command_timeout, state.drag_enabled) = (hotkeys, command_timeout, drag_enabled);
+    (state.hotkeys, state.command_timeout, state.drag_keys) = (hotkeys, command_timeout, drag_keys);
 }
 
 /// Swallows the next key combination and reports it as `HookEvent::Captured` (or stops waiting for it).
@@ -577,11 +578,12 @@ pub fn key_event(key: Key, is_pressed: bool) -> (bool, bool) {
     (state.on_key(key, is_pressed, Instant::now()), state.events.len() > before)
 }
 
-/// The platform's mouse hook reports the left button; `alt_down` is the drag modifier, `under` the
-/// top-level window at the cursor. Returns whether to swallow the event (`take_events` then has
-/// something new). A release the hook could not see is reported here too, by whoever did see it.
-pub fn left_button_event(is_pressed: bool, alt_down: bool, x: i32, y: i32, under: WindowId) -> bool {
-    state().on_left_button(is_pressed, alt_down, x, y, under)
+/// The platform's mouse hook reports the left button; `held` tells whether a modifier (by its left-hand
+/// code) is down on either side, `under` is the top-level window at the cursor. Returns whether to
+/// swallow the event (`take_events` then has something new). A release the hook could not see is
+/// reported here too, by whoever did see it.
+pub fn left_button_event(is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> bool {
+    state().on_left_button(is_pressed, held, x, y, under)
 }
 
 /// Says whether tiling is on, and where its tiles are (see `Grip`).
@@ -590,11 +592,11 @@ pub fn set_grips(tiling: bool, grips: Vec<Grip>) {
     (state.tiling, state.grips) = (tiling, grips);
 }
 
-/// Whether the mouse has to be watched at all: while tiling is on, for its seams, for Alt-drag, and
+/// Whether the mouse has to be watched at all: while tiling is on, for its seams, for a drag from anywhere, and
 /// until a drag that is under way ends.
 pub fn wants_mouse() -> bool {
     let state = state();
-    state.tiling || state.drag_enabled || state.dragging
+    state.tiling || !state.drag_keys.is_empty() || state.dragging
 }
 
 /// Forgets keys that are no longer down. Their releases can go missing (lock screen, elevated windows),
@@ -626,9 +628,12 @@ mod tests {
 
     const V: Key = 0x56;
     const LEFT: Key = 0x25;
+    /// What the mouse hook says is held: nothing, or Alt.
+    const NONE: fn(Key) -> bool = |_| false;
+    const ALT: fn(Key) -> bool = |key| key == LALT;
 
     fn hook(hotkeys: Vec<Hotkey>) -> HookState {
-        HookState { hotkeys, drag_enabled: true, ..HookState::new() }
+        HookState { hotkeys, drag_keys: BTreeSet::from([LALT]), ..HookState::new() }
     }
 
     /// Whatever is typed, with whatever hotkeys: a key that applications saw go down is one that is
@@ -690,16 +695,23 @@ mod tests {
     #[test]
     fn alt_drag_swallows_press_and_release() {
         let mut state = hook(Vec::new());
-        assert!(!state.on_left_button(true, false, 1, 2, 0), "plain clicks pass through");
-        assert!(state.on_left_button(true, true, 1, 2, 0));
-        assert!(state.on_left_button(false, false, 5, 6, 0));
-        assert!(!state.on_left_button(false, false, 5, 6, 0));
+        assert!(!state.on_left_button(true, NONE, 1, 2, 0), "plain clicks pass through");
+        assert!(state.on_left_button(true, ALT, 1, 2, 0));
+        assert!(state.on_left_button(false, NONE, 5, 6, 0));
+        assert!(!state.on_left_button(false, NONE, 5, 6, 0));
         assert_eq!(vec![HookEvent::DragStart(1, 2), HookEvent::DragEnd], state.events);
         // Esc calls a drag off and reaches nobody else; with nothing dragged it is any key.
         assert_eq!(vec![false, false], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
-        state.on_left_button(true, true, 1, 2, 0);
+        state.on_left_button(true, ALT, 1, 2, 0);
         assert_eq!(vec![true, true], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
         assert_eq!(Some(&HookEvent::DragCancel), state.events.last());
+        state.on_left_button(false, NONE, 1, 2, 0);
+        // Other keys: all of them, and others may be held too (Ctrl, to focus the window). None: no drag.
+        state.drag_keys = BTreeSet::from([LCTRL, LWIN]);
+        assert!(!state.on_left_button(true, |key| key == LCTRL, 1, 2, 0) && !state.dragging);
+        assert!(state.on_left_button(true, |key| [LCTRL, LWIN, LALT].contains(&key), 1, 2, 0) && state.on_left_button(false, NONE, 1, 2, 0));
+        state.drag_keys.clear();
+        assert!(!state.on_left_button(true, |_| true, 1, 2, 0));
     }
 
     /// A press takes hold of a seam within the reach on either side of it, and over the invisible border
@@ -729,12 +741,12 @@ mod tests {
     fn a_press_on_a_seam_is_tilers_until_the_button_comes_up() {
         let grip = Grip { window: 7, tile: Rect::new(0, 0, 800, 600), outer: Rect::new(-7, 0, 807, 607), reach: 5, seams: [false, false, true, false] };
         let mut state = HookState { grips: vec![grip], ..hook(Vec::new()) };
-        assert!(!state.on_left_button(true, false, 400, 300, 7) && !state.on_left_button(false, false, 400, 300, 7), "inside");
-        assert!(!state.on_left_button(true, false, 803, 300, 8) && !state.on_left_button(false, false, 803, 300, 8), "another window");
-        assert!(!state.on_left_button(true, false, -3, 300, 7) && !state.on_left_button(false, false, -3, 300, 7), "an edge that is no seam");
-        assert!(state.on_left_button(true, false, 803, 300, 7));
+        assert!(!state.on_left_button(true, NONE, 400, 300, 7) && !state.on_left_button(false, NONE, 400, 300, 7), "inside");
+        assert!(!state.on_left_button(true, NONE, 803, 300, 8) && !state.on_left_button(false, NONE, 803, 300, 8), "another window");
+        assert!(!state.on_left_button(true, NONE, -3, 300, 7) && !state.on_left_button(false, NONE, -3, 300, 7), "an edge that is no seam");
+        assert!(state.on_left_button(true, NONE, 803, 300, 7));
         assert_eq!(vec![true, true], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
-        assert!(state.on_left_button(false, false, 900, 300, 0));
+        assert!(state.on_left_button(false, NONE, 900, 300, 0));
         assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragCancel, HookEvent::DragEnd], state.events);
     }
 
@@ -745,11 +757,11 @@ mod tests {
     fn a_release_the_hook_missed_puts_it_back_in_step() {
         let grip = Grip { window: 7, tile: Rect::new(0, 0, 800, 600), outer: Rect::new(-7, 0, 807, 607), reach: 5, seams: [false, false, true, false] };
         let mut state = HookState { grips: vec![grip], ..hook(Vec::new()) };
-        assert!(state.on_left_button(true, false, 803, 300, 7), "the seam taken hold of");
+        assert!(state.on_left_button(true, NONE, 803, 300, 7), "the seam taken hold of");
         // As `left_button_event` reports it from outside the hook.
-        let reported = |state: &mut HookState| state.on_left_button(false, false, 0, 0, 0);
+        let reported = |state: &mut HookState| state.on_left_button(false, NONE, 0, 0, 0);
         assert!(reported(&mut state) && !reported(&mut state) && !state.dragging);
-        assert!(!state.on_left_button(true, false, 400, 300, 7) && !state.on_left_button(false, false, 400, 300, 7), "the next press is the program's");
+        assert!(!state.on_left_button(true, NONE, 400, 300, 7) && !state.on_left_button(false, NONE, 400, 300, 7), "the next press is the program's");
         assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragEnd], state.events);
     }
 
@@ -871,6 +883,49 @@ mod tests {
         feed(&mut state, &[(LSHIFT, true), (LWIN, true), (LWIN, false), (LSHIFT, false)]);
         assert!(!state.on_key(V, true, Instant::now() + COMMAND_TIMEOUT + Duration::from_millis(1)));
         assert_eq!(vec![HookEvent::Activated], state.events);
+    }
+
+    /// Every command's keys as they come, pressed after the hotkey, give that command; made direct (with
+    /// Ctrl and Alt where they have no modifier), they give it without the hotkey, and the program sees
+    /// the modifiers but never the key.
+    #[test]
+    fn every_default_key_gives_its_command() {
+        use crate::settings::{can_be_direct, Keybinding, Settings};
+        // Modifiers first, then the rest; let go of the other way round.
+        let pressed = |keys: &BTreeSet<Key>| {
+            let order: Vec<Key> = keys.iter().copied().filter(|&k| is_modifier(k)).chain(keys.iter().copied().filter(|&k| !is_modifier(k))).collect();
+            order.iter().map(|&k| (k, true)).chain(order.iter().rev().map(|&k| (k, false))).collect::<Vec<_>>()
+        };
+        for (at, info) in Action::all().iter().enumerate() {
+            let usual = Settings::default();
+            let keys: BTreeSet<Key> = info.default_keys.iter().copied().collect();
+            let mut state = hook(usual.hotkeys());
+            feed(&mut state, &[(LSHIFT, true), (LWIN, true), (LWIN, false), (LSHIFT, false)]);
+            feed(&mut state, &pressed(&keys));
+            let [HookEvent::Activated, HookEvent::Command(command)] = &state.events[..] else { panic!("{}: {:?}", info.name, state.events) };
+            assert_eq!(Some(info.action), usual.command(command), "{}", info.name);
+            let direct: BTreeSet<Key> = keys.iter().copied().chain([LCTRL, LALT].into_iter().filter(|_| !keys.iter().any(|&k| is_modifier(k)))).collect();
+            let mut settings = Settings::default();
+            settings.keybindings[at].1 = Some(Keybinding { keys: direct.clone(), is_direct_mode: true });
+            assert!(can_be_direct(&direct), "{}", info.name);
+            let mut state = hook(settings.hotkeys());
+            let order = pressed(&direct);
+            let swallowed = feed(&mut state, &order);
+            assert_eq!(vec![HookEvent::Direct(info.action)], state.events, "{}", info.name);
+            assert_eq!(order.iter().map(|&(k, _)| !is_modifier(k)).collect::<Vec<_>>(), swallowed, "{}", info.name);
+        }
+    }
+
+    /// Keys are shown as the keyboard has them: "]" and "Esc", not the names settings.json uses.
+    #[test]
+    fn every_key_reads_as_on_the_keyboard() {
+        for info in Action::all() {
+            for &key in &info.default_keys {
+                let label = key_label(key);
+                assert!(!label.contains("Oem") && label.parse::<u32>().map_or(true, |n| n < 10), "{}: {label}", info.name);
+            }
+        }
+        assert_eq!(["Esc", "]", "'", ",", "Shift", "Right Alt"], [0x1B, 0xDD, 0xDE, 0xBC, LSHIFT, RALT].map(key_label));
     }
 
     #[test]

@@ -3,12 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
-use regex_lite::Regex;
-
 use crate::flex::Grow;
 use crate::geom::{Point, Rect};
 use crate::grid::Grid;
-use crate::settings::Settings;
+use crate::settings::{Does, Matchers, Settings};
 use crate::tree::{Direction, WindowId, NodeId, Orientation, Tree};
 use crate::platform::{window as win, Display, WinState};
 use crate::layout::{self, Area};
@@ -31,25 +29,6 @@ struct SavedLocation {
     rect: Rect,
 }
 
-/// An ignore-list entry: an exact name or a regular expression, case-insensitive.
-struct Matcher {
-    pattern: String,
-    regex: Option<Regex>,
-    by_class: bool,
-}
-
-impl Matcher {
-    fn new(pattern: &str, by_class: bool) -> Self {
-        let regex = if pattern.is_empty() { None } else { Regex::new(&format!("(?i){pattern}")).ok() };
-        Matcher { pattern: pattern.to_string(), regex, by_class }
-    }
-
-    fn matches(&self, hwnd: WindowId) -> bool {
-        let input = if self.by_class { win::class_name(hwnd) } else { win::process_name(hwnd) };
-        input.eq_ignore_ascii_case(&self.pattern) || self.regex.as_ref().is_some_and(|r| r.is_match(&input))
-    }
-}
-
 pub struct Service {
     pub display: Display,
     backend: TilingWorkspace,
@@ -57,8 +36,10 @@ pub struct Service {
     window_set: HashSet<WindowId>,
     /// Windows the user (or a failed placement) took out of the tiling.
     floating: HashSet<WindowId>,
-    /// Windows the ignore lists keep out of it.
+    /// Windows a rule never tiles, unless the user tiled them by hand.
     ignored: HashSet<WindowId>,
+    /// What the first rule that matches each window says of it, as the rules were when it came or they last changed.
+    ruled: HashMap<WindowId, Does>,
     /// Windows the user is dragging; these are left alone.
     ignore_reposition: HashSet<WindowId>,
     saved_locations: HashMap<WindowId, SavedLocation>,
@@ -74,7 +55,7 @@ pub struct Service {
     window_padding: i32,
     /// The name of the layout new windows are placed by.
     layout: String,
-    matchers: Vec<Matcher>,
+    rules: Matchers,
     /// The grids a display can be split up into, which `next_grid` goes through.
     grids: Vec<Grid>,
     /// Windows that appeared since the last layout; these are placed without animation.
@@ -164,6 +145,7 @@ impl Service {
             window_set: HashSet::new(),
             floating: HashSet::new(),
             ignored: HashSet::new(),
+            ruled: HashMap::new(),
             ignore_reposition: HashSet::new(),
             saved_locations: HashMap::new(),
             active: false,
@@ -177,7 +159,7 @@ impl Service {
             show_focus: false,
             window_padding: 0,
             layout: String::new(),
-            matchers: Vec::new(),
+            rules: Matchers::new(&[]),
             grids: Vec::new(),
             new_windows: HashSet::new(),
             preview: None,
@@ -234,26 +216,20 @@ impl Service {
         // Re-tiling during the drag would move the drop zones under the cursor.
         self.backend.drop_zones = settings.delay_reposition;
         self.auto_float_new_windows = settings.auto_float_new_windows;
-        if settings.float_games != self.float_games {
-            // The games that are open change sides with the setting.
-            let games: Vec<WindowId> = self.window_set.iter().copied().filter(|&h| win::is_game(h)).collect();
-            for hwnd in games {
-                if settings.float_games {
-                    self.floating.insert(hwnd);
-                } else {
-                    self.floating.remove(&hwnd);
-                }
+        let games_changed = std::mem::replace(&mut self.float_games, settings.float_games) != settings.float_games;
+        // The windows that are open change sides at once where what a rule says of them changed, and
+        // the games that no rule is about with the setting about games.
+        self.rules = Matchers::new(&settings.window_rules);
+        for hwnd in self.window_set.iter().copied().collect::<Vec<_>>() {
+            let does = self.rule_for(hwnd);
+            if does != self.ruled.get(&hwnd).copied() || games_changed && does.is_none() && win::is_game(hwnd) {
+                self.follow_rule(hwnd, does, false);
             }
         }
-        self.float_games = settings.float_games;
         self.group_similar = settings.group_similar_windows;
         self.backend.scale = self.display.scaling;
         // Like windows the system has snapped, tiles meet edge to edge, and meet the edges of the display.
         self.window_padding = if settings.native_snap { 0 } else { settings.window_padding };
-        self.matchers = (settings.process_ignore_list.iter().map(|p| Matcher::new(p, false)))
-            .chain(settings.class_ignore_list.iter().map(|p| Matcher::new(p, true)))
-            .collect();
-        self.ignored = self.window_set.iter().copied().filter(|&h| self.is_ignored(h)).collect();
         self.restyle_groups();
         self.refresh(w);
     }
@@ -268,8 +244,34 @@ impl Service {
         area.filter(|_| self.edge_armed)
     }
 
-    fn is_ignored(&self, hwnd: WindowId) -> bool {
-        self.matchers.iter().any(|m| m.matches(hwnd))
+    /// What the first rule that matches the window says of it.
+    fn rule_for(&self, hwnd: WindowId) -> Option<Does> {
+        self.rules.first(&win::process_name(hwnd), &win::class_name(hwnd))
+    }
+
+    /// Puts a window where what a rule says of it puts it, or else what tiler takes it to be: out of the
+    /// tiling, floating, or tiled. A dialog or a tool window of another window is left where its program
+    /// puts it, and so is a game; like any floating window it can still be tiled by hand.
+    fn follow_rule(&mut self, hwnd: WindowId, does: Option<Does>, new: bool) {
+        match does {
+            Some(does) => _ = self.ruled.insert(hwnd, does),
+            None => _ = self.ruled.remove(&hwnd),
+        }
+        if does == Some(Does::NeverTile) {
+            self.ignored.insert(hwnd);
+        } else {
+            self.ignored.remove(&hwnd);
+        }
+        let floats = match does {
+            Some(Does::OpenFloating) => true,
+            Some(Does::AlwaysTile) => false,
+            _ => self.auto_float_new_windows && new || win::is_dialog(hwnd) || self.float_games && win::is_game(hwnd),
+        };
+        if floats {
+            self.floating.insert(hwnd);
+        } else {
+            self.floating.remove(&hwnd);
+        }
     }
 
     /// The gap between windows, in pixels.
@@ -355,7 +357,8 @@ impl Service {
         !self.floating.contains(&hwnd) && !self.ignored.contains(&hwnd) && self.tileable(w, hwnd)
     }
 
-    /// Whether the window could be tiled at all, whatever the user and the lists have said about it.
+    /// Whether the window could be tiled at all, whatever the user and the rules have said about it; but
+    /// one that a rule always tiles is tiled without a sizing border too, centred in its tile.
     fn tileable(&self, w: &World, hwnd: WindowId) -> bool {
         let Some(window) = w.windows.get(&hwnd) else { return false };
         let on_this_display = || {
@@ -364,7 +367,7 @@ impl Service {
         };
         !window.topmost
             && on_this_display()
-            && win::can_resize(hwnd)
+            && (win::can_resize(hwnd) || self.ruled.get(&hwnd) == Some(&Does::AlwaysTile))
             && win::can_move(hwnd)
             && !w.vd.is_pinned(hwnd)
     }
@@ -477,14 +480,8 @@ impl Service {
         if !existed_at_startup {
             self.new_windows.insert(hwnd);
         }
-        if self.is_ignored(hwnd) {
-            self.ignored.insert(hwnd);
-        }
-        // A dialog or a tool window of another window is left where its program puts it, and so is a
-        // game; like any floating window it can still be tiled by hand.
-        if self.auto_float_new_windows && !existed_at_startup || win::is_dialog(hwnd) || self.float_games && win::is_game(hwnd) {
-            self.floating.insert(hwnd);
-        }
+        let does = self.rule_for(hwnd);
+        self.follow_rule(hwnd, does, !existed_at_startup);
         if self.can_manage(w, hwnd) && w.state(hwnd) == WinState::Restored && !self.backend.has_window(hwnd) {
             match self.register(w, hwnd) {
                 Ok(_) => {}
@@ -507,6 +504,7 @@ impl Service {
         self.backend.forget_window(hwnd);
         self.floating.remove(&hwnd);
         self.ignored.remove(&hwnd);
+        self.ruled.remove(&hwnd);
         self.window_set.remove(&hwnd);
     }
 
@@ -1234,7 +1232,7 @@ impl Service {
     }
 
     pub fn float_window(&mut self, w: &mut World, hwnd: WindowId) -> Result<(), TilingError> {
-        // Toggling also overrides the ignore lists, until the settings change.
+        // Toggling also overrides a rule that never tiles it, until what the rules say of it changes.
         let floated = !(self.floating.remove(&hwnd) | self.ignored.remove(&hwnd));
         if floated {
             self.floating.insert(hwnd);
@@ -1350,7 +1348,7 @@ mod tests {
     }
 
     /// `cargo test -- --ignored live`: tiles three windows of its own on the real desktop.
-    /// Every other window is on the ignore list and stays where it is.
+    /// A rule never tiles any other window, and each stays where it is.
     #[test]
     #[ignore = "opens windows on the live desktop"]
     fn live_tiling_of_own_windows() {
@@ -1374,7 +1372,8 @@ mod tests {
         // Any process whose name does not start with "tiler" (the test executable is tiler-<hash>).
         let others = "^(?:[^t]|t[^i]|ti[^l]|til[^e]|tile[^r]|t?$|ti$|til$|tile$)";
         // Not grouped: the three windows are one program's, and would share a tile.
-        let settings = Settings { process_ignore_list: vec![others.into()], animate_window_movement: false, layout: "Classic".into(), group_similar_windows: false, ..Settings::default() };
+        let rules = vec![crate::settings::Rule { app: others.into(), class: String::new(), does: Does::NeverTile, on: true }];
+        let settings = Settings { window_rules: rules, animate_window_movement: false, layout: "Classic".into(), group_similar_windows: false, ..Settings::default() };
         let mut service = Service::new(&mut w, display.clone(), &settings);
         let desktop = w.vd.current;
         // Before anything is moved: nothing but our own windows may be in the tree.
@@ -1594,7 +1593,7 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let others = "^(?:[^t]|t[^i]|ti[^l]|til[^e]|tile[^r]|t?$|ti$|til$|tile$)";
         let settings = |snapped: bool| {
-            let settings = serde_json::json!({ "NativeSnap": snapped, "ShowStartupWindow": false, "GroupSimilarWindows": false, "ProcessIgnoreList": [others] });
+            let settings = serde_json::json!({ "NativeSnap": snapped, "ShowStartupWindow": false, "GroupSimilarWindows": false, "WindowRules": [{ "App": others, "Do": "NeverTile" }] });
             std::fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
         };
         let start = || {
@@ -1781,7 +1780,7 @@ mod tests {
         assert_ne!(crate::platform::config_dir(), folder);
         std::fs::create_dir_all(&folder).unwrap();
         let others = "^(?:[^t]|t[^i]|ti[^l]|til[^e]|tile[^r]|t?$|ti$|til$|tile$)";
-        let settings = serde_json::json!({ "NativeSnap": true, "ShowStartupWindow": false, "GroupSimilarWindows": false, "ProcessIgnoreList": [others] });
+        let settings = serde_json::json!({ "NativeSnap": true, "ShowStartupWindow": false, "GroupSimilarWindows": false, "WindowRules": [{ "App": others, "Do": "NeverTile" }] });
         std::fs::write(folder.join("settings.json"), settings.to_string()).unwrap();
 
         // The windows answer tiler from a thread of their own, whatever this one does. The system
@@ -2054,6 +2053,44 @@ mod tests {
             Service::new(&mut w, display, &settings).backend.grid
         };
         assert_eq!([Some(settings.grids[0]), Some(settings.grids[1]), None, Some(settings.grids[0])], [on("main", 0), on("right", 1920), on("below", 3840), on("never seen", 5760)]);
+    }
+
+    /// What the first rule that matches says of a window becomes of it, and of the windows that are open
+    /// when the rules change: never tiled, floating to begin with, or tiled where tiler would float it
+    /// (new windows here, and a dialog) or leave it out (a window without a sizing border). What the user
+    /// does to one window by hand wins for it until what the rules say of it changes.
+    #[test]
+    fn rules_decide_what_becomes_of_a_window() {
+        let rule = |does| crate::settings::Rule { app: String::new(), class: "TilerTestWindow".into(), does, on: true };
+        let settings = |rules: Vec<crate::settings::Rule>| Settings { window_rules: rules, auto_float_new_windows: true, layout: "Classic".into(), group_similar_windows: false, ..Settings::default() };
+        let (mut w, mut service) = service_on(Rect::new(0, 0, 1600, 1000), &settings(Vec::new()));
+        let mut add = |hwnd: WindowId| {
+            w.windows.insert(hwnd, crate::world::Win { position: win::rect(hwnd).unwrap(), state: WinState::Restored, topmost: false });
+            service.window_added(&mut w, hwnd, false);
+            hwnd
+        };
+        let window = add(hidden_window(Rect::offset_and_size(100, 100, 500, 400)));
+        // Of the same class: one that belongs to the first (a dialog), and one that cannot be sized.
+        let other = |style, owner| unsafe { CreateWindowExW(WS_EX_TOOLWINDOW, win::wide("TilerTestWindow").as_ptr(), null(), WS_POPUP | style, 300, 300, 400, 300, owner as HWND, null_mut(), null_mut(), null()) as WindowId };
+        let dialog = add(other(WS_THICKFRAME, window));
+        let fixed = add(other(0, 0));
+        let windows = [window, dialog, fixed];
+        let tiled = |service: &Service| windows.map(|hwnd| service.backend.has_window(hwnd));
+        assert_eq!([false; 3], tiled(&service));
+        service.apply_settings(&mut w, &settings(vec![rule(Does::AlwaysTile)]));
+        assert_eq!([true; 3], tiled(&service));
+        service.apply_settings(&mut w, &settings(vec![rule(Does::OpenFloating)]));
+        assert_eq!([false; 3], tiled(&service));
+        // The float command tiles one, and it stays tiled when something else changes.
+        service.float_window(&mut w, window).unwrap();
+        service.apply_settings(&mut w, &Settings { window_padding: 9, ..settings(vec![rule(Does::OpenFloating)]) });
+        assert_eq!([true, false, false], tiled(&service));
+        service.apply_settings(&mut w, &settings(vec![rule(Does::NeverTile)]));
+        assert_eq!(([false; 3], true), (tiled(&service), service.ignored.contains(&window)));
+        // A rule that is off is no rule: open windows are as tiler takes them to be, and none of them is new.
+        service.apply_settings(&mut w, &settings(vec![crate::settings::Rule { on: false, ..rule(Does::AlwaysTile) }]));
+        assert_eq!(([true, false, false], 0), (tiled(&service), service.ignored.len()));
+        close([dialog, fixed, window]);
     }
 
     /// Opens a window of `program` (one of the test's own, never shown) and tiles it as a new window
