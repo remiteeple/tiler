@@ -27,9 +27,9 @@ use crate::grid::{Cell, Grid, Wide, MOST_COLUMNS, MOST_ROWS};
 use crate::keys::{self, Action, Key};
 use crate::layout::{self, LAYOUTS};
 use crate::platform::Display;
-use crate::render::settings::{add_beside, nav_y, paint, NO_GRID_HERE, Button, Field, Grab, Hit, Row, Screen, Subject, Thumb, Tool, Value, View, ABOUT, TOOLS, BOX_LEFT, BOX_RIGHT, EDITOR_BOTTOM, EDITOR_TOP, EDIT_TOPS, EXPERIMENTS, GRID, HEIGHT, HOME, KEYS, LAYOUTS_PAGE, LEFT, PAGES, RIGHT, ROW, RULES, SHARING, THEME, WIDTH};
+use crate::render::settings::{add_beside, nav_y, page_name, paint, NO_GRID_HERE, Button, Field, Grab, Hit, Row, Screen, Subject, Thumb, Tool, Value, View, ABOUT, TOOLS, BOX_LEFT, BOX_RIGHT, EDITOR_BOTTOM, EDITOR_TOP, EDIT_TOPS, EXPERIMENTS, GRID, HEIGHT, HOME, KEYS, LAYOUTS_PAGE, LEFT, PAGES, RIGHT, ROW, RULES, SEARCH, SEARCH_BOX, SHARING, THEME, WELCOME, WIDTH};
 use crate::render::Canvas;
-use crate::settings::{self, Does, Keybinding, Matcher, Matchers, Rule, Settings, COLORS, DOES, FLAGS, NUMBERS};
+use crate::settings::{self, Does, Keybinding, Matcher, Matchers, Rule, Settings, COLORS, DOES, FLAGS, NUMBERS, PRESETS};
 use crate::theme::ink::{bg, muted, rule, surface, text};
 use crate::theme::{self, Theme, CORNERS, LOOKS};
 use crate::ui::{ConfigOutcome, MenuItem, UiEvent};
@@ -142,7 +142,22 @@ fn accent(settings: &Settings) -> usize {
     if settings.override_accent_color { 2 } else { settings.system_accent_color as usize }
 }
 /// The keys page starts with these; the keybindings follow, by `SECTIONS`.
-const ACTIVATION: &[&str] = &["# activation", "Activation", "ActivateOnCapsLock", "# mouse", "DragModifier"];
+const ACTIVATION: &[&str] = &["# activation", "Preset", "Activation", "ActivateOnCapsLock", "# mouse", "DragModifier"];
+/// The tour a first start opens, step by step: what the step is called, what it says, and the settings
+/// it offers, as a page lists them. The first is the welcome.
+const TOUR: [(&str, &str, &[&str]); 5] = [
+    ("welcome", "This looks like the first time tiler runs here. A short tour shows how it works and lets you pick the settings that matter most. Everything in it can be changed later, on the pages listed on the left.", &[]),
+    ("keys", "Windows open as tiles, side by side, and fill the display. To move and arrange them, press the hotkey, then a command key: a pop-up lists the commands. Or pick the keys of a window manager you know. Those work at once, without the hotkey.", &["# your keys", "Preset", "Activation"]),
+    ("windows", "A layout decides where a new window goes; the foot of this window says what each one does. With the mouse, drag a window onto another to swap them, or onto an edge to put it beside. Drag the line between two tiles to resize both.", &["# new windows", "Policy", "WindowPadding", "MultiMonitorSupport"]),
+    ("look", "One theme styles everything tiler draws: this window, the pop-up after the hotkey, and the outline around the focused window. Terminal is dark and monospaced; System follows the system.", &["# how it looks", "Theme", "AccentColor", "ShowFocus", "AnimateWindowMovement"]),
+    ("start", "tiler stays in the system tray: click its icon for these settings, right-click it for the menu. The box at the top left searches every setting. That's the tour: close this window, open a few windows and try the keys.", &["# starting up", "Autostart", "ShowStartupWindow"]),
+];
+
+/// Settings that need nothing of the page they are on: what the search finds of them is changed
+/// where it is found. The others are changed on their page, and found, are ways there.
+fn portable(field: Field) -> bool {
+    matches!(field, Field::Flag(_) | Field::Number(_) | Field::Autostart | Field::Activation | Field::Policy | Field::Corners | Field::Accent | Field::Color(_) | Field::Binding(_) | Field::Theme | Field::ThemeColor(_) | Field::ThemeLength(_) | Field::DragKeys | Field::Preset)
+}
 /// What is still being tried out, and may change or go, by the system it belongs to. (Headings are
 /// lower case, where "windows" alone would read as the windows tiler tiles.)
 const EXPERIMENTAL: &[&str] = &["# microsoft windows", "NativeSnap"];
@@ -190,6 +205,9 @@ const THEME_LENGTHS: [(&str, Length, i32); 3] = [
 /// What a setting does, shown at the bottom while it is under the cursor: one short sentence.
 const HELP: &[(&str, &str)] = &[
     ("Activation", "Press this, then a command key. It needs a modifier key, like Ctrl or Alt."),
+    ("Preset", "Keys of your own. The arrows go through the presets, and come back to these."),
+    ("Step", "Goes to that step of the tour. What it offers is on the pages on the left too."),
+    ("DoorTour", "Opens the tour of the first start again: the basics, and the settings that matter most."),
     ("ActivateOnCapsLock", "Tapping Caps Lock also starts a command."),
     ("Autostart", "Start tiler automatically when you sign in."),
     ("MultiMonitorSupport", "Turn this off to tile only your main display."),
@@ -263,7 +281,10 @@ const POLICY_HELP: [&str; 5] = [
 const OWN_LAYOUT_HELP: &str = "A layout of your own. Edit it as text one row down.";
 const KEYS_HELP: &str = "Keys marked direct work without the hotkey. The arrows or a click on direct switch it.";
 const IDLE: &str = "Changes save automatically.";
-const HOME_HELP: &str = "Tab goes through every page. The logo at the top left brings you back here.";
+const HOME_HELP: &str = "Tab goes through every page, and Ctrl+F searches all of them.";
+const SEARCH_HELP: &str = "Every setting, key and page that matches. Esc clears the search and goes back.";
+const PAGE_HELP: &str = "Opens this page.";
+const TOUR_HELP: &str = "The arrows change a setting, and Enter goes on. Changes save automatically.";
 /// What the about pop-up of the tray menu said, before it opened this page.
 const ABOUT_HELP: &str = "A tiling window manager, open source under the MIT license.";
 /// What the keys page says of keys it won't take, and why.
@@ -587,9 +608,16 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                     event(EV_GRID, 0);
                 }
                 // Out of the editor or the rule first, then out of the window.
-                (VK_ESCAPE, _) if open || VIEW.with_borrow(|view| view.editor()) => event(EV_EDIT, 0),
+                (VK_ESCAPE, _) if open || page == SEARCH || VIEW.with_borrow(|view| view.editor()) => event(EV_EDIT, 0),
                 (VK_ESCAPE, _) => event(EV_CLOSE, 0),
-                (VK_RETURN, _) if typing => {}
+                // Ctrl+F goes to the search box, with what it holds selected (0xB1: EM_SETSEL); Enter there
+                // goes on to what it found, as the arrow down does.
+                (0x46 /* F */, _) if ctrl => {
+                    let search = GetDlgItem(hwnd, ID_SEARCH as i32);
+                    SetFocus(search);
+                    SendMessageW(search, 0xB1, 0, -1);
+                }
+                (VK_RETURN, _) if typing && GetDlgCtrlID(focus) as usize != ID_SEARCH => {}
                 (VK_TAB, _) => {
                     // Home, the pages as they are listed, then about, and round again.
                     let order: Vec<usize> = [HOME].into_iter().chain(0..PAGES.len()).chain([ABOUT]).collect();
@@ -609,7 +637,7 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
                 // On the rules page, Ctrl moves the rule up or down the list, and space turns it on or off.
                 (VK_UP | VK_DOWN, Some(row)) if page == RULES && ctrl => event(EV_ORDER, row << 1 | (key == VK_DOWN) as usize),
                 (VK_SPACE, Some(row)) if matches!(field, Some(Field::Rule(_))) => event(EV_DIRECT, row),
-                (VK_UP | VK_DOWN, _) => {
+                (VK_UP | VK_DOWN, _) | (VK_RETURN, None) => {
                     VIEW.with_borrow_mut(|view| view.move_cursor(if wparam as u16 == VK_UP { -1 } else { 1 }));
                     redraw();
                 }
@@ -621,7 +649,8 @@ unsafe extern "system" fn config_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lpar
             }
         }
         WM_COMMAND => match (wparam & 0xFFFF, (wparam >> 16) as u32) {
-            (ID_SEARCH, 0x0300 /* EN_CHANGE */) => event(EV_SEARCH, 0),
+            // What the search box found is shown again when the keyboard comes back to it (0x0100: EN_SETFOCUS).
+            (ID_SEARCH, 0x0300 /* EN_CHANGE */ | 0x0100) => event(EV_SEARCH, 0),
             (ID_APP | ID_CLASS, 0x0300 /* EN_CHANGE */) => event(EV_TYPED, 0),
             (ID_APP | ID_CLASS, 0x0200 /* EN_KILLFOCUS */) => event(EV_TYPED, 1),
             _ => {}
@@ -712,12 +741,17 @@ pub struct ConfigWindow {
     picked: Option<(String, String)>,
     /// The apps and window classes of the windows that were open when the rule was opened.
     pub(super) open_windows: Vec<(String, String)>,
+    /// The page the search was started from, to go back to.
+    back: usize,
+    /// The keys that were no preset's when a preset took their place: one more to choose, while the window is open.
+    own_keys: Option<Vec<(Action, Option<Keybinding>)>>,
 }
 
 impl Drop for ConfigWindow {
     fn drop(&mut self) {
         keys::capture_keys(false);
-        LAST_PAGE.set(VIEW.take().page);
+        // (What was searched for and the tour are not pages to come back to.)
+        LAST_PAGE.set(Some(VIEW.take().page).filter(|&page| page <= ABOUT).unwrap_or(HOME));
         unsafe {
             DestroyWindow(self.hwnd);
             DeleteObject(self.font.get() as _);
@@ -758,7 +792,7 @@ impl ConfigWindow {
         let edit = |style: u32, x: i32, y: i32, width: i32, height: i32, id: usize| unsafe { CreateWindowExW(0, wide("EDIT").as_ptr(), null(), WS_CHILD | WS_TABSTOP | style, s(x), s(y), s(width), s(height), hwnd, id as HMENU, null_mut(), null()) };
         const LINES: u32 = WS_VSCROLL | (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32;
         let edits = [
-            edit(ES_AUTOHSCROLL as u32, LEFT, EDIT_TOPS[0], 256, 18, ID_SEARCH),
+            edit(ES_AUTOHSCROLL as u32, SEARCH_BOX.0, EDIT_TOPS[0], SEARCH_BOX.1, 18, ID_SEARCH),
             edit(ES_AUTOHSCROLL as u32, BOX_LEFT, 0, BOX_RIGHT - BOX_LEFT, 18, ID_APP),
             edit(ES_AUTOHSCROLL as u32, BOX_LEFT, 0, BOX_RIGHT - BOX_LEFT, 18, ID_CLASS),
             edit(LINES, LEFT, EDIT_TOPS[1], RIGHT - LEFT + 8, EDITOR_BOTTOM - EDITOR_TOP - 16, ID_SOURCE),
@@ -767,14 +801,14 @@ impl ConfigWindow {
         // 0xC5: EM_SETLIMITTEXT. A code with a theme and a layout in it is longer than an edit control takes by default.
         unsafe { SendMessageW(edits[4], 0xC5, 0, 0) };
         // What an empty box means, said in it.
-        for (edit, cue) in [(edits[0], "search"), (edits[1], "any app"), (edits[2], "any window class")] {
+        for (edit, cue) in [(edits[0], "search\u{2026}"), (edits[1], "any app"), (edits[2], "any window class")] {
             unsafe { SendMessageW(edit, EM_SETCUEBANNER, 1, wide(cue).as_ptr() as LPARAM) };
         }
         // Home opens with the tiles of the logo coming together.
         let page = LAST_PAGE.get();
         VIEW.with_borrow_mut(|view| *view = View { scale, page, status: IDLE.into(), mouse: (-1, -1), marker_y: nav_y(page) as f64, apart: if page == HOME { 100.0 } else { 0.0 }, fade: 255.0, ..View::default() });
         let autostart = window::is_autostart_enabled();
-        let mut window = ConfigWindow { hwnd, edits, css: String::new(), layout_text: String::new(), theme_changed: false, armed: None, code: String::new(), shared: None, draft: Settings::default(), saved: Settings::default(), autostart, saved_autostart: autostart, custom_colors: [0xFFFFFF; 16], font: std::cell::Cell::new(0), displays: Vec::new(), undo: Vec::new(), redo: Vec::new(), removed: Vec::new(), picked: None, open_windows: Vec::new() };
+        let mut window = ConfigWindow { hwnd, edits, css: String::new(), layout_text: String::new(), theme_changed: false, armed: None, code: String::new(), shared: None, draft: Settings::default(), saved: Settings::default(), autostart, saved_autostart: autostart, custom_colors: [0xFFFFFF; 16], font: std::cell::Cell::new(0), displays: Vec::new(), undo: Vec::new(), redo: Vec::new(), removed: Vec::new(), picked: None, open_windows: Vec::new(), back: HOME, own_keys: None };
         window.read_displays();
         window.reload(settings);
         window.status(window.idle());
@@ -785,6 +819,12 @@ impl ConfigWindow {
     pub fn show_about(&mut self) {
         self.focus();
         self.on_event(EV_NAV, ABOUT as u32);
+    }
+
+    /// Opens the tour, as the first start does.
+    pub fn show_tour(&mut self) {
+        self.focus();
+        self.on_event(EV_NAV, WELCOME as u32);
     }
 
     /// Brings the window to the front.
@@ -803,7 +843,8 @@ impl ConfigWindow {
             (view.scale, view.shift, [top(0), top(1)])
         });
         let s = |v: f64| (v * scale).round() as i32;
-        let places = [(LEFT, EDIT_TOPS[0] as f64), (BOX_LEFT, rows[0]), (BOX_LEFT, rows[1]), (LEFT, EDIT_TOPS[1] as f64)];
+        // (The search box is on no page: it stays where it is.)
+        let places = [(SEARCH_BOX.0, EDIT_TOPS[0] as f64 - shift), (BOX_LEFT, rows[0]), (BOX_LEFT, rows[1]), (LEFT, EDIT_TOPS[1] as f64)];
         for (&edit, (left, top)) in self.edits.iter().zip(places) {
             unsafe { SetWindowPos(edit, null_mut(), s(left as f64), s(top + shift), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) };
         }
@@ -988,6 +1029,19 @@ impl ConfigWindow {
                 let text = if draft.drag_modifier.is_empty() { String::new() } else { lower(&keys::keys_label(&draft.drag_modifier)) + " + drag" };
                 ("DragModifier", "drag a window from anywhere".into(), Value::Keys { text, direct: false })
             }
+            Field::Preset => ("Preset", "keys as in".into(), Value::Choice(self.preset().map_or("your own".into(), |preset| lower(PRESETS[preset].name)))),
+            // Where it goes, as seen from the step that is open: on, back, or out of the tour.
+            Field::Step(to) => {
+                let step = VIEW.with_borrow(|view| view.step);
+                let (label, does) = match TOUR.get(to) {
+                    None if step == 0 => ("skip it, and use tiler as it comes".to_string(), "skip"),
+                    None => ("that's all: go to home".into(), "finish"),
+                    Some(_) if step == 0 => ("take the tour".into(), "start"),
+                    Some(next) if to > step => (format!("next: {}", next.0), "next"),
+                    Some(before) => (format!("back: {}", before.0), "back"),
+                };
+                ("Step", label, button(does))
+            }
             // What each opens, as it is now.
             Field::Door(page) => match page {
                 KEYS => {
@@ -1000,6 +1054,7 @@ impl ConfigWindow {
                     1 => "1 rule".into(),
                     rules => format!("{rules} rules"),
                 })),
+                WELCOME => ("DoorTour", "take the tour".into(), Value::Link(format!("{} steps", TOUR.len() - 1))),
                 _ => ("DoorTheme", "pick a theme".into(), Value::Link(lower(&draft.theme))),
             },
             // Made with the about page (see `rows`).
@@ -1008,6 +1063,7 @@ impl ConfigWindow {
         let help = match field {
             Field::Policy => LAYOUTS.iter().position(|l| l.0 == draft.layout).map_or(OWN_LAYOUT_HELP, |i| POLICY_HELP[i]),
             Field::Binding(_) => KEYS_HELP,
+            Field::Preset if self.preset().is_some() => PRESETS[self.preset().unwrap_or(0)].help,
             _ => HELP.iter().find(|h| h.0 == name).map_or("", |h| h.1),
         };
         let depends = DEPENDS.iter().find(|depends| depends.0 == name);
@@ -1026,7 +1082,12 @@ impl ConfigWindow {
         row
     }
 
-    /// The rows of a page; those of the keys page are narrowed down by the search box.
+    /// Which preset the keys of the draft are, if they are one.
+    fn preset(&self) -> Option<usize> {
+        PRESETS.iter().position(|preset| preset.keybindings() == self.draft.keybindings)
+    }
+
+    /// The rows of a page.
     fn rows(&self, page: usize) -> Vec<Row> {
         let named = |names: &[&'static str]| -> Vec<Row> {
             let field = |name: &&'static str| match *name {
@@ -1045,6 +1106,7 @@ impl ConfigWindow {
                 "NewTheme" => Some(Field::New(Subject::Theme)),
                 "ResetTheme" => Some(Field::Reset(Subject::Theme)),
                 "DragModifier" => Some(Field::DragKeys),
+                "Preset" => Some(Field::Preset),
                 name => match name.strip_prefix("# ") {
                     Some(title) => Some(Field::Heading(title)),
                     None => (name.strip_prefix("ThemeColor").and_then(|i| i.parse().ok()).filter(|&i| i < THEME_COLORS.len()).map(Field::ThemeColor))
@@ -1058,7 +1120,44 @@ impl ConfigWindow {
         };
         match page {
             // The ways into the settings, under what the page itself shows.
-            HOME => [Field::Heading("set it up"), Field::Door(KEYS), Field::Door(GRID), Field::Door(RULES), Field::Door(THEME)].map(|field| self.row(field)).into(),
+            HOME => [Field::Heading("set it up"), Field::Door(KEYS), Field::Door(GRID), Field::Door(RULES), Field::Door(THEME), Field::Door(WELCOME)].map(|field| self.row(field)).into(),
+            // What the step offers, and under it the ways on, back and out.
+            WELCOME => {
+                let step = VIEW.with_borrow(|view| view.step).min(TOUR.len() - 1);
+                let ways = if step == 0 { vec![Field::Step(1), Field::Step(TOUR.len())] } else { vec![Field::Heading("the tour"), Field::Step(step + 1), Field::Step(step - 1)] };
+                named(TOUR[step].2).into_iter().chain(ways.into_iter().map(|field| self.row(field))).collect()
+            }
+            // What the search box found, of every page: the pages by their names, then under the name of
+            // each page what matches there in its name, in what it shows or in what the foot says of
+            // it. What needs nothing of its page is changed here; the rest are ways there.
+            SEARCH => {
+                let query = self.text(self.edits[0]).to_lowercase();
+                let found = |text: &str| query.split_whitespace().all(|word| text.to_lowercase().contains(word));
+                let way = |field: Field, label: String, shown: Option<String>, help: &'static str| Row { field, label, value: Value::Link(shown.unwrap_or("go there".into())), help, nested: false, enabled: true, armed: false };
+                let mut rows = Vec::new();
+                if query.trim().is_empty() {
+                    return rows;
+                }
+                let pages: Vec<usize> = (0..PAGES.len()).chain([ABOUT, WELCOME]).collect();
+                let doors: Vec<Row> = pages.iter().filter(|&&page| found(page_name(page))).map(|&page| way(Field::Door(page), page_name(page).into(), None, PAGE_HELP)).collect();
+                rows.extend((!doors.is_empty()).then(|| self.row(Field::Heading("pages"))).into_iter().chain(doors));
+                for &page in pages.iter().filter(|&&page| page != WELCOME) {
+                    let mut under = Vec::new();
+                    for row in self.rows(page).into_iter().filter(|row| !matches!(row.field, Field::Heading(_))) {
+                        let shown = match &row.value {
+                            Value::Link(text) | Value::Keys { text, .. } | Value::Rule { does: text, .. } => Some(text.clone()),
+                            _ => None,
+                        };
+                        // (Every keybinding says the same at the foot.)
+                        let help = if matches!(row.field, Field::Binding(_)) { "" } else { row.help };
+                        if found(&format!("{} {} {help}", row.label, shown.as_deref().unwrap_or_default())) {
+                            under.push(if portable(row.field) { Row { nested: false, ..row } } else { way(row.field, row.label, shown, row.help) });
+                        }
+                    }
+                    rows.extend((!under.is_empty()).then(|| self.row(Field::Heading(page_name(page)))).into_iter().chain(under));
+                }
+                rows
+            }
             ABOUT => {
                 let (mut rows, mut section) = (Vec::new(), "");
                 for (at, (heading, label, value, _, help)) in facts().into_iter().enumerate() {
@@ -1102,18 +1201,7 @@ impl ConfigWindow {
                     let bindings = Action::all().iter().enumerate().filter(|(_, info)| info.action.section() == index);
                     rows.extend(bindings.map(|(i, _)| self.row(Field::Binding(i))));
                 }
-                let filter = self.text(self.edits[0]).trim().to_lowercase();
-                let found = |row: &Row| row.label.contains(&filter) || matches!(&row.value, Value::Keys { text, .. } if text.contains(&filter));
-                // From the end, so that a heading stays only while something under it does.
-                let mut kept: Vec<Row> = Vec::new();
-                for row in rows.into_iter().rev() {
-                    let heading = |row: &Row| matches!(row.field, Field::Heading(_));
-                    if if heading(&row) { kept.last().is_some_and(|below| !heading(below)) } else { found(&row) } {
-                        kept.push(row);
-                    }
-                }
-                kept.reverse();
-                kept
+                rows
             }
             _ => Vec::new(),
         }
@@ -1186,13 +1274,15 @@ impl ConfigWindow {
         let first_steps = crate::app::startup_rows(&self.draft).split_off(1).into_iter().map(|(keys, does)| (keys.to_lowercase(), does)).collect();
         VIEW.with_borrow_mut(|view| {
             (view.editor_title, view.editor_path, view.reset_armed, view.rule_note, view.first_steps) = (title, path, self.armed == Some(Armed::Everything), note, first_steps);
+            let step = TOUR[view.step.min(TOUR.len() - 1)];
+            view.tour = [step.0.into(), format!("step {} of {}", view.step, TOUR.len() - 1), step.1.into()];
             view.rows = rows;
             view.cursor = view.cursor.filter(|&c| c < view.rows.len());
             view.scroll = view.scroll.min(view.rows.len().saturating_sub(view.visible()));
             view.clock.tick(); // the page marker or the highlight may have somewhere to go
         });
         self.place_edits();
-        for (edit, shown) in self.edits.iter().zip([page == KEYS, open.is_some(), open.is_some(), editor]) {
+        for (edit, shown) in self.edits.iter().zip([true, open.is_some(), open.is_some(), editor]) {
             unsafe { ShowWindow(*edit, if shown { SW_SHOW } else { SW_HIDE }) };
         }
         unsafe { InvalidateRect(self.hwnd, null(), 0) };
@@ -1321,6 +1411,8 @@ impl ConfigWindow {
         match VIEW.with_borrow(|view| view.page) {
             HOME => HOME_HELP,
             ABOUT => ABOUT_HELP,
+            SEARCH => SEARCH_HELP,
+            WELCOME => TOUR_HELP,
             RULES => RULES_HELP,
             GRID => GRID_HELP,
             SHARING => SHARING_HELP,
@@ -1938,6 +2030,15 @@ impl ConfigWindow {
                     *COLORS[color].2(&mut self.draft) = picked;
                 }
             }
+            // Through the presets; keys that were none of them wait after the last, to come back to.
+            Field::Preset => {
+                let now = self.preset();
+                if now.is_none() {
+                    self.own_keys = Some(self.draft.keybindings.clone());
+                }
+                let next = turn(now.unwrap_or(PRESETS.len()), PRESETS.len() + self.own_keys.is_some() as usize);
+                self.draft.keybindings = PRESETS.get(next).map_or_else(|| self.own_keys.clone().unwrap_or_default(), |preset| preset.keybindings());
+            }
             Field::Binding(_) | Field::Activation | Field::DragKeys if step == 0 => {
                 keys::capture_keys(true);
                 VIEW.with_borrow_mut(|view| view.capturing = Some(field));
@@ -2007,6 +2108,42 @@ impl ConfigWindow {
         // Something to say about what was done, in place of "saved".
         let mut note: Option<String> = None;
         match (event, field) {
+            // What the search found that is changed on its own page: a click on it, or a key for it, goes there.
+            (EV_PRIMARY | EV_BACK | EV_ON | EV_CLEAR | EV_DIRECT, Some(field)) if page == SEARCH && !portable(field) => return self.go_to(field),
+            // The search box changed, or the keyboard came to it: what it finds is shown while it holds
+            // something, and the page that was open comes back once it holds nothing.
+            (EV_SEARCH, _) => {
+                let typed = !self.text(self.edits[0]).trim().is_empty();
+                if typed != (page == SEARCH) {
+                    if typed {
+                        self.back = page;
+                    }
+                    return self.on_event(EV_NAV, if typed { SEARCH } else { self.back } as u32);
+                }
+                // What is found is another list now.
+                if page == SEARCH {
+                    VIEW.with_borrow_mut(|view| (view.cursor, view.scroll, view.scroll_y) = (None, 0, 0.0));
+                }
+            }
+            // Esc on what was found: the box is emptied, and the page that was open comes back.
+            (EV_EDIT, _) if page == SEARCH => {
+                unsafe {
+                    SetWindowTextW(self.edits[0], wide("").as_ptr());
+                    SetFocus(self.hwnd);
+                }
+                return self.on_event(EV_NAV, self.back as u32);
+            }
+            // The tour goes to another step, which comes in from the side it is on, as a page does; or
+            // it ends, at home.
+            (EV_PRIMARY, Some(Field::Step(to))) => {
+                if to >= TOUR.len() {
+                    return self.on_event(EV_NAV, HOME as u32);
+                }
+                VIEW.with_borrow_mut(|view| {
+                    (view.shift, view.fade, view.apart) = (if to > view.step { PAGE_SLIDE } else { -PAGE_SLIDE }, 0.0, if to == 0 { 100.0 } else { 0.0 });
+                    (view.step, view.cursor, view.scroll, view.scroll_y) = (to, None, 0, 0.0);
+                });
+            }
             // What cannot be undone is done at the second click.
             (EV_PRIMARY, Some(field @ (Field::Reset(_) | Field::Import(_)))) if armed != Some(Armed::Row(field)) => {
                 self.armed = Some(Armed::Row(field));
@@ -2137,7 +2274,7 @@ impl ConfigWindow {
                 // Leaving the editor is going back from it: what cannot be read keeps the page.
                 let stays = editing.then(|| self.apply_text(subject).err()).flatten();
                 note = stays.as_ref().map(|problem| format!("{} Put it right or discard it first.", sentence(problem)));
-                let page = if stays.is_some() { page } else { (argument as usize).min(ABOUT) };
+                let page = if stays.is_some() { page } else { (argument as usize).min(WELCOME) };
                 if page == SHARING {
                     self.look_at_clipboard();
                 }
@@ -2150,9 +2287,9 @@ impl ConfigWindow {
                     if page != view.page {
                         // The page comes in from the side of the list it was chosen on; home with its logo put together.
                         (view.shift, view.fade) = (if nav_y(page) > nav_y(view.page) { PAGE_SLIDE } else { -PAGE_SLIDE }, 0.0);
-                        view.apart = if page == HOME { 100.0 } else { 0.0 };
-                        // (Another page starts at its top: nothing scrolls there.)
-                        (view.cursor, view.scroll, view.scroll_y, view.editing) = (None, 0, 0.0, false);
+                        view.apart = if page == HOME || page == WELCOME { 100.0 } else { 0.0 };
+                        // (Another page starts at its top: nothing scrolls there. The tour starts at its welcome.)
+                        (view.cursor, view.scroll, view.scroll_y, view.editing, view.step) = (None, 0, 0.0, false, 0);
                     }
                     view.page = page;
                     // Out of a rule that is open, to the list or another page.
@@ -2234,6 +2371,25 @@ impl ConfigWindow {
         }
         self.refresh();
         settings.map_or(ConfigOutcome::Nothing, |settings| ConfigOutcome::Saved { settings: Box::new(settings), close: false })
+    }
+
+    /// Opens the page a setting is on (a door, the page it opens), with the cursor on the setting and
+    /// the setting in view.
+    fn go_to(&mut self, field: Field) -> ConfigOutcome {
+        let page = match field {
+            Field::Door(page) => Some(page),
+            _ => (0..PAGES.len()).chain([ABOUT]).find(|&page| self.rows(page).iter().any(|row| row.field == field)),
+        };
+        let Some(page) = page else { return ConfigOutcome::Nothing };
+        let outcome = self.on_event(EV_NAV, page as u32);
+        VIEW.with_borrow_mut(|view| {
+            view.cursor = view.rows.iter().position(|row| row.field == field);
+            let last = view.rows.len().saturating_sub(view.visible());
+            view.scroll = view.cursor.map_or(0, |row| row.saturating_sub(view.visible() / 2)).min(last);
+            view.clock.tick();
+        });
+        unsafe { InvalidateRect(self.hwnd, null(), 0) };
+        outcome
     }
 
     /// The key combination asked for with the main action of a keybinding or of the activation hotkey arrived.
@@ -2420,7 +2576,7 @@ mod tests {
         let longest = Action::all().iter().map(|info| info.label.as_str()).max_by_key(|label| label.len()).unwrap_or_default();
         let keys = [format!("The keys didn't change: {}.", direct_needs()), format!("It can't be direct: {}.", direct_needs()), drag_needs(), format!("Saved. {longest} had these keys, and has none now."), format!("The hotkey didn't change: {longest} has those keys.")];
         let about = facts().into_iter().map(|fact| fact.4);
-        let home = [HOME_HELP, ABOUT_HELP, IS_HOTKEY, DRAG_SHIFT, HOTKEY_DRAGS, NO_KEYS_YET, crate::render::settings::CREDIT_HELP];
+        let home = [HOME_HELP, ABOUT_HELP, SEARCH_HELP, TOUR_HELP, IS_HOTKEY, DRAG_SHIFT, HOTKEY_DRAGS, NO_KEYS_YET, crate::render::settings::CREDIT_HELP].into_iter().chain(PRESETS.iter().map(|preset| preset.help));
         let texts = HELP.iter().map(|help| help.1).chain(POLICY_HELP).chain([KEYS_HELP, OWN_LAYOUT_HELP, IDLE, GRID_HELP, SHARING_HELP]).chain(tools).chain(notes).chain(MOST).chain(rules).chain(home).chain(about).chain(keys.iter().chain(&grids).map(String::as_str));
         assert_eq!(None, texts.clone().filter(|text| text.chars().count() > 96).max_by_key(|text| text.len()));
         // Two lines as they are drawn, in the system's text and monospaced fonts at the usual scales.
@@ -2932,12 +3088,16 @@ mod tests {
         let mut config = ConfigWindow::hidden(&Settings { window_rules: rules, grid: 1, ..Settings::default() }, 1.0);
         config.set_displays(displays(&[WIDE, UPRIGHT]));
         let named = |events: &[UiEvent]| events.iter().map(|UiEvent::Config(event, _)| *event).collect::<Vec<_>>();
-        let states: [(usize, &str); 14] = [(HOME, ""), (0, ""), (LAYOUTS_PAGE, ""), (LAYOUTS_PAGE, "editor"), (GRID, ""), (THEME, ""), (KEYS, ""), (RULES, ""), (RULES, "open"), (EXPERIMENTS, ""), (SHARING, ""), (ABOUT, ""), (ABOUT, "editor"), (THEME, "editor")];
+        let states: [(usize, &str); 16] = [(SEARCH, "found"), (WELCOME, ""), (HOME, ""), (0, ""), (LAYOUTS_PAGE, ""), (LAYOUTS_PAGE, "editor"), (GRID, ""), (THEME, ""), (KEYS, ""), (RULES, ""), (RULES, "open"), (EXPERIMENTS, ""), (SHARING, ""), (ABOUT, ""), (ABOUT, "editor"), (THEME, "editor")];
         for (page, state) in states {
             config.on_event(EV_NAV, HOME as u32);
             config.on_event(EV_NAV, page as u32);
             match state {
                 "open" => config.on_event(EV_PRIMARY, FIRST_RULE as u32),
+                "found" => {
+                    unsafe { SetWindowTextW(config.edits[0], wide("gap").as_ptr()) };
+                    config.on_event(EV_SEARCH, 0)
+                }
                 "editor" => {
                     let row = VIEW.with_borrow(|view| view.rows.iter().position(|row| matches!(row.field, Field::Edit(_)) || row.label == "license")).unwrap();
                     config.on_event(EV_PRIMARY, row as u32)
@@ -2997,6 +3157,115 @@ mod tests {
         }
     }
 
+    /// The search box finds settings on every page: by their names, their sections, their keys and what
+    /// the foot says of them, the words in any order. What needs nothing of its page is changed where
+    /// it is found; the rest are ways to their pages, as a page found by its name is. The keyboard back
+    /// in the box shows what it found again; Esc empties it and goes back to where the search began.
+    #[test]
+    fn the_search_finds_settings_on_every_page() {
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        config.set_displays(displays(&[WIDE]));
+        config.on_event(EV_NAV, LAYOUTS_PAGE as u32);
+        let search = |config: &mut ConfigWindow, text: &str| {
+            unsafe { SetWindowTextW(config.edits[0], wide(text).as_ptr()) };
+            config.on_event(EV_SEARCH, 0)
+        };
+        let page = || VIEW.with_borrow(|view| view.page);
+        let labels = || VIEW.with_borrow(|view| view.rows.iter().map(|row| row.label.to_lowercase()).collect::<Vec<_>>());
+        // The four of them, under the name of their page; a key is cleared where it is found.
+        search(&mut config, "swap with");
+        assert_eq!((SEARCH, 5, "keys"), (page(), config.row_count(), labels()[0].as_str()));
+        let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_CLEAR, 1) else { panic!("not applied") };
+        assert_eq!(1, settings.keybindings.iter().filter(|(_, b)| b.is_none()).count());
+        search(&mut config, "Windows  space");
+        assert_eq!(vec!["layout", "gap between windows (px)"], labels());
+        let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_ON, 1) else { panic!("not applied") };
+        assert_eq!((5, SEARCH), (settings.window_padding, page()));
+        search(&mut config, "rules");
+        assert_eq!(["pages", "rules"], labels()[..2]);
+        search(&mut config, "taskmgr");
+        assert_eq!(vec!["rules", "taskmgr"], labels());
+        config.on_event(EV_PRIMARY, 1);
+        assert!(page() == RULES && VIEW.with_borrow(cursor_field) == Some(Field::Rule(0)));
+        config.on_event(EV_SEARCH, 0);
+        assert_eq!(SEARCH, page());
+        keyed(&config, 0);
+        let [UiEvent::Config(EV_EDIT, 0)] = keyed(&config, VK_ESCAPE)[..] else { panic!("esc goes back") };
+        config.on_event(EV_EDIT, 0);
+        assert_eq!((RULES, String::new()), (page(), config.text(config.edits[0])));
+        // What is found nowhere says so, on no rows; an empty box is no search.
+        search(&mut config, "zzzz");
+        assert_eq!((SEARCH, 0), (page(), config.row_count()));
+        search(&mut config, " ");
+        assert_eq!(RULES, page());
+        // A setting far down its page is in view where the search goes to it.
+        search(&mut config, "version");
+        let about = VIEW.with_borrow(|view| view.rows.iter().position(|row| matches!(row.field, Field::About(_)))).unwrap();
+        config.on_event(EV_PRIMARY, about as u32);
+        assert!(page() == ABOUT && VIEW.with_borrow(|view| view.cursor.is_some_and(|cursor| (view.scroll..view.scroll + view.visible()).contains(&cursor))));
+    }
+
+    /// The preset row goes through the presets, each setting every key at once, and says whose keys
+    /// they are; keys that were none of them come round again after the last.
+    #[test]
+    fn a_preset_sets_every_key() {
+        let mut own = Settings::default();
+        own.keybindings[0].1 = None;
+        let mut config = ConfigWindow::hidden(&own, 1.0);
+        config.on_event(EV_NAV, KEYS as u32);
+        let row = config.row_of("keys as in");
+        let mut seen = vec![config.value_of("keys as in")];
+        for _ in 0..=PRESETS.len() {
+            config.on_event(EV_ON, row);
+            seen.push(config.value_of("keys as in"));
+        }
+        assert_eq!(vec!["your own", "tiler", "i3", "komorebi", "glazewm", "your own"], seen);
+        assert_eq!(own.keybindings, config.draft.keybindings);
+        config.on_event(EV_BACK, row);
+        assert_eq!(("glazewm".to_string(), "alt + h".to_string(), PRESETS[3].help), (config.value_of("keys as in"), keys_of("move focus left"), VIEW.with_borrow(|view| view.rows[row as usize].help)));
+        config.on_event(EV_PRIMARY, row);
+        assert_eq!("your own", config.value_of("keys as in"));
+    }
+
+    /// The tour goes from its welcome through every step to home, and a step back; skipped, it ends at
+    /// home at once. A step's settings are changed in it, its rows fit under what it says, and what it
+    /// says fits its place in the system's fonts at the usual scales. The window opens again on home.
+    #[test]
+    fn the_tour_goes_step_by_step() {
+        let mut config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        let state = || VIEW.with_borrow(|view| (view.page, view.step));
+        let step_to = |to: usize| VIEW.with_borrow(|view| view.rows.iter().position(|row| row.field == Field::Step(to))).expect("a way there") as u32;
+        config.on_event(EV_NAV, WELCOME as u32);
+        config.on_event(EV_PRIMARY, step_to(TOUR.len()));
+        assert_eq!(HOME, state().0);
+        let door = config.row_of("take the tour");
+        config.on_event(EV_PRIMARY, door);
+        for (step, (_, said, _)) in TOUR.iter().enumerate() {
+            assert_eq!((WELCOME, step), state());
+            assert!(VIEW.with_borrow(|view| view.rows.len() <= view.visible()), "step {step}");
+            for (mono, scale) in [false, true].into_iter().flat_map(|mono| [1.0, 1.25, 1.5].map(|scale| (mono, scale))) {
+                let font = crate::render::Font { family: window::font_family(mono).into(), size: (13.0f64 * scale).round() as f32, bold: false };
+                let (at, (top, bottom)) = (|x: i32| (x as f64 * scale).round() as i32, VIEW.with_borrow(|view| view.tour_text()));
+                let (lines, apart) = crate::render::wrapped(&font, said, at(RIGHT) - at(LEFT));
+                assert!(lines as i32 * apart <= at(bottom) - at(top), "step {step} in {} x{scale}: {lines} lines", font.family);
+            }
+            config.on_event(EV_PRIMARY, step_to(step + 1));
+        }
+        assert_eq!(HOME, state().0);
+        config.on_event(EV_PRIMARY, door);
+        config.on_event(EV_PRIMARY, step_to(1));
+        let preset = config.row_of("keys as in");
+        let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_ON, preset) else { panic!("not applied") };
+        assert_eq!((PRESETS[1].keybindings(), (WELCOME, 1)), (settings.keybindings, state()));
+        config.on_event(EV_PRIMARY, step_to(2));
+        config.on_event(EV_PRIMARY, step_to(1));
+        assert_eq!((WELCOME, 1), state());
+        let _ = config.picture();
+        drop(config);
+        let _config = ConfigWindow::hidden(&Settings::default(), 1.0);
+        assert_eq!(HOME, state().0);
+    }
+
     /// The README says the keys as they come.
     #[test]
     fn the_readme_says_the_keys_as_they_come() {
@@ -3038,7 +3307,7 @@ mod tests {
         assert_eq!(listed, BUILT_WITH.map(|(name, _)| name.to_string()));
     }
 
-    /// Home and about: the logo opens home, the credit about; Tab goes from home through the pages to
+    /// Home and about: home is first in the list, the credit opens about; Tab goes from home through the pages to
     /// about and round again; a way into the settings opens its page; the license is read, not changed;
     /// and the window opens again on the page it was closed on.
     #[test]

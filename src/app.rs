@@ -194,7 +194,10 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
+        // The first start, which makes the file, opens the tour in place of the reminder of the hotkey.
+        let first = !settings::path().exists();
         let loaded = load_settings();
+        let first = first && settings::path().exists();
         let mut app = App {
             world: World::new(),
             services: Vec::new(),
@@ -223,8 +226,12 @@ impl App {
         app.stay_alert();
         if app.settings.notify_virtual_desktop_service_incompatibility && !app.world.vd.can_switch() {
             app.toast(headline(TilingError::CannotSwitchDesktops.text()), 2 * TOAST_MS);
-        } else if app.settings.show_startup_window {
+        } else if app.settings.show_startup_window && !first {
             app.toast(startup_rows(&app.settings), 2 * TOAST_MS);
+        }
+        if first {
+            app.open_settings();
+            app.config.iter_mut().for_each(ConfigWindow::show_tour);
         }
         if let Err(line) = loaded {
             app.fail(&format!("settings.json has an error near line {line}, so tiler is using the defaults until it's fixed"));

@@ -20,27 +20,48 @@ pub const KEYS: usize = 4;
 pub const RULES: usize = 5;
 pub const EXPERIMENTS: usize = 6;
 pub const SHARING: usize = 7;
-/// Not in the list: the page the logo opens, and the one under the key legend.
+/// Not among them: home, first in the list; about, under the key legend; what the search box finds;
+/// and the tour a first start opens.
 pub const HOME: usize = PAGES.len();
 pub const ABOUT: usize = HOME + 1;
+pub const SEARCH: usize = ABOUT + 1;
+pub const WELCOME: usize = SEARCH + 1;
+
+/// What a page is called, in the list and where the search names it.
+pub fn page_name(page: usize) -> &'static str {
+    PAGES.get(page).copied().unwrap_or(match page {
+        HOME => "home",
+        ABOUT => "about",
+        SEARCH => "search",
+        _ => "tour",
+    })
+}
 
 // The layout, in unscaled pixels.
-pub const WIDTH: i32 = 760;
+pub const WIDTH: i32 = 780;
 pub const HEIGHT: i32 = 576;
-const NAV: i32 = 168;
+const NAV: i32 = 176;
 pub const LEFT: i32 = NAV + 28;
 pub const RIGHT: i32 = WIDTH - 28;
 /// Both columns start on this line: the name on the left, the first row on the right.
 const TOP: i32 = 18;
-/// Where the pages are listed from, and where about is, at the foot of the list's side.
-pub const NAV_TOP: i32 = TOP + ROW + 12;
+/// The search box is first on the left (where its text is, and how wide: in line with the names under
+/// it); under it the pages are listed, home first, and about is at the foot of the list's side.
+pub const SEARCH_TOP: i32 = TOP;
+pub const SEARCH_BOX: (i32, i32) = (27, NAV - 45);
+pub const NAV_TOP: i32 = SEARCH_TOP + ROW + 8;
 const ABOUT_TOP: i32 = HEIGHT - ROW - 14;
-/// The logo at the top of the list, and on the home page; how far its tiles come from as that opens
-/// (in hundredths of the logo, for each tile), and the doors into the settings under what it says.
-const LOGO: i32 = 20;
+/// The logo on the home page; how far its tiles come from as that opens (in hundredths of the logo,
+/// for each tile), and the doors into the settings under what it says.
 const HERO: i32 = 84;
 const SCATTER: [(f64, f64); 3] = [(0.0, 0.34), (0.16, -0.12), (-0.16, -0.06)];
 const HOME_ROWS: i32 = 286;
+/// The tour: where the rows of a step start, under what it is called and what it says.
+const TOUR_ROWS: i32 = TOP + ROW + 96;
+/// How opaque text is that only explains (0 to 255): seen through, it is not taken for something to click.
+const TOLD: u32 = 176;
+/// What the search says where it finds nothing.
+const NOTHING_FOUND: &str = "Nothing found. Try a word from a setting's name, from what it does, or the name of a key.";
 /// The second line of what a first step does, where one line is not enough.
 const WRAPPED: i32 = 18;
 /// What the home page says tiler does, who made it, and what a click on that opens.
@@ -76,10 +97,10 @@ const NOT_TILED_HERE: &str = "This display isn't tiled: turn on tile on every di
 pub const NO_GRID_HERE: &str = "There's no grid on this display: the layout places its windows.";
 /// The foot of the window: what the row under the cursor does, or what was just done, in two lines
 /// up to here; after it, the button that resets every setting.
-pub const HELP_END: i32 = RIGHT - 170;
+pub const HELP_END: i32 = RIGHT - 182;
 /// Where the edit controls sit (search, the editor), from the top; the frames around them are painted
 /// to suit. Those of rows (see `Value::Typed`) go from here to here, five pixels down in their row.
-pub const EDIT_TOPS: [i32; 2] = [TOP + 5, EDITOR_TOP + 8];
+pub const EDIT_TOPS: [i32; 2] = [SEARCH_TOP + 5, EDITOR_TOP + 8];
 pub const BOX_LEFT: i32 = LEFT + 150;
 pub const BOX_RIGHT: i32 = VALUE_END;
 
@@ -140,8 +161,12 @@ pub enum Field {
     RuleOn,
     Place,
     RemoveRule,
-    /// The keys page: the keys that, held down, let a window be dragged from anywhere in it.
+    /// The keys page: the keys that, held down, let a window be dragged from anywhere in it; and every
+    /// command's keys at once, as another window manager has them (see `settings::PRESETS`).
     DragKeys,
+    Preset,
+    /// The tour: on to that step of it (one past the last ends it, at home).
+    Step(usize),
     /// The home page: a way into that page of the settings.
     Door(usize),
     /// The about page: one of the things it lists (counted from 0), which a click may open.
@@ -329,6 +354,9 @@ pub struct View {
     /// does, as the start-up pop-up says it.
     pub apart: f64,
     pub first_steps: Vec<(String, String)>,
+    /// The tour: the step it is at, and what that step is called, how far along it is, and what it says.
+    pub step: usize,
+    pub tour: [String; 3],
     pub rule_note: String,
     /// The layout page or the appearance page shows its editor in place of its rows: what it is
     /// editing, and the file that is kept in.
@@ -371,7 +399,7 @@ impl View {
     pub fn rows_top(&self) -> i32 {
         match self.page {
             HOME => HOME_ROWS,
-            KEYS => TOP + ROW + 12,
+            WELCOME => self.tour_text().1 + 8,
             RULES if self.rule.is_some() => EDITOR_TOP,
             _ => TOP,
         }
@@ -409,6 +437,12 @@ impl View {
             Some(row) => (self.rows[..index].iter().map(|row| height(row.field)).sum(), height(row.field)),
             None => (room, 0),
         }
+    }
+
+    /// Where a step of the tour says what it is about, from the top and down to where: the first one
+    /// under the logo, as home has it, the others under their names.
+    pub fn tour_text(&self) -> (i32, i32) {
+        if self.step == 0 { (TOP + 128 + ROW, HOME_ROWS - 8) } else { (TOP + ROW + 6, TOUR_ROWS - 8) }
     }
 
     /// How high the gallery pictures a grid: `THUMB`, or on an upright display as high as makes it `THUMB` wide.
@@ -541,12 +575,14 @@ impl View {
         self.scroll = self.scroll.clamp((next + 1).saturating_sub(self.visible()), first);
     }
 }
-/// Where a page is named on the left: home is the logo, about is at the foot, the others are listed.
+/// Where a page is named on the left: home is first in the list (the tour is part of it), the others
+/// follow, about is at the foot, and what the search found is by its box.
 pub fn nav_y(page: usize) -> i32 {
     match page {
-        HOME => TOP,
+        HOME | WELCOME => NAV_TOP,
         ABOUT => ABOUT_TOP,
-        _ => NAV_TOP + ROW * page as i32,
+        SEARCH => SEARCH_TOP,
+        _ => NAV_TOP + ROW * (page as i32 + 1),
     }
 }
 
@@ -557,6 +593,8 @@ pub fn legend(view: &View) -> Vec<(&'static str, &'static str)> {
     match view.page {
         _ if view.editor() => vec![("esc", "back")],
         HOME | ABOUT => vec![usual[0], ("enter", "open"), usual[3], usual[4]],
+        SEARCH => vec![usual[0], usual[1], usual[2], ("esc", "back")],
+        WELCOME => vec![usual[0], usual[1], usual[2], usual[4]],
         KEYS => vec![usual[0], ("enter", "set keys"), ("\u{2190}\u{2192}", "direct"), ("del", "clear"), usual[3], usual[4]],
         RULES if view.rule.is_some() => vec![usual[0], usual[1], usual[2], (REORDER, "reorder"), ("del", "remove"), ("esc", "back")],
         RULES => vec![usual[0], usual[1], ("enter", "open"), ("space", "on / off"), (REORDER, "reorder"), ("del", "remove"), ("ctrl+z", "undo"), usual[3], usual[4]],
@@ -568,6 +606,8 @@ pub fn legend(view: &View) -> Vec<(&'static str, &'static str)> {
 /// The button at the foot that resets every setting and key, and what it says once clicked, waiting
 /// for a second click.
 const RESET_LABELS: [&str; 2] = ["reset all settings", "click again to reset"];
+/// What a row of keys says while it waits for the new ones.
+const PRESS: &str = "press the new keys\u{2026}";
 
 /// Paints the window as `view` has it, and notes where what can be clicked is.
 pub fn paint(view: &mut View, canvas: &mut Canvas) {
@@ -585,36 +625,32 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
     let (dy, level) = (view.shift.round() as i32, (view.fade as u32).min(255));
     let ink = move |color: u32| level << 24 | color;
     let lit_ink = |r: &Rect, idle: u32, hot: u32| ink(if over(r) { hot } else { idle });
+    // What only explains is seen through (see `TOLD`).
+    let told = move |color: u32| (level * TOLD / 255) << 24 | color;
     let mut hits = Vec::new();
     // What the button under the mouse would do, for the foot of the window.
     let mut pointed: Option<String> = None;
 
     canvas.rounded(rect(0, 0, WIDTH, HEIGHT), 0, 0, 0, OPAQUE | bg());
     canvas.rounded(Rect::new(s(NAV), 0, s(NAV) + line, s(HEIGHT)), 0, 0, 0, OPAQUE | rule());
-    // The logo is the way home: a button, lit under the mouse, that the marker stands by while home is open.
-    let home = rect(22, TOP, 34 + LOGO, TOP + ROW);
-    if over(&home) {
-        canvas.rounded(home, s(5), 0, 0, OPAQUE | hover());
-    }
-    if let Some(logo) = super::overlay::logo(s(LOGO), accent()) {
-        canvas.image(logo.pixmap(), s(28), s(TOP + (ROW - LOGO) / 2), s(LOGO), 255);
-    }
-    hits.push((home, Hit::Nav(HOME)));
+    // The frame of the search box, which is always there: as high as the highlight of a row, its text
+    // in line with the names under it. (The logo is the window's own, and home's.)
+    canvas.rounded(rect(22, SEARCH_TOP + 1, NAV - 12, SEARCH_TOP + ROW - 1), s(5), line, OPAQUE | rule(), OPAQUE | surface());
     // The one accent mark: it travels to the page that is open.
     let marker = view.marker_y.round() as i32;
     canvas.rounded(rect(14, marker + 6, 17, marker + ROW - 6), line, 0, 0, OPAQUE | accent());
-    for i in (0..PAGES.len()).chain([ABOUT]) {
-        let (y, name) = (nav_y(i), PAGES.get(i).copied().unwrap_or("about"));
+    for i in [HOME].into_iter().chain(0..PAGES.len()).chain([ABOUT]) {
+        let (y, name) = (nav_y(i), page_name(i));
         let item = rect(0, y, NAV, y + ROW);
-        canvas.text(&regular, name, rect(28, y, NAV, y + ROW), if i == view.page { OPAQUE | text() } else { lit(&item, muted(), text()) }, Align::Left, Fit::Clip);
+        canvas.text(&regular, name, rect(28, y, NAV, y + ROW), if i == view.page || i == HOME && view.page == WELCOME { OPAQUE | text() } else { lit(&item, muted(), text()) }, Align::Left, Fit::Clip);
         hits.push((item, Hit::Nav(i)));
     }
     // What the keyboard does here, above about.
     let legend = legend(view);
     for (i, (key, does)) in legend.iter().enumerate() {
         let y = ABOUT_TOP - 6 - 22 * (legend.len() - i) as i32;
-        canvas.text(&regular, key, rect(28, y, 92, y + 22), OPAQUE | muted(), Align::Left, Fit::Clip);
-        canvas.text(&regular, does, rect(92, y, NAV, y + 22), OPAQUE | muted(), Align::Left, Fit::Clip);
+        canvas.text(&regular, key, rect(28, y, 92, y + 22), TOLD << 24 | muted(), Align::Left, Fit::Clip);
+        canvas.text(&regular, does, rect(92, y, NAV, y + 22), TOLD << 24 | muted(), Align::Left, Fit::Clip);
     }
 
     // The highlight is one thing that moves from row to row, not a state of each row.
@@ -628,6 +664,27 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
         let (start, middle) = (s(LEFT + 10) + measure(title), s(y + ROW / 2));
         canvas.rounded(Rect::new(start, middle, s(RIGHT), middle + line), 0, 0, 0, ink(rule()));
     };
+    // Keys as caps, as they are on a keyboard, and what the mouse does as it is said: how wide all of
+    // it is, and the same drawn from `x` in the row at `y`.
+    let key_names: Vec<String> = (0..=255).map(|key| keys::key_label(key).to_lowercase()).collect();
+    let is_key = |part: &str| key_names.iter().any(|name| name == part);
+    let width = |part: &str| measure(part) + if is_key(part) { s(16) } else { 0 };
+    let (plus, cap_gap) = (measure("+"), s(6));
+    let caps_width = |keys: &str| keys.split(" + ").map(|part| width(part) + plus + 2 * cap_gap).sum::<i32>() - plus - 2 * cap_gap;
+    let caps = |canvas: &mut Canvas, keys: &str, mut x: i32, y: i32, fill: u32| {
+        for (n, part) in keys.split(" + ").enumerate() {
+            if n > 0 {
+                canvas.text(&regular, "+", Rect::new(x + cap_gap, s(y), x + cap_gap + plus, s(y + ROW)), ink(muted()), Align::Left, Fit::Clip);
+                x += plus + 2 * cap_gap;
+            }
+            let cap = Rect::new(x, s(y + 4), x + width(part), s(y + ROW - 4));
+            if is_key(part) {
+                canvas.rounded(cap, s(4), line, ink(rule()), fill);
+            }
+            canvas.text(&regular, part, cap, ink(text()), Align::Center, Fit::Clip);
+            x = cap.right;
+        }
+    };
     let (top, visible) = (view.rows_top() + dy, view.visible());
     let (bottom, scrolled) = (top + if view.page == GRID { FOOT - 6 - TOP } else { ROW * visible as i32 }, view.scroll_y.round() as i32);
     for (index, row) in view.rows.iter().enumerate() {
@@ -637,7 +694,8 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
             continue;
         }
         if let Field::Heading(title) = row.field {
-            heading(canvas, title, y);
+            // Nearer the rows it names than the ones before it.
+            heading(canvas, title, y + if index > 0 { 4 } else { 0 });
             continue;
         }
         // The grid page's displays, grids and picture are drawn as what they are, below.
@@ -665,7 +723,10 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
             Value::Choice(shown) | Value::Button(shown) => VALUE_END - 40 - (measure(shown) as f64 / scale) as i32,
             Value::Link(_) => left + (measure(&row.label) as f64 / scale) as i32 + 4,
             Value::Color(_) => VALUE_END - 100,
-            Value::Keys { .. } => LEFT + 300,
+            Value::Keys { text: shown, .. } => {
+                let wide = if view.capturing == Some(row.field) { measure(PRESS) } else { caps_width(shown) };
+                (VALUE_END - 102 - (wide as f64 / scale) as i32).min(LEFT + 300)
+            }
             Value::Rule { .. } => RULE_ON - 12,
             Value::Typed => BOX_LEFT - 16,
         };
@@ -701,14 +762,15 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                 canvas.text(&regular, &format!("#{color:06x}"), value, tone(text()), Align::Right, Fit::Clip);
             }
             Value::Keys { text: shown, direct } => {
-                let (keys, tag, clear) = (rect(LEFT + 300, y, VALUE_END - 90, y + ROW), rect(VALUE_END - 78, y, VALUE_END - 22, y + ROW), rect(VALUE_END - 16, y, VALUE_END + 6, y + ROW));
+                let (keys, tag, clear) = (rect(label_end + 12, y, VALUE_END - 90, y + ROW), rect(VALUE_END - 78, y, VALUE_END - 22, y + ROW), rect(VALUE_END - 16, y, VALUE_END + 6, y + ROW));
                 // Only a keybinding can be direct: the activation hotkey is what the others do without.
                 let binding = matches!(row.field, Field::Binding(_));
                 if view.capturing == Some(row.field) {
-                    canvas.text(&regular, "press the new keys\u{2026}", keys, ink(accent()), Align::Right, Fit::Clip);
+                    canvas.text(&regular, PRESS, keys, ink(accent()), Align::Right, Fit::Clip);
+                } else if shown.is_empty() {
+                    canvas.text(&regular, "none", keys, ink(muted()), Align::Right, Fit::Clip);
                 } else {
-                    let (shown, color) = if shown.is_empty() { ("none", muted()) } else { (shown.as_str(), text()) };
-                    canvas.text(&regular, shown, keys, ink(color), Align::Right, Fit::End);
+                    caps(canvas, shown, keys.right - caps_width(shown), y, ink(if current { bg() } else { surface() }));
                 }
                 if binding && (*direct || current) {
                     canvas.text(&regular, "direct", tag, if *direct { ink(accent()) } else { lit_ink(&tag, muted(), text()) }, Align::Center, Fit::Clip);
@@ -755,48 +817,35 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
 
     // The frames around the edit controls.
     let frame = |canvas: &mut Canvas, r: Rect| canvas.rounded(r, s(6), line, ink(rule()), ink(surface()));
+    // Home, and the tour where it starts: the logo, the name and what tiler does.
+    if view.page == HOME || view.page == WELCOME && view.step == 0 {
+        // The logo, large, its tiles gliding into place as the page opens, as windows do when they are tiled.
+        let (size, apart) = (s(HERO), view.apart / 100.0);
+        for (tile, (x, y)) in logo_tiles(size, accent()).iter().zip(SCATTER) {
+            let at = |from: i32, by: f64| from + (by * apart * size as f64).round() as i32;
+            canvas.image(tile.pixmap(), at(s(LEFT), x), at(s(TOP + 8 + dy), y), size, level);
+        }
+        // Beside it, the name and what tiler does.
+        let (beside, name) = (LEFT + HERO + 24, Font { size: (40.0 * scale).round() as f32, ..bold.clone() });
+        canvas.text(&name, "tiler", rect(beside, TOP + 4 + dy, RIGHT, TOP + 56 + dy), ink(text()), Align::Left, Fit::Clip);
+        canvas.text(&regular, SENTENCE, rect(beside, TOP + 58 + dy, RIGHT, TOP + 100 + dy), told(muted()), Align::Left, Fit::Wrap);
+    }
     match view.page {
         HOME => {
-            // The logo, large, its tiles gliding into place as the page opens, as windows do when they are tiled.
-            let (size, apart) = (s(HERO), view.apart / 100.0);
-            for (tile, (x, y)) in logo_tiles(size, accent()).iter().zip(SCATTER) {
-                let at = |from: i32, by: f64| from + (by * apart * size as f64).round() as i32;
-                canvas.image(tile.pixmap(), at(s(LEFT), x), at(s(TOP + 8 + dy), y), size, level);
-            }
-            // Beside it, the name and what tiler does.
-            let (beside, name) = (LEFT + HERO + 24, Font { size: (40.0 * scale).round() as f32, ..bold.clone() });
-            canvas.text(&name, "tiler", rect(beside, TOP + 4 + dy, RIGHT, TOP + 56 + dy), ink(text()), Align::Left, Fit::Clip);
-            canvas.text(&regular, SENTENCE, rect(beside, TOP + 58 + dy, RIGHT, TOP + 100 + dy), ink(muted()), Align::Left, Fit::Wrap);
             // How a command is given and what dragging does, as the start-up pop-up says it: keys as caps,
             // what is done with the mouse as it is said, and what each does in a column after the widest
             // (on two lines where one is not enough).
             let mut y = TOP + 128;
             heading(canvas, "first steps", y + dy);
-            let is_key = |part: &str| (0..=255).any(|key| keys::key_label(key).eq_ignore_ascii_case(part));
-            let width = |part: &str| measure(part) + if is_key(part) { s(16) } else { 0 };
-            let (plus, cap_gap) = (measure("+"), s(6));
-            let widest = view.first_steps.iter().map(|(keys, _)| keys.split(" + ").map(|part| width(part) + plus + 2 * cap_gap).sum::<i32>() - plus - 2 * cap_gap).max().unwrap_or(0);
+            let widest = view.first_steps.iter().map(|(keys, _)| caps_width(keys)).max().unwrap_or(0);
             let says = (s(LEFT) + widest + s(24)).max(s(LEFT + 140));
             for (keys, does) in &view.first_steps {
                 y += ROW;
-                let mut x = s(LEFT);
-                for (n, part) in keys.split(" + ").enumerate() {
-                    if n > 0 {
-                        canvas.text(&regular, "+", Rect::new(x + cap_gap, s(y + dy), x + cap_gap + plus, s(y + ROW + dy)), ink(muted()), Align::Left, Fit::Clip);
-                        x += plus + 2 * cap_gap;
-                    }
-                    // A key on a cap; what the mouse does as it is.
-                    let cap = Rect::new(x, s(y + 4 + dy), x + width(part), s(y + ROW - 4 + dy));
-                    if is_key(part) {
-                        canvas.rounded(cap, s(4), line, ink(rule()), ink(surface()));
-                    }
-                    canvas.text(&regular, part, cap, ink(text()), Align::Center, Fit::Clip);
-                    x = cap.right;
-                }
+                caps(canvas, keys, s(LEFT), y + dy, ink(surface()));
                 if measure(does) <= s(RIGHT) - says {
-                    canvas.text(&regular, does, Rect::new(says, s(y + dy), s(RIGHT), s(y + ROW + dy)), ink(muted()), Align::Left, Fit::Clip);
+                    canvas.text(&regular, does, Rect::new(says, s(y + dy), s(RIGHT), s(y + ROW + dy)), told(muted()), Align::Left, Fit::Clip);
                 } else {
-                    canvas.text(&regular, does, Rect::new(says, s(y + 5 + dy), s(RIGHT), s(y + ROW + WRAPPED + dy)), ink(muted()), Align::Left, Fit::Wrap);
+                    canvas.text(&regular, does, Rect::new(says, s(y + 5 + dy), s(RIGHT), s(y + ROW + WRAPPED + dy)), told(muted()), Align::Left, Fit::Wrap);
                     y += WRAPPED;
                 }
             }
@@ -1067,7 +1116,7 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                 if view.grid.is_none() {
                     // A display with no grid, and the one way to give it one.
                     let (middle, new) = (picture.center(), &view.buttons[Tool::NewGrid as usize]);
-                    canvas.text(&regular, NO_GRID_HERE, Rect::new(picture.left + s(8), middle.y - s(30), picture.right - s(8), middle.y - s(6)), ink(muted()), Align::Center, Fit::End);
+                    canvas.text(&regular, NO_GRID_HERE, Rect::new(picture.left + s(8), middle.y - s(30), picture.right - s(8), middle.y - s(6)), told(muted()), Align::Center, Fit::End);
                     let width = measure(&new.label) + s(26);
                     let chip = Rect::new(middle.x - width / 2, middle.y + s(2), middle.x - width / 2 + width, middle.y + s(26));
                     canvas.rounded(chip, s(5), line, ink(rule()), ink(if over(&chip) { hover() } else { bg() }));
@@ -1078,10 +1127,11 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                     }
                 } else {
                     // Under it, what its numbers mean, and the one place on the page that evens the cells out.
-                    let (y, even) = (picture.bottom + s(6), &view.buttons[Tool::EvenOut as usize]);
-                    let button = Rect::new(s(RIGHT) - measure(&even.label) - s(8), y, s(RIGHT + 8), y + s(CAPTION - 6));
-                    canvas.text(&regular, if tiled { NUMBERS } else { NOT_TILED_HERE }, Rect::new(s(LEFT), y, button.left - s(8), button.bottom), ink(if tiled { muted() } else { text() }), Align::Left, Fit::End);
-                    canvas.text(&regular, &even.label, Rect { right: s(RIGHT), ..button }, lit_ink(&button, muted(), text()), Align::Right, Fit::Clip);
+                    let (y, even) = (picture.bottom + s(4), &view.buttons[Tool::EvenOut as usize]);
+                    let button = Rect::new(s(RIGHT + 12) - measure(&even.label) - s(26), y, s(RIGHT + 12), y + s(20));
+                    canvas.text(&regular, if tiled { NUMBERS } else { NOT_TILED_HERE }, Rect::new(s(LEFT), y, button.left - s(8), button.bottom), if tiled { told(muted()) } else { ink(text()) }, Align::Left, Fit::End);
+                    canvas.rounded(button, s(5), line, ink(rule()), ink(if over(&button) { hover() } else { surface() }));
+                    canvas.text(&regular, &even.label, button, lit_ink(&button, muted(), text()), Align::Center, Fit::Clip);
                     hits.push((button, Hit::Tool(Tool::EvenOut, None)));
                     if over(&button) {
                         pointed = Some(even.help.clone());
@@ -1090,7 +1140,20 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                 view.picture = picture;
             }
         }
-        KEYS => frame(canvas, rect(LEFT - 12, TOP + dy, LEFT + 268, TOP + ROW + dy)),
+        WELCOME => {
+            // What the step is called (the first under the logo, as a section of home is), how far along
+            // the tour is, and what the step says: what it offers are the rows below.
+            let [title, progress, said] = &view.tour;
+            if view.step == 0 {
+                heading(canvas, title, TOP + 128 + dy);
+            } else {
+                canvas.text(&bold, title, rect(LEFT, TOP + dy, RIGHT - 110, TOP + ROW + dy), ink(text()), Align::Left, Fit::End);
+                canvas.text(&regular, progress, rect(RIGHT - 110, TOP + dy, RIGHT, TOP + ROW + dy), told(muted()), Align::Right, Fit::Clip);
+            }
+            let (top, bottom) = view.tour_text();
+            canvas.text(&regular, said, rect(LEFT, top + dy, RIGHT, bottom + dy), told(muted()), Align::Left, Fit::Wrap);
+        }
+        SEARCH if view.rows.is_empty() => canvas.text(&regular, NOTHING_FOUND, rect(LEFT, TOP + 5 + dy, RIGHT, TOP + 3 * ROW + dy), told(muted()), Align::Left, Fit::Wrap),
         RULES => {
             // Under the rows: what the rule that is open matches now, or what rules are for while there are none.
             let below = view.rows_top() + ROW * view.rows.len() as i32 + 8 + dy;
@@ -1102,9 +1165,9 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                 canvas.text(&regular, "back", chip, ink(text()), Align::Center, Fit::Clip);
                 hits.push((chip, Hit::Edit(0)));
                 canvas.text(&bold, &view.editor_title, rect(LEFT, TOP + dy, RIGHT - width, TOP + ROW + dy), ink(text()), Align::Left, Fit::End);
-                canvas.text(&regular, &view.rule_note, rect(LEFT, below, RIGHT, FOOT - 6 + dy), ink(muted()), Align::Left, Fit::Wrap);
+                canvas.text(&regular, &view.rule_note, rect(LEFT, below, RIGHT, FOOT - 6 + dy), told(muted()), Align::Left, Fit::Wrap);
             } else if !view.rows.iter().any(|row| matches!(row.field, Field::Rule(_))) {
-                canvas.text(&regular, NO_RULES, rect(LEFT, below, RIGHT, FOOT - 6 + dy), ink(muted()), Align::Left, Fit::Wrap);
+                canvas.text(&regular, NO_RULES, rect(LEFT, below, RIGHT, FOOT - 6 + dy), told(muted()), Align::Left, Fit::Wrap);
             }
         }
         _ => {}
@@ -1113,10 +1176,11 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
     canvas.rounded(Rect::new(s(LEFT - 12), s(FOOT), s(RIGHT + 12), s(FOOT) + line), 0, 0, 0, OPAQUE | rule());
     let help = view.cursor.and_then(|c| view.rows.get(c)).map(|row| row.help).filter(|help| !help.is_empty() && !view.notice && !view.editor());
     let help = pointed.as_deref().filter(|_| !view.notice).or(help);
-    canvas.text(&regular, help.unwrap_or(&view.status), rect(LEFT, FOOT + 10, HELP_END, HEIGHT - 6), OPAQUE | muted(), Align::Left, Fit::Wrap);
-    let reset = rect(HELP_END + 10, FOOT + 6, RIGHT + 12, FOOT + 28);
-    let (label, color) = if view.reset_armed { (RESET_LABELS[1], OPAQUE | accent()) } else { (RESET_LABELS[0], lit(&reset, muted(), text())) };
-    canvas.text(&regular, label, Rect { right: s(RIGHT), ..reset }, color, Align::Right, Fit::Clip);
+    canvas.text(&regular, help.unwrap_or(&view.status), rect(LEFT, FOOT + 10, HELP_END, HEIGHT - 6), TOLD << 24 | muted(), Align::Left, Fit::Wrap);
+    let label = RESET_LABELS[view.reset_armed as usize];
+    let reset = Rect { left: s(RIGHT + 12) - measure(label) - s(26), ..rect(0, FOOT + 8, RIGHT + 12, FOOT + 28) };
+    canvas.rounded(reset, s(5), line, OPAQUE | if view.reset_armed { accent() } else { rule() }, OPAQUE | if over(&reset) { hover() } else { surface() });
+    canvas.text(&regular, label, reset, if view.reset_armed { OPAQUE | accent() } else { lit(&reset, muted(), text()) }, Align::Center, Fit::Clip);
     hits.push((reset, Hit::Reset));
     view.hits = hits;
 }
@@ -1149,7 +1213,8 @@ mod tests {
     fn the_reset_fits_its_place() {
         for (mono, scale) in [false, true].into_iter().flat_map(|mono| [1.0, 1.25, 1.5].map(|scale| (mono, scale))) {
             let font = Font { family: crate::platform::window::font_family(mono).into(), size: (13.0f64 * scale).round() as f32, bold: false };
-            let room = ((RIGHT as f64 * scale).round() - ((HELP_END + 10) as f64 * scale).round()) as i32;
+            // (On a button, a little after what the foot says.)
+            let room = (((RIGHT + 12 - 26) as f64 * scale).round() - ((HELP_END + 8) as f64 * scale).round()) as i32;
             assert!(RESET_LABELS.iter().all(|label| measure(&font, label) <= room), "{} x{scale}", font.family);
         }
     }
