@@ -244,6 +244,98 @@ pub fn default_keybindings() -> Vec<(Action, Option<Keybinding>)> {
     Action::all().iter().map(default).collect()
 }
 
+/// Keys as another window manager has them: its name, what the settings window says of it, and the
+/// commands it gives keys that work without the hotkey, each by its name and its keys as settings.json
+/// writes them. `*` in a name is each of the four directions, and `<arrow>` or `<hjkl>` in its keys the
+/// key that goes that way; `#` is each of 1 to 9. Every other command keeps the keys it comes with,
+/// after the hotkey. All of them are on Alt: the super key's own shortcuts stay the system's.
+pub struct Preset {
+    pub name: &'static str,
+    pub help: &'static str,
+    keys: &'static [(&'static str, &'static str)],
+}
+
+pub const PRESETS: [Preset; 4] = [
+    Preset { name: "tiler", help: "Every command comes after the hotkey, much as in FancyWM. No key is taken from your apps.", keys: &[] },
+    Preset {
+        name: "i3",
+        help: "As in i3 and Sway, on Alt: Alt+arrows move the focus, and with Shift the window.",
+        keys: &[
+            ("MoveFocus*", "LeftAlt+<arrow>"),
+            ("Move*", "LeftAlt+LeftShift+<arrow>"),
+            ("OpenNextBeside", "LeftAlt+H"),
+            ("OpenNextBelow", "LeftAlt+V"),
+            ("ToggleFloating", "LeftAlt+LeftShift+Space"),
+            ("RetileDesktop", "LeftAlt+LeftShift+R"),
+            ("ToggleTiling", "LeftAlt+LeftShift+E"),
+            ("SwitchToDesktop#", "LeftAlt+#"),
+            ("MoveToDesktop#", "LeftAlt+LeftShift+#"),
+        ],
+    },
+    Preset {
+        name: "komorebi",
+        help: "As komorebi's sample keys: Alt+H, J, K, L move the focus, and with Shift the window.",
+        keys: &[
+            ("MoveFocus*", "LeftAlt+<hjkl>"),
+            ("Move*", "LeftAlt+LeftShift+<hjkl>"),
+            ("IncreaseWidth", "LeftAlt+OemPlus"),
+            ("DecreaseWidth", "LeftAlt+OemMinus"),
+            ("IncreaseHeight", "LeftAlt+LeftShift+OemPlus"),
+            ("DecreaseHeight", "LeftAlt+LeftShift+OemMinus"),
+            ("ToggleFloating", "LeftAlt+T"),
+            ("MoveOutOfGroup", "LeftAlt+OemSemicolon"),
+            ("RetileDesktop", "LeftAlt+LeftShift+R"),
+            ("ToggleTiling", "LeftAlt+P"),
+            ("SwitchToDesktop#", "LeftAlt+#"),
+            ("MoveToDesktop#", "LeftAlt+LeftShift+#"),
+        ],
+    },
+    Preset {
+        name: "GlazeWM",
+        help: "As GlazeWM comes: Alt+H, J, K, L move the focus, and Alt+U, I, O, P resize the window.",
+        keys: &[
+            ("MoveFocus*", "LeftAlt+<hjkl>"),
+            ("Move*", "LeftAlt+LeftShift+<hjkl>"),
+            ("DecreaseWidth", "LeftAlt+U"),
+            ("IncreaseWidth", "LeftAlt+P"),
+            ("IncreaseHeight", "LeftAlt+O"),
+            ("DecreaseHeight", "LeftAlt+I"),
+            ("OpenNextBelow", "LeftAlt+V"),
+            ("ToggleFloating", "LeftAlt+LeftShift+Space"),
+            ("ToggleTiling", "LeftAlt+LeftShift+P"),
+            ("RetileDesktop", "LeftAlt+LeftShift+W"),
+            ("SwitchToLeftDesktop", "LeftAlt+A"),
+            ("SwitchToRightDesktop", "LeftAlt+S"),
+            ("SwitchToPreviousDesktop", "LeftAlt+D"),
+            ("SwitchToDesktop#", "LeftAlt+#"),
+            ("MoveToDesktop#", "LeftAlt+LeftShift+#"),
+        ],
+    },
+];
+
+impl Preset {
+    /// The keys of every command with this preset.
+    pub fn keybindings(&self) -> Vec<(Action, Option<Keybinding>)> {
+        let mut bindings = default_keybindings();
+        let mut set = |name: String, keys: String| {
+            let (action, binding) = (Action::parse(&name).expect("command name"), parse_keybinding(&Value::from(keys)).expect("key names"));
+            bindings.iter_mut().find(|(bound, _)| *bound == action).expect("every command has a binding").1 = Some(binding);
+        };
+        for &(name, keys) in self.keys {
+            if name.contains('*') {
+                for (way, letter) in [("Left", "H"), ("Down", "J"), ("Up", "K"), ("Right", "L")] {
+                    set(name.replace('*', way), keys.replace("<arrow>", way).replace("<hjkl>", letter));
+                }
+            } else if name.contains('#') {
+                (1..=9).for_each(|number| set(name.replace('#', &number.to_string()), keys.replace('#', &format!("D{number}"))));
+            } else {
+                set(name.to_string(), keys.to_string());
+            }
+        }
+        bindings
+    }
+}
+
 /// "LeftCtrl+Left": modifiers first.
 pub fn keys_text(keys: &BTreeSet<Key>) -> String {
     let ordered = keys.iter().filter(|&&k| keys::is_modifier(k)).chain(keys.iter().filter(|&&k| !keys::is_modifier(k)));
@@ -966,6 +1058,28 @@ mod tests {
         assert_eq!(Some(fourth), s.grid_for("e"));
         s.remove_grid(7);
         assert_eq!(3, s.grids.len());
+    }
+
+    /// A preset gives no two commands the same keys, makes direct only what can be, never takes the
+    /// hotkey's keys, and is read back from the file as it was written. The first is the keys as they come.
+    #[test]
+    fn presets_never_set_keys_twice() {
+        assert_eq!(default_keybindings(), PRESETS[0].keybindings());
+        let hotkey = Settings::default().activation_hotkey.unwrap();
+        for preset in &PRESETS {
+            let bindings = preset.keybindings();
+            let bound: Vec<&Keybinding> = bindings.iter().filter_map(|(_, binding)| binding.as_ref()).collect();
+            let sets: BTreeSet<BTreeSet<Key>> = bound.iter().map(|binding| binding.keys.iter().map(|&k| keys::normalize(k)).collect()).collect();
+            assert_eq!((Action::all().len(), false), (sets.len(), sets.contains(&hotkey)), "{}", preset.name);
+            assert!(bound.iter().all(|binding| !binding.is_direct_mode || can_be_direct(&binding.keys)), "{}", preset.name);
+            let settings = Settings { keybindings: bindings, ..Settings::default() };
+            assert_eq!(settings, Settings::parse(&settings.to_json(Map::new())).unwrap(), "{}", preset.name);
+        }
+        // Those of other window managers work without the hotkey: the focus moves on Alt.
+        for preset in &PRESETS[1..] {
+            let focus = preset.keybindings().into_iter().find(|(action, _)| *action == Action::MoveFocus(Direction::Left)).unwrap().1.unwrap();
+            assert!(focus.is_direct_mode && focus.keys.contains(&LALT), "{}", preset.name);
+        }
     }
 
     #[test]

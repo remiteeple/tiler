@@ -6,6 +6,7 @@
   <a href="https://github.com/remiteeple/tiler/releases/latest"><b>Download</b></a> ·
   <a href="#first-steps">First steps</a> ·
   <a href="#settings">Settings</a> ·
+  <a href="#key-presets">Key presets</a> ·
   <a href="#grids">Grids</a> ·
   <a href="#rules">Rules</a> ·
   <a href="#building">Building</a>
@@ -81,22 +82,30 @@ on a tile: at an edge it goes beside it, elsewhere it takes the nearer half.
 Click the tray icon to open the settings; right-click it for the menu. If you can't find the icon,
 run `tiler.exe` again and the settings open. Changes save as you make them.
 
+The first time tiler starts, the settings open on a short **tour**: how tiler works, and the settings
+that matter most, to pick as you go (the keys, the layout for new windows, the look, starting with
+your session). **take the tour** on the home page opens it again.
+
 <p align="center">
-  <img src="assets/settings-home.png" alt="The settings window on its home page: the logo and what tiler does; the first steps, Shift + Win then a command key, drag, and Shift + drag; and ways into the keys, a grid, the rules and the theme." width="760">
+  <img src="assets/settings-home.png" alt="The settings window on its home page: the search box above the list of pages, home first; the logo and what tiler does; the first steps, Shift + Win then a command key, drag, and Shift + drag; and ways into the keys, a grid, the rules, the theme and the tour." width="780">
 </p>
 
 The first time after tiler starts, the settings open on **home**; after that, on the page you left.
 **Tab** goes through every page, the arrows and **Enter** through the rows of one, and the lower left
 says what the keys do on the page you're on.
 
+The **search** box at the top left (**Ctrl + F**) finds settings, keys and pages on every page, by
+their names or by what they do. Most of what it finds is changed right there; the rest opens its page
+with the cursor on it. **Esc** empties the box and goes back.
+
 | Page | What's on it |
 | --- | --- |
-| home | Behind the logo at the top left: what tiler does, the hotkey and what dragging does, and a way into the keys, a grid, the rules and the theme |
+| home | First in the list: what tiler does, the hotkey and what dragging does, and a way into the keys, a grid, the rules, the theme and the tour |
 | general | Starting with your session, the pop-ups after the hotkey, the beep when a command fails, focusing a window you drag from anywhere |
 | layout | The layout for new windows, floating new windows or games, the gap between windows, what dragging shows |
 | grid | The grid of each display (see [Grids](#grids)), and whether every display is tiled or only the main one |
 | appearance | The theme, its colours, the focus outline, the pop-up's border, animations |
-| keys | The hotkey, every command key, and the keys to drag a window from anywhere. Keys marked **direct** work without the hotkey; the arrows switch that. Keys another command has move to the one you give them to |
+| keys | The hotkey, every command key, and the keys to drag a window from anywhere. Keys marked **direct** work without the hotkey; the arrows switch that. Keys another command has move to the one you give them to. **keys as in** sets every key at once, as another window manager has them (see [Key presets](#key-presets)) |
 | rules | What tiler does with the windows of an app (see [Rules](#rules)) |
 | experimental | **Tile like snapped windows**: square corners, no gaps, and **Win + Left** / **Win + Right** put a window on that half |
 | sharing | Your settings, theme and layout as one code: copy it here, import it on another PC |
@@ -115,6 +124,22 @@ Everything is kept in `%APPDATA%\tiler`:
 | `tiler.log` | The log, cleared each time tiler starts |
 | `administrator-mode` | An empty file, there while **Run as administrator** is ticked |
 
+## Key presets
+
+**keys as in**, on the keys page and in the tour, sets every command's keys at once. **tiler** is how
+they come: every command after the hotkey, much as in FancyWM. The others are the keys of another
+window manager, on **Alt**, and direct: they work without the hotkey, and apps no longer get them.
+Commands a preset doesn't name keep their keys after the hotkey.
+
+| Preset | Its direct keys |
+| --- | --- |
+| i3 (and Sway) | **Alt + arrows** move the focus, **Alt + Shift + arrows** the window. **Alt + H** / **Alt + V**: the next window opens beside / below. **Alt + Shift + Space** floats. **Alt + 1–9** switch desktop, **Alt + Shift + 1–9** move the window there. **Alt + Shift + R** tiles the desktop again, **Alt + Shift + E** pauses tiling |
+| komorebi | **Alt + H J K L** move the focus, **Alt + Shift + H J K L** the window. **Alt + =** / **Alt + -** wider / narrower, with **Shift** taller / shorter. **Alt + T** floats. **Alt + ;** takes the window out of its row or column. **Alt + 1–9**, **Alt + Shift + 1–9** as in i3. **Alt + Shift + R** tiles again, **Alt + P** pauses |
+| GlazeWM | **Alt + H J K L** move the focus, **Alt + Shift + H J K L** the window. **Alt + U** / **Alt + P** narrower / wider, **Alt + I** / **Alt + O** shorter / taller. **Alt + V**: the next window opens below. **Alt + Shift + Space** floats. **Alt + A** / **Alt + S** the desktop on the left / right, **Alt + D** the previous one. **Alt + 1–9**, **Alt + Shift + 1–9** as in i3. **Alt + Shift + W** tiles again, **Alt + Shift + P** pauses |
+
+Keys you set yourself are **your own**: while the settings stay open they come round again after the
+last preset.
+
 ## Grids
 
 A layout makes tiles as windows come. A grid is the other way round: the display is split up into
@@ -129,7 +154,7 @@ one to use it on this display; the one in use is marked, and its **×** deletes 
 the numbers of the other displays that use it.
 
 <p align="center">
-  <img src="assets/settings-grid.png" alt="The grid page with one display: the grids, the one in use marked; the display split into six cells, numbered in the order windows fill them, the chosen cell with a + on each edge and a × in its corner; under it, the chosen cell's width and height." width="760">
+  <img src="assets/settings-grid.png" alt="The grid page with one display: the grids, the one in use marked; the display split into six cells, numbered in the order windows fill them, the chosen cell with a + on each edge and a × in its corner; under it, the chosen cell's width and height." width="780">
 </p>
 
 The large picture is the chosen display split into its cells, and that is where you shape it. Each
@@ -166,7 +191,7 @@ expression, and letter case doesn't matter. A window you float or tile yourself 
 what the rules say about it changes.
 
 <p align="center">
-  <img src="assets/settings-rules.png" alt="The rules page: pick a window and add a rule at the top; under them four rules, each on or off and what it does: firefox opens floating, steam with the window class SDL_app is always tiled, the window class ^Chrome_.* is off, Taskmgr is never tiled." width="760">
+  <img src="assets/settings-rules.png" alt="The rules page: pick a window and add a rule at the top; under them four rules, each on or off and what it does: firefox opens floating, steam with the window class SDL_app is always tiled, the window class ^Chrome_.* is off, Taskmgr is never tiled." width="780">
 </p>
 
 The rules are kept in `settings.json`, in order. `App` and `Class` may be left out, `Do` is

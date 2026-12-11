@@ -223,6 +223,7 @@ impl ConfigWindow {
     }
     /// Opens the about page, as the tray menu asks.
     pub fn show_about(&mut self) {}
+    pub fn show_tour(&mut self) {}
 }
 
 /// Runs the event loop: creates the handler once the platform is ready, installs the input hooks

@@ -861,10 +861,10 @@ mod tests {
             config.on_event(EV_PRIMARY, license);
             take(&mut config, "about-license", 96);
             config.on_event(EV_EDIT, 0);
-            // The logo, under the mouse, as the way home.
-            unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (32 << 16 | 40) as LPARAM) };
+            // Home, under the mouse, in the list.
+            unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (68 << 16 | 40) as LPARAM) };
             config.animate(false);
-            save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-about-logo.bmp"));
+            save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-about-home.bmp"));
             // The keys to drag a window from anywhere, set, under the mouse.
             config.on_event(EV_NAV, KEYS as u32);
             let drag = config.row_of("drag a window from anywhere");
@@ -1009,6 +1009,36 @@ mod tests {
                     }
                 }
             }
+            // The tour of the first start, step by step, and what the search finds: settings of several
+            // pages, a page by its name, and nothing.
+            if matches!(name, "terminal" | "system-light") {
+                use super::super::config::EV_SEARCH;
+                use crate::render::settings::WELCOME;
+                for scale in [1.0, 1.5] {
+                    let scaled = if scale == 1.0 { String::new() } else { format!("x{scale}-") };
+                    let mut config = open(&settings, scale);
+                    let take = |config: &mut ConfigWindow, what: String| {
+                        unsafe { SendMessageW(config.hwnd, WM_MOUSEMOVE, 0, (((200.0 * scale) as isize) << 16 | (400.0 * scale) as isize) as LPARAM) };
+                        config.animate(false);
+                        save(&mut config.picture().unwrap(), &format!("tiler-theme-{name}-settings-{scaled}{what}.bmp"));
+                    };
+                    config.on_event(EV_NAV, WELCOME as u32);
+                    for (step, next) in ["take the tour", "next: windows", "next: look", "next: start", ""].into_iter().enumerate() {
+                        take(&mut config, format!("tour-{step}"));
+                        if !next.is_empty() {
+                            let row = config.row_of(next);
+                            config.on_event(EV_PRIMARY, row);
+                        }
+                    }
+                    for (what, typed) in [("several", "window"), ("page", "rules"), ("nothing", "zzzz")] {
+                        unsafe { SetWindowTextW(GetDlgItem(config.hwnd, 1), wide(typed).as_ptr()) };
+                        config.on_event(EV_SEARCH, 0);
+                        take(&mut config, format!("search-{what}"));
+                    }
+                    drop(config);
+                    pump();
+                }
+            }
         }
     }
 
@@ -1134,7 +1164,7 @@ mod tests {
         let ConfigOutcome::Saved { settings, close: false } = config.on_event(EV_ON, 1) else { panic!("not applied") };
         assert_eq!("Classic", settings.layout);
         config.on_event(EV_NAV, KEYS as u32);
-        unsafe { SetWindowTextW(GetDlgItem(config.hwnd, 1), wide("swap").as_ptr()) };
+        unsafe { SetWindowTextW(GetDlgItem(config.hwnd, 1), wide("swap with").as_ptr()) };
         config.on_event(EV_SEARCH, 0);
         // The four of them, under their heading.
         assert_eq!(5, config.row_count());
