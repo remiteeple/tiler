@@ -8,6 +8,7 @@ pub mod settings;
 #[cfg(test)]
 mod media;
 
+use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex, MutexGuard, OnceLock};
 
 use cosmic_text::{Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FontSystem, Hinting, LayoutRun, Metrics, Shaping, SwashCache, SwashContent, SwashImage, Weight, Wrap};
@@ -39,7 +40,7 @@ pub enum Align {
 /// What text does with its rectangle: one line centred top to bottom and cut off at the edges, with
 /// an ellipsis at its end or (for paths) in its middle where it does not fit; or lines broken
 /// between words from the top down.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Fit {
     Clip,
     End,
@@ -47,16 +48,42 @@ pub enum Fit {
     Wrap,
 }
 
-/// The fonts of the system and the glyphs drawn from them so far: one of each per process, made on first use.
+#[derive(PartialEq, Eq, Hash)]
+struct MeasureKey {
+    family: String,
+    size_bits: u32,
+    bold: bool,
+    text: String,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct LayoutKey {
+    family: String,
+    size_bits: u32,
+    bold: bool,
+    fit: Fit,
+    width: i32,
+    line_height: i32,
+    text: String,
+}
+
+/// The fonts of the system and the glyphs/layouts cached so far: one of each per process, made on first use.
 struct Fonts {
     system: FontSystem,
     glyphs: SwashCache,
+    measured: HashMap<MeasureKey, i32>,
+    layouts: HashMap<LayoutKey, Buffer>,
 }
 
 static FONTS: OnceLock<Mutex<Fonts>> = OnceLock::new();
 
 fn fonts() -> MutexGuard<'static, Fonts> {
-    let fonts = FONTS.get_or_init(|| Mutex::new(Fonts { system: FontSystem::new(), glyphs: SwashCache::new() }));
+    let fonts = FONTS.get_or_init(|| Mutex::new(Fonts {
+        system: FontSystem::new(),
+        glyphs: SwashCache::new(),
+        measured: HashMap::new(),
+        layouts: HashMap::new(),
+    }));
     // A paint that panicked leaves nothing half done that matters here.
     fonts.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -128,12 +155,21 @@ pub fn measure(font: &Font, s: &str) -> i32 {
         return 0;
     }
     let mut fonts = fonts();
+    let key = MeasureKey { family: font.family.clone(), size_bits: font.size.to_bits(), bold: font.bold, text: s.to_string() };
+    if let Some(&width) = fonts.measured.get(&key) {
+        return width;
+    }
     let buffer = lay_out(&mut fonts.system, font, s, None, Fit::Clip, font.size);
-    buffer.layout_runs().map(|run| reach(&run)).fold(0.0, f32::max).ceil() as i32
+    let width = buffer.layout_runs().map(|run| reach(&run)).fold(0.0, f32::max).ceil() as i32;
+    if fonts.measured.len() >= 1024 {
+        fonts.measured.clear();
+    }
+    fonts.measured.insert(key, width);
+    width
 }
 
 /// How many lines `s` takes broken to `width`, and how far apart they are, as `Canvas::text` draws them.
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) fn wrapped(font: &Font, s: &str, width: i32) -> (usize, i32) {
     let mut fonts = fonts();
     let mut buffer = lay_out(&mut fonts.system, font, s, Some(width as f32), Fit::Wrap, font.size);
@@ -141,17 +177,24 @@ pub(crate) fn wrapped(font: &Font, s: &str, width: i32) -> (usize, i32) {
     (buffer.layout_runs().count(), natural.ceil() as i32)
 }
 
-/// Draws a straight-alpha colour (0xAARRGGBB), thinned by `coverage`, over a premultiplied RGBA pixel.
-fn over(pixel: &mut [u8], argb: u32, coverage: f32) {
-    let alpha = ((argb >> 24) as f32 * coverage + 0.5) as u32;
+/// Draws a straight-alpha colour (0xAARRGGBB) with an already-scaled `alpha` (0..=255) over a premultiplied RGBA pixel.
+#[inline(always)]
+fn over_alpha(pixel: &mut [u8], rgb: u32, alpha: u32) {
     if alpha == 0 {
         return;
     }
-    let mix = |value: u32, below: u8| (value * alpha / 255 + below as u32 * (255 - alpha) / 255) as u8;
-    pixel[0] = mix(argb >> 16 & 0xFF, pixel[0]);
-    pixel[1] = mix(argb >> 8 & 0xFF, pixel[1]);
-    pixel[2] = mix(argb & 0xFF, pixel[2]);
-    pixel[3] = (alpha + pixel[3] as u32 * (255 - alpha) / 255) as u8;
+    let inv = 255 - alpha;
+    pixel[0] = (((rgb >> 16 & 0xFF) * alpha + pixel[0] as u32 * inv) / 255) as u8;
+    pixel[1] = (((rgb >> 8 & 0xFF) * alpha + pixel[1] as u32 * inv) / 255) as u8;
+    pixel[2] = (((rgb & 0xFF) * alpha + pixel[2] as u32 * inv) / 255) as u8;
+    pixel[3] = (alpha + pixel[3] as u32 * inv / 255) as u8;
+}
+
+/// Draws a straight-alpha colour (0xAARRGGBB), thinned by `coverage`, over a premultiplied RGBA pixel.
+#[inline(always)]
+fn over(pixel: &mut [u8], argb: u32, coverage: f32) {
+    let alpha = ((argb >> 24) as f32 * coverage + 0.5) as u32;
+    over_alpha(pixel, argb, alpha);
 }
 
 /// How much of the pixel at (x, y) a rounded rectangle of the given size at the origin covers, 0 to 1.
@@ -203,6 +246,9 @@ impl Canvas {
     /// A rounded rectangle: a ring `border` wide in `ring` and the inside in `fill` (0xAARRGGBB; 0
     /// draws nothing). Each is drawn only where it covers, so a translucent inside never shows the ring.
     pub fn rounded(&mut self, r: Rect, radius: i32, border: i32, ring: u32, fill: u32) {
+        if ring >> 24 == 0 && fill >> 24 == 0 {
+            return;
+        }
         let (width, clipped) = (self.width(), self.clip(r));
         let (left, right) = (clipped.left, clipped.right);
         if left >= right {
@@ -219,6 +265,7 @@ impl Canvas {
             (outer - inner, inner)
         };
         let solid = [(fill >> 16) as u8, (fill >> 8) as u8, fill as u8, 0xFF];
+        let solid_ring = [(ring >> 16) as u8, (ring >> 8) as u8, ring as u8, 0xFF];
         let pixels = self.pixmap.data_mut();
         for y in clipped.top..clipped.bottom {
             let row = &mut pixels[(y * width * 4) as usize..][..(width * 4) as usize];
@@ -227,13 +274,19 @@ impl Canvas {
             let run_from = (r.left + band).clamp(left, right);
             let run_to = (r.right - band).clamp(run_from, right);
             let (ring_part, fill_part) = if y - r.top < band || r.bottom - y <= band { cover(r.left + band, y) } else { (0.0, 1.0) };
-            let run = row[(run_from * 4) as usize..(run_to * 4) as usize].as_chunks_mut::<4>().0.iter_mut();
-            if fill_part == 1.0 && fill >> 24 == 0xFF {
-                run.for_each(|pixel| *pixel = solid); // opaque: nothing of what was there remains
-            } else {
-                for pixel in run {
-                    over(pixel, ring, ring_part);
-                    over(pixel, fill, fill_part);
+            let ring_a = ((ring >> 24) as f32 * ring_part + 0.5) as u32;
+            let fill_a = ((fill >> 24) as f32 * fill_part + 0.5) as u32;
+            if ring_a != 0 || fill_a != 0 {
+                let run = row[(run_from * 4) as usize..(run_to * 4) as usize].as_chunks_mut::<4>().0.iter_mut();
+                if ring_a == 0 && fill_a == 255 {
+                    run.for_each(|pixel| *pixel = solid);
+                } else if fill_a == 0 && ring_a == 255 {
+                    run.for_each(|pixel| *pixel = solid_ring);
+                } else {
+                    for pixel in run {
+                        over_alpha(pixel, ring, ring_a);
+                        over_alpha(pixel, fill, fill_a);
+                    }
                 }
             }
             for x in (left..run_from).chain(run_to..right) {
@@ -253,15 +306,30 @@ impl Canvas {
             return;
         }
         let mut fonts = fonts();
-        let Fonts { system, glyphs } = &mut *fonts;
+        let Fonts { system, glyphs, layouts, .. } = &mut *fonts;
         // One line is centred top to bottom in a line as high as the rectangle; lines that wrap are as
         // far apart as the font has them, which the first layout tells.
-        let mut buffer = lay_out(system, font, s, Some(r.width() as f32), fit, r.height() as f32);
-        if fit == Fit::Wrap {
-            let natural = buffer.line_layout(system, 0).and_then(|lines| lines.first()).map_or(font.size, |line| line.max_ascent + line.max_descent);
-            buffer.set_metrics(Metrics::new(font.size, natural.ceil().max(1.0)));
-            buffer.shape_until_scroll(system, false);
+        let key = LayoutKey {
+            family: font.family.clone(),
+            size_bits: font.size.to_bits(),
+            bold: font.bold,
+            fit,
+            width: if fit == Fit::Clip { 0 } else { r.width() },
+            line_height: if fit == Fit::Wrap { 0 } else { r.height() },
+            text: s.to_string(),
+        };
+        if !layouts.contains_key(&key) && layouts.len() >= 512 {
+            layouts.clear();
         }
+        let buffer = layouts.entry(key).or_insert_with(|| {
+            let mut buffer = lay_out(system, font, s, Some(r.width() as f32), fit, r.height() as f32);
+            if fit == Fit::Wrap {
+                let natural = buffer.line_layout(system, 0).and_then(|lines| lines.first()).map_or(font.size, |line| line.max_ascent + line.max_descent);
+                buffer.set_metrics(Metrics::new(font.size, natural.ceil().max(1.0)));
+                buffer.shape_until_scroll(system, false);
+            }
+            buffer
+        });
         for run in buffer.layout_runs() {
             let left = line_start(r, &run, align);
             // On a whole pixel, so that a line of text is as sharp as it can be.
@@ -281,13 +349,22 @@ impl Canvas {
         let pixels = self.pixmap.data_mut();
         for gy in (clip.top - y).max(0)..h.min(clip.bottom - y) {
             for gx in (clip.left - x).max(0)..w.min(clip.right - x) {
-                let (at, from) = ((((y + gy) * width + x + gx) * 4) as usize, (gy * w + gx) as usize);
-                let pixel = &mut pixels[at..at + 4];
+                let from = (gy * w + gx) as usize;
                 match image.content {
-                    SwashContent::Mask => over(pixel, argb, coverage[image.data[from] as usize]),
+                    SwashContent::Mask => {
+                        let mask = image.data[from];
+                        if mask != 0 {
+                            let at = (((y + gy) * width + x + gx) * 4) as usize;
+                            over(&mut pixels[at..at + 4], argb, coverage[mask as usize]);
+                        }
+                    }
                     SwashContent::Color => {
-                        let [r, g, b, a] = [0, 1, 2, 3].map(|i| image.data[from * 4 + i] as u32);
-                        over(pixel, a << 24 | r << 16 | g << 8 | b, (argb >> 24) as f32 / 255.0);
+                        let a = image.data[from * 4 + 3] as u32;
+                        if a != 0 {
+                            let [r, g, b] = [0, 1, 2].map(|i| image.data[from * 4 + i] as u32);
+                            let at = (((y + gy) * width + x + gx) * 4) as usize;
+                            over(&mut pixels[at..at + 4], a << 24 | r << 16 | g << 8 | b, (argb >> 24) as f32 / 255.0);
+                        }
                     }
                     SwashContent::SubpixelMask => {} // asked for as a mask: never made
                 }
@@ -298,6 +375,15 @@ impl Canvas {
     /// A picture `size` pixels square at (x, y), `alpha` (0 to 255) strong: each of its pixels here is
     /// the average of the pixels of `image` under it, so that shrunk, no row or column of it goes missing.
     pub fn image(&mut self, image: &Pixmap, x: i32, y: i32, size: i32, alpha: u32) {
+        if size <= 0 || alpha == 0 {
+            return;
+        }
+        let paint = PixmapPaint { opacity: alpha.min(255) as f32 / 255.0, ..PixmapPaint::default() };
+        // 1:1 fast path: avoid allocating a temporary Canvas and running the O(N^2) box filter.
+        if image.width() as i32 == size && image.height() as i32 == size {
+            self.pixmap.draw_pixmap(x, y, image.as_ref(), &paint, Transform::identity(), None);
+            return;
+        }
         let Some(mut scaled) = Canvas::new(size, size) else { return };
         let (own, from) = (image.width() as i32, image.data());
         let step = own as f32 / size as f32;
@@ -319,7 +405,6 @@ impl Canvas {
                 *to = (channel / (step * step) + 0.5).min(255.0) as u8;
             }
         }
-        let paint = PixmapPaint { opacity: alpha.min(255) as f32 / 255.0, ..PixmapPaint::default() };
         self.pixmap.draw_pixmap(x, y, scaled.pixmap.as_ref(), &paint, Transform::identity(), None);
     }
 }

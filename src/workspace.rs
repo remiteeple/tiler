@@ -181,6 +181,10 @@ impl TilingWorkspace {
         self.original_positions.get(&hwnd).copied()
     }
 
+    pub fn set_original_position(&mut self, hwnd: WindowId, rect: Rect) {
+        self.original_positions.insert(hwnd, rect);
+    }
+
     /// Registers a window next to the focused window of `desktop` (the desktop the window is on).
     pub fn register_window(&mut self, hwnd: WindowId, desktop: Option<DesktopId>, position: Rect, max_tree_width: usize) -> Result<NodeId, Error> {
         let (min_size, hints) = (self.min_size, self.layout);

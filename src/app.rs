@@ -5,10 +5,11 @@ use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::config::ConfigWindow;
 use crate::geom::{Point, Rect};
 use crate::keys::{self, Action, HookEvent, Key};
 use crate::layout;
-use crate::platform::{self, window as win, ConfigWindow, Display, Handler, Msg, Overlay, Timer, WinState};
+use crate::platform::{self, window as win, Display, Handler, Msg, Overlay, Timer, WinState};
 use crate::service::Service;
 use crate::settings::{self, Keybinding, Settings};
 use crate::theme::{self, ink, Theme};
@@ -187,6 +188,12 @@ pub struct App {
     /// A drag from anywhere in progress: the window, where in it the cursor grabbed, and where the window was then.
     drag: Option<(WindowId, i32, i32, Rect)>,
     frame_timer: bool,
+    /// Whether tiled geometry/membership changed since we last pushed grips and square corners.
+    tiling_changed: bool,
+    /// Cached `keys::watch_shift` state so `settle()` avoids locking the input mutex on idle frames.
+    watching_shift: bool,
+    /// True while a drop preview is waiting for the 150 ms settle window before showing affected windows.
+    waiting_affected: bool,
     /// Whether the poll currently runs at the busy rate, and until when it should.
     tick_busy: bool,
     busy_until: Instant,
@@ -219,10 +226,14 @@ impl App {
             command_pending: false,
             drag: None,
             frame_timer: false,
+            tiling_changed: true,
+            watching_shift: false,
+            waiting_affected: false,
             tick_busy: false,
             busy_until: Instant::now(),
         };
         app.apply_settings();
+        app.show_tiling();
         app.stay_alert();
         if app.settings.notify_virtual_desktop_service_incompatibility && !app.world.vd.can_switch() {
             app.toast(headline(TilingError::CannotSwitchDesktops.text()), 2 * TOAST_MS);
@@ -258,6 +269,7 @@ impl App {
         self.layout_modified = modified(layout::path(&self.settings.layout));
         self.sync_displays();
         self.reload_theme();
+        self.tiling_changed = true;
     }
 
     /// Rebuilds the theme from the system colours and its style sheet.
@@ -272,6 +284,7 @@ impl App {
         }
         // What is painted without the theme at hand, the settings window and the icon, takes its palette.
         ink::set(&theme.palette);
+        platform::set_menu_dark(!ink::light(theme.palette.background));
         // The icon is drawn in the accent colour, to stand out on the taskbar as that is now.
         let icon_look = Some((ink::accent(), win::is_taskbar_light()));
         if self.icon_look != icon_look {
@@ -322,35 +335,45 @@ impl App {
         let (true, Some(theme)) = (std::mem::take(&mut self.overlay_dirty), &self.theme) else { return };
         let w = &self.world;
         let force = self.command_pending && self.settings.show_focus_during_action;
-        let scale = w.primary_display().map_or(1.0, |d| d.scaling);
-        let (inset, width) = ((4.0 * scale) as i32, theme.focus_border_width);
+        let width = theme.focus_border_width;
         let grown = |r: Rect, by: i32| Rect::new(r.left - by, r.top - by, r.right + by, r.bottom + by);
         // Two things that must not be mistaken for each other: the place a dragged window would take is a
         // tinted card, and the focus outline runs around the outside of the window, where it covers nothing.
         // A tile has the corners windows usually have here; the outline has those of its own window.
         let tile_radius = theme.focus_radius.unwrap_or(if theme::rounded(&self.settings, win::has_rounded_corners()) { 8 } else { 0 });
-        let card = |r: Rect, width: i32, fill: u8| Frame { rect: grown(r, -inset), color: theme.preview_border, width, radius: tile_radius, fill, opacity: 255, icon: None };
+        let card = |r: Rect, width: i32, fill: u8, scale: f64| {
+            let inset = (4.0 * scale) as i32;
+            Frame { rect: grown(r, -inset), color: theme.preview_border, width, radius: tile_radius, fill, opacity: 255, icon: None, scale }
+        };
         let mut wanted: Vec<Frame> = Vec::new();
         // Faint, while something is dragged: the tiles as they are.
         if self.settings.show_tiles {
-            wanted.extend(self.services.iter().flat_map(|s| s.tiles(w)).map(|r| Frame { opacity: 96, ..card(r, 1, 0) }));
+            for s in &self.services {
+                let scale = s.display.scaling;
+                wanted.extend(s.tiles(w).into_iter().map(|r| Frame { opacity: 96, ..card(r, 1, 0, scale) }));
+            }
         }
         // Where the drop would send the windows it displaces, each card with the icon of its window: in
         // a neutral colour, so that the accent stays with the window that is held.
-        let affected = self.services.iter().flat_map(|s| s.affected(self.settings.show_affected_windows).to_vec());
-        wanted.extend(affected.map(|(r, window)| Frame { rect: r, color: theme.palette.muted, icon: Some(window), ..card(r, 1, 40) }));
-        // Where the rest of a row or column carried along (Shift) lands: each window the card the held one has.
-        let carried = self.services.iter().flat_map(|s| s.carried().to_vec());
-        wanted.extend(carried.map(|(r, window)| Frame { rect: r, icon: Some(window), ..card(r, width, 64) }));
+        for s in &self.services {
+            let scale = s.display.scaling;
+            for &(r, window) in s.affected(self.settings.show_affected_windows) {
+                wanted.push(Frame { rect: r, color: theme.palette.muted, icon: Some(window), ..card(r, 1, 40, scale) });
+            }
+            for &(r, window) in s.carried() {
+                wanted.push(Frame { rect: r, icon: Some(window), ..card(r, width, 64, scale) });
+            }
+        }
         let highlight = self.services.iter().find_map(|s| {
             let rect = s.highlight(w, force)?;
+            let scale = s.display.scaling;
             if s.preview.is_some() {
                 // Edge to edge where the window will be: an outline that is a little off looks like a mistake.
-                return Some(Frame { rect, icon: s.shown.window, ..card(rect, width, 64) });
+                return Some(Frame { rect, icon: s.shown.window, ..card(rect, width, 64, scale) });
             }
             // It runs outside the window, so its corners are wider by its thickness; square ones stay square.
             let radius = theme.focus_radius.or(w.focused.map(win::corner_radius)).filter(|&r| r > 0).map_or(0, |r| r + width);
-            Some(Frame { rect: grown(rect, ((width as f64 * scale) as i32).max(1)), color: theme.focus_border, width, radius, fill: 0, opacity: 255, icon: None })
+            Some(Frame { rect: grown(rect, ((width as f64 * scale) as i32).max(1)), color: theme.focus_border, width, radius, fill: 0, opacity: 255, icon: None, scale })
         });
         // These are where the outlines should be; `step_outlines` takes them there. Cards fade in and
         // out in place, while the one highlight travels (and turns from outline into card and back).
@@ -483,6 +506,13 @@ impl App {
                 self.overlay_dirty = true;
                 self.on_command(keys);
             }
+            HookEvent::Cancelled => {
+                if self.command_pending {
+                    self.hide_toast();
+                    self.command_pending = false;
+                    self.overlay_dirty = true;
+                }
+            }
             HookEvent::Captured(keys) => {
                 if let Some(outcome) = self.config.as_mut().map(|config| config.on_captured(keys)) {
                     self.on_config(outcome);
@@ -490,8 +520,9 @@ impl App {
             }
             HookEvent::Shift(down) => {
                 let cursor = win::cursor();
-                for service in &mut self.services {
-                    self.overlay_dirty |= service.review_drag(&self.world, down, cursor);
+                let dragging_owner = self.services.iter().position(|s| s.is_dragging() && s.shown.window.is_some_and(|h| s.has_window(h)) || s.is_dragging() && self.world.focused.is_some_and(|h| s.has_window(h)));
+                for (i, service) in self.services.iter_mut().enumerate() {
+                    self.overlay_dirty |= service.review_drag(&self.world, down, cursor, dragging_owner.is_some_and(|o| o != i));
                 }
             }
             HookEvent::DragStart(x, y) => self.begin_drag(Point::new(x, y)),
@@ -520,19 +551,27 @@ impl App {
         self.services.iter().find(|s| s.display.primary).or(self.services.first()).is_some_and(|s| s.active)
     }
 
-    /// The tray icon's tooltip says whether tiling is paused.
+    /// Syncs tray tooltip, paused icon state, and OS snap suppression with whether tiling is active.
     fn show_tiling(&self) {
-        platform::set_tray_tooltip(if self.tiling() { "tiler" } else { "tiler: tiling paused" });
+        let active = self.tiling();
+        platform::set_tray_tooltip(if active { "tiler" } else { "tiler: tiling paused" });
+        platform::set_tray_paused(!active);
+        platform::set_tiling_active(active);
     }
 
     /// Returns false to exit.
     fn tray_menu(&mut self) -> bool {
+        let active = self.tiling();
         let admin = settings::administrator_mode();
-        let items: [MenuItem; 11] = [
+        let mut items: Vec<MenuItem> = vec![
             Some((MENU_SETTINGS, "Settings...", false, true)),
-            Some((MENU_TOGGLE, if self.tiling() { "Pause tiling" } else { "Resume tiling" }, false, true)),
-            Some((MENU_RETILE, "Tile this desktop again", false, true)),
-            Some((MENU_ADMIN, "Run as administrator", admin.exists(), true)),
+            Some((MENU_TOGGLE, if active { "Pause tiling" } else { "Resume tiling" }, false, true)),
+            Some((MENU_RETILE, "Tile this desktop again", false, active)),
+        ];
+        if platform::CAPABILITIES.elevation {
+            items.push(Some((MENU_ADMIN, "Run as administrator", admin.exists(), true)));
+        }
+        items.extend([
             None,
             Some((MENU_SETTINGS_FILE, "Open settings.json", false, true)),
             Some((MENU_THEMES, "Open themes folder", false, true)),
@@ -540,7 +579,7 @@ impl App {
             Some((MENU_ABOUT, "About", false, true)),
             None,
             Some((MENU_EXIT, "Quit tiler", false, true)),
-        ];
+        ]);
         match platform::popup_menu(&items) {
             MENU_TOGGLE => self.execute(Action::ToggleTiling),
             MENU_RETILE => self.execute(Action::RetileDesktop),
@@ -635,8 +674,8 @@ impl App {
     fn on_ui(&mut self, event: UiEvent) {
         self.overlay_dirty = true;
         match event {
-            UiEvent::Config(id, code) => {
-                if let Some(outcome) = self.config.as_mut().map(|config| config.on_event(id, code)) {
+            UiEvent::Config(event) => {
+                if let Some(outcome) = self.config.as_mut().map(|config| config.on_event(event)) {
                     self.on_config(outcome);
                 }
             }
@@ -691,6 +730,7 @@ impl App {
         if matches!(action, Action::ToggleTiling | Action::ShowDesktop) {
             self.show_tiling();
         }
+        self.tiling_changed = true;
         self.overlay_dirty = true;
     }
 
@@ -898,6 +938,10 @@ impl Handler for App {
                 self.world.refresh_displays();
                 self.world.refresh();
                 self.reload_theme();
+                if let Some(config) = &mut self.config {
+                    config.system_changed();
+                }
+                self.tiling_changed = true;
             }
             Msg::Frame => {
                 // A move the pacing held back is applied a frame later at most, however the mouse stops.
@@ -906,14 +950,23 @@ impl Handler for App {
                 }
                 // While another desktop (the lock screen, a secure one) has the input, the button's release
                 // goes there and the hook never sees it: a drag ends where it is, as if let go.
-                if !win::has_input() && keys::left_button_event(false, |_| false, 0, 0, 0) {
+                if !win::has_input() && keys::left_button_event(false, |_| false, 0, 0, 0).1 {
                     self.handle(Msg::Input);
                 }
                 // Held seams follow the cursor, all that gives way in one update a frame.
                 let cursor = win::cursor();
                 for service in &mut self.services {
-                    self.overlay_dirty |= service.drag_seam(&mut self.world, cursor);
+                    if service.drag_seam(&mut self.world, cursor) {
+                        self.overlay_dirty = true;
+                        self.tiling_changed = true;
+                    }
                 }
+                // Reveal displaced-window drop cards promptly once the 150 ms settle window elapses.
+                let still_waiting = self.services.iter().any(|s| s.has_pending_affected(self.settings.show_affected_windows));
+                if self.waiting_affected && !still_waiting {
+                    self.overlay_dirty = true;
+                }
+                self.waiting_affected = still_waiting;
                 if let Some((hwnd, dx, dy, _)) = self.drag {
                     let (cursor, position) = (win::cursor(), self.world.position(hwnd));
                     let target = Rect::offset_and_size(cursor.x - dx, cursor.y - dy, position.width(), position.height());
@@ -975,9 +1028,38 @@ impl Handler for App {
                     Event::DisplaysChanged => self.sync_displays(),
                     _ => {}
                 }
-                for service in &mut self.services {
-                    service.handle(&mut self.world, &event);
+                // Coordinate cross-monitor tiled window drags so dragging onto another display previews
+                // immediately without Shift, transfers cleanly on drop, and preserves origin on Esc.
+                let mut handled_cross = false;
+                if let Event::MoveSizeEnd(hwnd) = event {
+                    if let Some(origin) = self.services.iter().position(|s| s.has_window(hwnd)) {
+                        if self.services[origin].is_dragging() && !self.services[origin].is_called_off(&self.world, hwnd) {
+                            let cursor = win::cursor();
+                            if let Some(target) = self.services.iter().position(|s| s.active && s.display.bounds.contains(cursor)) {
+                                if target != origin && self.services[target].can_accept_drag(&self.world, hwnd) {
+                                    let original = self.services[origin].release_to_other_display(hwnd);
+                                    self.services[target].accept_from_other_display(&mut self.world, hwnd, cursor, original);
+                                    for (i, service) in self.services.iter_mut().enumerate() {
+                                        if i != origin && i != target {
+                                            service.end_drag(hwnd);
+                                        }
+                                    }
+                                    handled_cross = true;
+                                }
+                            }
+                        }
+                    }
                 }
+                if !handled_cross {
+                    let owner = match event {
+                        Event::PositionChanged { hwnd, .. } => self.services.iter().position(|s| s.has_window(hwnd)),
+                        _ => None,
+                    };
+                    for (i, service) in self.services.iter_mut().enumerate() {
+                        service.handle_event(&mut self.world, &event, owner.is_some_and(|o| o != i));
+                    }
+                }
+                self.tiling_changed = true;
                 self.overlay_dirty = true;
             }
             let dirty: Vec<&mut Service> = self.services.iter_mut().filter(|s| s.dirty).collect();
@@ -988,6 +1070,7 @@ impl Handler for App {
                 service.dirty = false;
                 service.update_layout(&mut self.world);
             }
+            self.tiling_changed = true;
         }
         if let Some(&reason) = self.world.failures.last() {
             // A window that merely does not fit where it was dropped is not worth a beep.
@@ -996,17 +1079,26 @@ impl Handler for App {
             }
             self.toast(headline(reason.text()), TOAST_MS);
         }
-        // Tiled windows have the square corners of snapped ones while the tiles are to look like them.
-        let tiled: HashSet<WindowId> = self.services.iter().filter(|_| self.settings.native_snap).flat_map(Service::tiled).collect();
-        win::square_corners(&tiled);
-        // The mouse hook takes a press on a seam between tiles from what it sees here.
-        keys::set_grips(self.services.iter().any(|s| s.active), self.services.iter().flat_map(|s| s.grips(&self.world)).collect());
+        if std::mem::take(&mut self.tiling_changed) {
+            // Tiled windows have the square corners of snapped ones while the tiles are to look like them.
+            let tiled: HashSet<WindowId> = self.services.iter().filter(|_| self.settings.native_snap).flat_map(Service::tiled).collect();
+            win::square_corners(&tiled);
+            // The mouse hook takes a press on a seam between tiles from what it sees here.
+            keys::set_grips(self.services.iter().any(|s| s.active), self.services.iter().flat_map(|s| s.grips(&self.world)).collect());
+        }
         self.overlay.cover(self.services.iter().find_map(Service::held_seam));
         self.update_overlay();
         // While a window is dragged, Shift changes what a drop does: the hook says when.
-        keys::watch_shift(self.services.iter().any(Service::is_dragging));
-        // The frame timer runs only while something is moving.
+        let dragging = self.services.iter().any(Service::is_dragging);
+        if dragging != self.watching_shift {
+            self.watching_shift = dragging;
+            keys::watch_shift(dragging);
+        }
+        let pending_affected = self.services.iter().any(|s| s.has_pending_affected(self.settings.show_affected_windows));
+        self.waiting_affected = pending_affected;
+        // The frame timer runs only while something is moving or waiting to fade in affected drop cards.
         let moving = self.drag.is_some()
+            || pending_affected
             || self.services.iter().any(|s| s.held_seam().is_some())
             || self.services.iter().any(Service::is_behind)
             || self.world.is_animating()

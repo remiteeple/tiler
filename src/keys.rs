@@ -230,10 +230,10 @@ pub fn key_label(key: Key) -> String {
     let symbol = match key {
         LSHIFT => "Shift",
         RSHIFT => "Right Shift",
-        LCTRL => "Ctrl",
-        RCTRL => "Right Ctrl",
-        LALT => "Alt",
-        RALT => "Right Alt",
+        LCTRL => crate::platform::CTRL_KEY,
+        RCTRL => return format!("Right {}", crate::platform::CTRL_KEY),
+        LALT => crate::platform::ALT_KEY,
+        RALT => return format!("Right {}", crate::platform::ALT_KEY),
         // Every system has its own name for this one.
         LWIN => crate::platform::SUPER_KEY,
         RWIN => return format!("Right {}", crate::platform::SUPER_KEY),
@@ -270,7 +270,7 @@ pub fn keys_label(keys: &BTreeSet<Key>) -> String {
 
 /// How long the hook waits for a command after the activation hotkey, by default.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(3);
-const REHOOK_IDLE_INTERVAL: Duration = Duration::from_secs(5);
+const REHOOK_IDLE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Debug, PartialEq)]
 pub enum HookEvent {
@@ -278,6 +278,8 @@ pub enum HookEvent {
     Direct(Action),
     /// The activation hotkey was pressed; a command is expected.
     Activated,
+    /// Pending command mode was cancelled (e.g. by a mouse click elsewhere).
+    Cancelled,
     /// The keys pressed after the activation hotkey.
     Command(BTreeSet<Key>),
     /// The keys pressed after `capture_keys`.
@@ -326,8 +328,13 @@ impl Grip {
 }
 
 /// The seams of the window `under` the cursor that a press at `pt` takes hold of, if it is tiled.
-pub fn seam_at(grips: &[Grip], under: WindowId, pt: Point) -> Option<Point> {
-    grips.iter().find(|grip| grip.window == under)?.edges_at(pt)
+/// When `under == 0` (the click landed on the empty desktop gap between tiles, not on another
+/// application window), any tiled window whose seam reaches `pt` is matched.
+pub fn seam_at(grips: &[Grip], under: WindowId, pt: Point) -> Option<(WindowId, Point)> {
+    if under != 0 {
+        return grips.iter().find(|grip| grip.window == under).and_then(|grip| grip.edges_at(pt).map(|edges| (grip.window, edges)));
+    }
+    grips.iter().find_map(|grip| grip.edges_at(pt).map(|edges| (grip.window, edges)))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -449,22 +456,48 @@ struct HookState {
 }
 
 impl HookState {
-    /// Returns whether to swallow the left button event, which was on the top-level window `under`.
+    /// Clears modifier-only activation state and cancels pending command mode on an unrelated mouse click:
+    /// prevents `Win+Shift+Click` (e.g. taskbar new instance) from accidentally activating tiler on release,
+    /// and ensures clicking into an app dismisses a pending command prompt instead of ambushing typing.
+    fn on_mouse_interruption(&mut self) -> bool {
+        for hotkey in &mut self.hotkeys {
+            if hotkey.clear_modifiers_on_miss {
+                hotkey.pressed.fill(false);
+            }
+        }
+        if self.listening_until.is_some() && !self.capturing {
+            self.listening_until = None;
+            self.pattern.clear();
+            self.events.push(HookEvent::Cancelled);
+            return true;
+        }
+        false
+    }
+
+    /// Returns `(swallow, has_events)` for a left button event on the top-level window `under`
+    /// (`0` if the cursor is over the desktop gap between tiles).
     /// `held` tells whether a key (a modifier by its left-hand code) is down, on either side.
-    fn on_left_button(&mut self, is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> bool {
+    fn on_left_button(&mut self, is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> (bool, bool) {
         if self.dragging {
             self.dragging = false;
             self.events.push(HookEvent::DragEnd);
-        } else if is_pressed && !self.drag_keys.is_empty() && self.drag_keys.iter().all(|&key| held(key)) {
-            self.dragging = true;
-            self.events.push(HookEvent::DragStart(x, y));
-        } else if let Some(edges) = seam_at(&self.grips, under, Point::new(x, y)).filter(|_| is_pressed) {
-            self.dragging = true;
-            self.events.push(HookEvent::SeamStart(under, edges, Point::new(x, y)));
-        } else {
-            return false;
+            return (true, true);
         }
-        true
+        if is_pressed {
+            let cancelled = self.on_mouse_interruption();
+            if !self.drag_keys.is_empty() && self.drag_keys.iter().all(|&key| held(key)) {
+                self.dragging = true;
+                self.events.push(HookEvent::DragStart(x, y));
+                return (true, true);
+            }
+            if let Some((window, edges)) = seam_at(&self.grips, under, Point::new(x, y)) {
+                self.dragging = true;
+                self.events.push(HookEvent::SeamStart(window, edges, Point::new(x, y)));
+                return (true, true);
+            }
+            return (false, cancelled);
+        }
+        (false, false)
     }
 
     /// Returns whether to swallow the event.
@@ -549,8 +582,15 @@ fn state() -> std::sync::MutexGuard<'static, HookState> {
 
 /// Replaces the registered hotkeys and options.
 pub fn configure(hotkeys: Vec<Hotkey>, command_timeout: Duration, drag_keys: BTreeSet<Key>) {
-    let mut state = state();
-    (state.hotkeys, state.command_timeout, state.drag_keys) = (hotkeys, command_timeout, drag_keys);
+    let changed = {
+        let mut state = state();
+        let before = wants_mouse_state(&state);
+        (state.hotkeys, state.command_timeout, state.drag_keys) = (hotkeys, command_timeout, drag_keys);
+        wants_mouse_state(&state) != before
+    };
+    if changed {
+        crate::platform::wake_input();
+    }
 }
 
 /// Swallows the next key combination and reports it as `HookEvent::Captured` (or stops waiting for it).
@@ -573,30 +613,53 @@ pub fn take_events() -> Vec<HookEvent> {
 /// The platform's keyboard hook reports a key going down or up.
 /// Returns (swallow the event, `take_events` has something new).
 pub fn key_event(key: Key, is_pressed: bool) -> (bool, bool) {
-    let mut state = state();
-    let before = state.events.len();
-    (state.on_key(key, is_pressed, Instant::now()), state.events.len() > before)
+    let (swallow, has_events, mouse_changed) = {
+        let mut state = state();
+        let before_mouse = wants_mouse_state(&state);
+        let before = state.events.len();
+        let swallow = state.on_key(key, is_pressed, Instant::now());
+        (swallow, state.events.len() > before, wants_mouse_state(&state) != before_mouse)
+    };
+    if mouse_changed {
+        crate::platform::wake_input();
+    }
+    (swallow, has_events)
 }
 
 /// The platform's mouse hook reports the left button; `held` tells whether a modifier (by its left-hand
-/// code) is down on either side, `under` is the top-level window at the cursor. Returns whether to
-/// swallow the event (`take_events` then has something new). A release the hook could not see is
-/// reported here too, by whoever did see it.
-pub fn left_button_event(is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> bool {
+/// code) is down on either side, `under` is the top-level window at the cursor (0 for the desktop gap).
+/// Returns `(swallow, has_events)`. A release the hook could not see is reported here too.
+pub fn left_button_event(is_pressed: bool, held: impl Fn(Key) -> bool, x: i32, y: i32, under: WindowId) -> (bool, bool) {
     state().on_left_button(is_pressed, held, x, y, under)
+}
+
+/// Another mouse button (right / middle) went down: clears modifier-only activation state and cancels
+/// pending command mode. Returns whether `take_events` has something new.
+pub fn other_button_down() -> bool {
+    state().on_mouse_interruption()
 }
 
 /// Says whether tiling is on, and where its tiles are (see `Grip`).
 pub fn set_grips(tiling: bool, grips: Vec<Grip>) {
-    let mut state = state();
-    (state.tiling, state.grips) = (tiling, grips);
+    let changed = {
+        let mut state = state();
+        let before = wants_mouse_state(&state);
+        (state.tiling, state.grips) = (tiling, grips);
+        wants_mouse_state(&state) != before
+    };
+    if changed {
+        crate::platform::wake_input();
+    }
 }
 
-/// Whether the mouse has to be watched at all: while tiling is on, for its seams, for a drag from anywhere, and
-/// until a drag that is under way ends.
+fn wants_mouse_state(state: &HookState) -> bool {
+    state.tiling || !state.drag_keys.is_empty() || state.dragging || (state.listening_until.is_some() && !state.capturing)
+}
+
+/// Whether the mouse has to be watched at all: while tiling is on, for its seams, for a drag from
+/// anywhere, while a drag is under way, or while command mode is listening (so a click cancels it).
 pub fn wants_mouse() -> bool {
-    let state = state();
-    state.tiling || !state.drag_keys.is_empty() || state.dragging
+    wants_mouse_state(&state())
 }
 
 /// Forgets keys that are no longer down. Their releases can go missing (lock screen, elevated windows),
@@ -695,10 +758,10 @@ mod tests {
     #[test]
     fn alt_drag_swallows_press_and_release() {
         let mut state = hook(Vec::new());
-        assert!(!state.on_left_button(true, NONE, 1, 2, 0), "plain clicks pass through");
-        assert!(state.on_left_button(true, ALT, 1, 2, 0));
-        assert!(state.on_left_button(false, NONE, 5, 6, 0));
-        assert!(!state.on_left_button(false, NONE, 5, 6, 0));
+        assert!(!state.on_left_button(true, NONE, 1, 2, 0).0, "plain clicks pass through");
+        assert!(state.on_left_button(true, ALT, 1, 2, 0).0);
+        assert!(state.on_left_button(false, NONE, 5, 6, 0).0);
+        assert!(!state.on_left_button(false, NONE, 5, 6, 0).0);
         assert_eq!(vec![HookEvent::DragStart(1, 2), HookEvent::DragEnd], state.events);
         // Esc calls a drag off and reaches nobody else; with nothing dragged it is any key.
         assert_eq!(vec![false, false], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
@@ -708,10 +771,10 @@ mod tests {
         state.on_left_button(false, NONE, 1, 2, 0);
         // Other keys: all of them, and others may be held too (Ctrl, to focus the window). None: no drag.
         state.drag_keys = BTreeSet::from([LCTRL, LWIN]);
-        assert!(!state.on_left_button(true, |key| key == LCTRL, 1, 2, 0) && !state.dragging);
-        assert!(state.on_left_button(true, |key| [LCTRL, LWIN, LALT].contains(&key), 1, 2, 0) && state.on_left_button(false, NONE, 1, 2, 0));
+        assert!(!state.on_left_button(true, |key| key == LCTRL, 1, 2, 0).0 && !state.dragging);
+        assert!(state.on_left_button(true, |key| [LCTRL, LWIN, LALT].contains(&key), 1, 2, 0).0 && state.on_left_button(false, NONE, 1, 2, 0).0);
         state.drag_keys.clear();
-        assert!(!state.on_left_button(true, |_| true, 1, 2, 0));
+        assert!(!state.on_left_button(true, |_| true, 1, 2, 0).0);
     }
 
     /// A press takes hold of a seam within the reach on either side of it, and over the invisible border
@@ -735,19 +798,25 @@ mod tests {
         assert_eq!([Some(-1), Some(1)], [x(&narrow, 3), x(&narrow, 5)]);
     }
 
-    /// A press on a seam of a tiled window is tiler's, and so is the release that goes with it, Esc or
-    /// not; a press on that window anywhere else, or on another window there, is the program's.
+    /// A press on a seam of a tiled window (or in the desktop gap beside it) is tiler's, and so is the
+    /// release that goes with it, Esc or not; a press on that window anywhere else, or on another window
+    /// lying over the seam, is the program's.
     #[test]
     fn a_press_on_a_seam_is_tilers_until_the_button_comes_up() {
         let grip = Grip { window: 7, tile: Rect::new(0, 0, 800, 600), outer: Rect::new(-7, 0, 807, 607), reach: 5, seams: [false, false, true, false] };
         let mut state = HookState { grips: vec![grip], ..hook(Vec::new()) };
-        assert!(!state.on_left_button(true, NONE, 400, 300, 7) && !state.on_left_button(false, NONE, 400, 300, 7), "inside");
-        assert!(!state.on_left_button(true, NONE, 803, 300, 8) && !state.on_left_button(false, NONE, 803, 300, 8), "another window");
-        assert!(!state.on_left_button(true, NONE, -3, 300, 7) && !state.on_left_button(false, NONE, -3, 300, 7), "an edge that is no seam");
-        assert!(state.on_left_button(true, NONE, 803, 300, 7));
+        assert!(!state.on_left_button(true, NONE, 400, 300, 7).0 && !state.on_left_button(false, NONE, 400, 300, 7).0, "inside");
+        assert!(!state.on_left_button(true, NONE, 803, 300, 8).0 && !state.on_left_button(false, NONE, 803, 300, 8).0, "another window");
+        assert!(!state.on_left_button(true, NONE, -3, 300, 7).0 && !state.on_left_button(false, NONE, -3, 300, 7).0, "an edge that is no seam");
+        assert!(state.on_left_button(true, NONE, 803, 300, 7).0);
         assert_eq!(vec![true, true], feed(&mut state, &[(ESCAPE, true), (ESCAPE, false)]));
-        assert!(state.on_left_button(false, NONE, 900, 300, 0));
+        assert!(state.on_left_button(false, NONE, 900, 300, 0).0);
         assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragCancel, HookEvent::DragEnd], state.events);
+        // Clicking in the empty desktop gap (under == 0) right next to the seam grabs it too.
+        state.events.clear();
+        assert!(state.on_left_button(true, NONE, 803, 300, 0).0);
+        assert!(state.on_left_button(false, NONE, 820, 300, 0).0);
+        assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragEnd], state.events);
     }
 
     /// A release the hook never saw, reported by whoever did see it (the cover took it, or a frame found
@@ -757,12 +826,31 @@ mod tests {
     fn a_release_the_hook_missed_puts_it_back_in_step() {
         let grip = Grip { window: 7, tile: Rect::new(0, 0, 800, 600), outer: Rect::new(-7, 0, 807, 607), reach: 5, seams: [false, false, true, false] };
         let mut state = HookState { grips: vec![grip], ..hook(Vec::new()) };
-        assert!(state.on_left_button(true, NONE, 803, 300, 7), "the seam taken hold of");
+        assert!(state.on_left_button(true, NONE, 803, 300, 7).0, "the seam taken hold of");
         // As `left_button_event` reports it from outside the hook.
-        let reported = |state: &mut HookState| state.on_left_button(false, NONE, 0, 0, 0);
+        let reported = |state: &mut HookState| state.on_left_button(false, NONE, 0, 0, 0).0;
         assert!(reported(&mut state) && !reported(&mut state) && !state.dragging);
-        assert!(!state.on_left_button(true, NONE, 400, 300, 7) && !state.on_left_button(false, NONE, 400, 300, 7), "the next press is the program's");
+        assert!(!state.on_left_button(true, NONE, 400, 300, 7).0 && !state.on_left_button(false, NONE, 400, 300, 7).0, "the next press is the program's");
         assert_eq!(vec![HookEvent::SeamStart(7, Point::new(1, 0), Point::new(803, 300)), HookEvent::DragEnd], state.events);
+    }
+
+    /// Clicking elsewhere while command mode is waiting cancels it (without swallowing the click),
+    /// and Shift+Win+Click never activates command mode when the modifiers are released.
+    #[test]
+    fn mouse_clicks_cancel_command_mode_and_prevent_accidental_activation() {
+        let mut state = hook(shift_win());
+        // Shift + Win + Click (e.g. launching a second instance from the taskbar) must not activate.
+        feed(&mut state, &[(LWIN, true), (LSHIFT, true)]);
+        assert_eq!((false, false), state.on_left_button(true, |_| false, 100, 100, 99));
+        feed(&mut state, &[(LSHIFT, false), (LWIN, false)]);
+        assert!(state.listening_until.is_none() && state.events.is_empty(), "{:?}", state.events);
+        // After activating, clicking into an app cancels command mode instead of stealing the next keystroke.
+        feed(&mut state, &[(LSHIFT, true), (LWIN, true), (LWIN, false), (LSHIFT, false)]);
+        assert!(state.listening_until.is_some());
+        assert_eq!((false, true), state.on_left_button(true, |_| false, 100, 100, 99));
+        assert!(state.listening_until.is_none());
+        assert_eq!(vec![HookEvent::Activated, HookEvent::Cancelled], state.events);
+        assert_eq!(vec![false, false], feed(&mut state, &[(V, true), (V, false)]), "next key reaches app");
     }
 
     #[test]

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde_json::{Map, Value};
@@ -79,9 +80,6 @@ impl Matchers {
     }
 }
 
-/// What the two lists the rules took the place of held by default: apps, then window classes, never tiled.
-const NEVER_TILED: [&[&str]; 2] = [&["Taskmgr"], &["OperationStatusWindow", "RAIL_WINDOW"]];
-
 /// Rules that never tile these apps, then these window classes, as the two lists did.
 fn never_tiled(apps: Vec<String>, classes: Vec<String>) -> Vec<Rule> {
     let rule = |(app, class)| Rule { app, class, does: Does::NeverTile, on: true };
@@ -151,45 +149,48 @@ pub struct Settings {
 }
 
 type Flag = fn(&mut Settings) -> &mut bool;
+type FlagGet = fn(&Settings) -> bool;
 type Number = fn(&mut Settings) -> &mut i32;
+type NumberGet = fn(&Settings) -> i32;
 type Color = fn(&mut Settings) -> &mut u32;
+type ColorGet = fn(&Settings) -> u32;
 
-/// The boolean settings: JSON name, label in the settings window, field.
-pub const FLAGS: &[(&str, &str, Flag)] = &[
-    ("ActivateOnCapsLock", "Caps Lock works as the hotkey too", |s| &mut s.activate_on_caps_lock),
-    ("ShowStartupWindow", "Show the hotkey when tiler starts", |s| &mut s.show_startup_window),
-    ("NotifyVirtualDesktopServiceIncompatibility", "Warn if desktop switching won't work", |s| &mut s.notify_virtual_desktop_service_incompatibility),
-    ("DelayReposition", "Show a preview while dragging", |s| &mut s.delay_reposition),
-    ("AutoFloatNewWindows", "Open new windows floating", |s| &mut s.auto_float_new_windows),
-    ("FloatGames", "Open games and 3D apps floating", |s| &mut s.float_games),
-    ("AnimateWindowMovement", "Animations", |s| &mut s.animate_window_movement),
-    ("ModifierMoveWindowAutoFocus", "Focus the window you drag from anywhere", |s| &mut s.modifier_move_window_auto_focus),
-    ("ShowFocus", "Outline the focused window", |s| &mut s.show_focus),
-    ("ShowFocusDuringAction", "Outline it while waiting for a command", |s| &mut s.show_focus_during_action),
-    ("ShowAffectedWindows", "Show where other windows will move", |s| &mut s.show_affected_windows),
-    ("ShowTiles", "Show all tiles while dragging", |s| &mut s.show_tiles),
-    ("SystemAccentColor", "Use the system accent color", |s| &mut s.system_accent_color),
-    ("OverrideAccentColor", "Use a custom accent color", |s| &mut s.override_accent_color),
-    ("OverrideOutlineColor", "Use a custom outline color", |s| &mut s.override_outline_color),
-    ("GroupSimilarWindows", "Group windows of the same app", |s| &mut s.group_similar_windows),
-    ("ShowCommandPrompt", "Show the command prompt after the hotkey", |s| &mut s.show_command_prompt),
-    ("ShowContextHints", "Show the command list after the hotkey", |s| &mut s.show_context_hints),
-    ("MultiMonitorSupport", "Tile on every display", |s| &mut s.multi_monitor_support),
-    ("SoundOnFailure", "Beep when a command fails", |s| &mut s.sound_on_failure),
-    ("NativeSnap", "Tile like snapped windows", |s| &mut s.native_snap),
+/// The boolean settings: JSON name, label in the settings window, mutable accessor, read accessor.
+pub const FLAGS: &[(&str, &str, Flag, FlagGet)] = &[
+    ("ActivateOnCapsLock", "Caps Lock works as the hotkey too", |s| &mut s.activate_on_caps_lock, |s| s.activate_on_caps_lock),
+    ("ShowStartupWindow", "Show the hotkey when tiler starts", |s| &mut s.show_startup_window, |s| s.show_startup_window),
+    ("NotifyVirtualDesktopServiceIncompatibility", "Warn if desktop switching won't work", |s| &mut s.notify_virtual_desktop_service_incompatibility, |s| s.notify_virtual_desktop_service_incompatibility),
+    ("DelayReposition", "Show a preview while dragging", |s| &mut s.delay_reposition, |s| s.delay_reposition),
+    ("AutoFloatNewWindows", "Open new windows floating", |s| &mut s.auto_float_new_windows, |s| s.auto_float_new_windows),
+    ("FloatGames", "Open games and 3D apps floating", |s| &mut s.float_games, |s| s.float_games),
+    ("AnimateWindowMovement", "Animations", |s| &mut s.animate_window_movement, |s| s.animate_window_movement),
+    ("ModifierMoveWindowAutoFocus", "Focus the window you drag from anywhere", |s| &mut s.modifier_move_window_auto_focus, |s| s.modifier_move_window_auto_focus),
+    ("ShowFocus", "Outline the focused window", |s| &mut s.show_focus, |s| s.show_focus),
+    ("ShowFocusDuringAction", "Outline it while waiting for a command", |s| &mut s.show_focus_during_action, |s| s.show_focus_during_action),
+    ("ShowAffectedWindows", "Show where other windows will move", |s| &mut s.show_affected_windows, |s| s.show_affected_windows),
+    ("ShowTiles", "Show all tiles while dragging", |s| &mut s.show_tiles, |s| s.show_tiles),
+    ("SystemAccentColor", "Use the system accent color", |s| &mut s.system_accent_color, |s| s.system_accent_color),
+    ("OverrideAccentColor", "Use a custom accent color", |s| &mut s.override_accent_color, |s| s.override_accent_color),
+    ("OverrideOutlineColor", "Use a custom outline color", |s| &mut s.override_outline_color, |s| s.override_outline_color),
+    ("GroupSimilarWindows", "Group windows of the same app", |s| &mut s.group_similar_windows, |s| s.group_similar_windows),
+    ("ShowCommandPrompt", "Show the command prompt after the hotkey", |s| &mut s.show_command_prompt, |s| s.show_command_prompt),
+    ("ShowContextHints", "Show the command list after the hotkey", |s| &mut s.show_context_hints, |s| s.show_context_hints),
+    ("MultiMonitorSupport", "Tile on every display", |s| &mut s.multi_monitor_support, |s| s.multi_monitor_support),
+    ("SoundOnFailure", "Beep when a command fails", |s| &mut s.sound_on_failure, |s| s.sound_on_failure),
+    ("NativeSnap", "Tile like snapped windows", |s| &mut s.native_snap, |s| s.native_snap),
 ];
 
-/// The colours (0xRRGGBB, written as "#RRGGBBAA"): JSON name, label, field.
-pub const COLORS: &[(&str, &str, Color)] = &[
-    ("CustomAccentColor", "Custom accent color", |s| &mut s.custom_accent_color),
-    ("OutlineColor", "Custom outline color", |s| &mut s.outline_color),
+/// The colours (0xRRGGBB, written as "#RRGGBBAA"): JSON name, label, mutable accessor, read accessor.
+pub const COLORS: &[(&str, &str, Color, ColorGet)] = &[
+    ("CustomAccentColor", "Custom accent color", |s| &mut s.custom_accent_color, |s| s.custom_accent_color),
+    ("OutlineColor", "Custom outline color", |s| &mut s.outline_color, |s| s.outline_color),
 ];
 
-/// The numeric settings: JSON name, label, field, minimum, maximum, and the step the settings window changes them by.
-pub const NUMBERS: &[(&str, &str, Number, i32, i32, i32)] = &[
-    ("WindowPadding", "Gap between windows (px)", |s| &mut s.window_padding, 0, 200, 1),
-    ("OutlineWidth", "Outline thickness (px)", |s| &mut s.outline_width, 1, 16, 1),
-    ("AutoSplitCount", "Windows per row or column (Classic)", |s| &mut s.auto_split_count, 1, 100, 1),
+/// The numeric settings: JSON name, label, mutable accessor, read accessor, minimum, maximum, step.
+pub const NUMBERS: &[(&str, &str, Number, NumberGet, i32, i32, i32)] = &[
+    ("WindowPadding", "Gap between windows (px)", |s| &mut s.window_padding, |s| s.window_padding, 0, 200, 1),
+    ("OutlineWidth", "Outline thickness (px)", |s| &mut s.outline_width, |s| s.outline_width, 1, 16, 1),
+    ("AutoSplitCount", "Windows per row or column (Classic)", |s| &mut s.auto_split_count, |s| s.auto_split_count, 1, 100, 1),
 ];
 
 const ACTIVATION_DISABLED: &str = "None_None";
@@ -226,7 +227,10 @@ impl Default for Settings {
             group_similar_windows: true,
             custom_accent_color: 0x0064FF,
             keybindings: default_keybindings(),
-            window_rules: never_tiled(NEVER_TILED[0].iter().map(|name| name.to_string()).collect(), NEVER_TILED[1].iter().map(|name| name.to_string()).collect()),
+            window_rules: {
+                let (apps, classes) = crate::platform::default_never_tiled();
+                never_tiled(apps.iter().map(|name| name.to_string()).collect(), classes.iter().map(|name| name.to_string()).collect())
+            },
             show_command_prompt: true,
             show_context_hints: true,
             multi_monitor_support: true,
@@ -336,6 +340,12 @@ impl Preset {
     }
 }
 
+/// Cached keybindings for every built-in preset, built once on first use.
+pub fn preset_keybindings() -> &'static [Vec<(Action, Option<Keybinding>)>] {
+    static CACHED: LazyLock<Vec<Vec<(Action, Option<Keybinding>)>>> = LazyLock::new(|| PRESETS.iter().map(Preset::keybindings).collect());
+    &CACHED
+}
+
 /// "LeftCtrl+Left": modifiers first.
 pub fn keys_text(keys: &BTreeSet<Key>) -> String {
     let ordered = keys.iter().filter(|&&k| keys::is_modifier(k)).chain(keys.iter().filter(|&&k| !keys::is_modifier(k)));
@@ -391,12 +401,12 @@ impl Settings {
         let renamed = |name: &str| RENAMED.iter().find(|(_, new)| new.eq_ignore_ascii_case(name)).and_then(|(old, _)| root.get(&old.to_ascii_lowercase()));
         let get = |name: &str| root.get(&name.to_ascii_lowercase()).or_else(|| renamed(name));
         let mut s = Settings::default();
-        for (name, _, field) in FLAGS {
+        for (name, _, field, _) in FLAGS {
             if let Some(v) = get(name).and_then(Value::as_bool) {
                 *field(&mut s) = v;
             }
         }
-        for &(name, _, field, min, max, _) in NUMBERS {
+        for &(name, _, field, _, min, max, _) in NUMBERS {
             if let Some(v) = get(name).and_then(Value::as_i64) {
                 *field(&mut s) = v.clamp(min as i64, max as i64) as i32;
             }
@@ -406,8 +416,9 @@ impl Settings {
             Some(rules) => s.window_rules = rules.iter().filter_map(parse_rule).collect(),
             // A file from before the rules: its two lists, apps first, never tile what they name.
             None => {
+                let (default_apps, default_classes) = crate::platform::default_never_tiled();
                 let names = |name: &str, usual: &[&str]| get(name).and_then(Value::as_array).map_or(usual.iter().map(|name| name.to_string()).collect(), |list| list.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-                s.window_rules = never_tiled(names("ProcessIgnoreList", NEVER_TILED[0]), names("ClassIgnoreList", NEVER_TILED[1]));
+                s.window_rules = never_tiled(names("ProcessIgnoreList", default_apps), names("ClassIgnoreList", default_classes));
             }
         }
         if let Some(name) = get("LayoutPolicy").and_then(Value::as_str).filter(|name| theme::is_name(name)) {
@@ -424,7 +435,7 @@ impl Settings {
             let name = theme::OLD_NAMES.iter().find(|old| old.0.eq_ignore_ascii_case(name)).map_or(name, |old| old.1);
             s.theme = LOOKS.iter().find(|look| look.1.eq_ignore_ascii_case(name)).map_or(name, |look| look.1).to_string();
         }
-        for (name, _, field) in COLORS {
+        for (name, _, field, _) in COLORS {
             if let Some(color) = get(name).and_then(Value::as_str).and_then(parse_color) {
                 *field(&mut s) = color;
             }
@@ -478,20 +489,19 @@ impl Settings {
             base.retain(|k, _| !k.eq_ignore_ascii_case(name));
             base.insert(name.to_string(), value);
         };
-        let mut copy = self.clone();
-        for (name, _, field) in FLAGS {
-            set(name, Value::from(*field(&mut copy)));
+        for (name, _, _, get) in FLAGS {
+            set(name, Value::from(get(self)));
         }
-        for (name, _, field, ..) in NUMBERS {
-            set(name, Value::from(*field(&mut copy)));
+        for (name, _, _, get, ..) in NUMBERS {
+            set(name, Value::from(get(self)));
         }
         set("ActivationHotkey", Value::from(self.activation_hotkey.as_ref().map_or(ACTIVATION_DISABLED.to_string(), keys_text)));
         set("DragModifier", if self.drag_modifier.is_empty() { Value::Null } else { Value::from(keys_text(&self.drag_modifier)) });
         set("LayoutPolicy", Value::from(self.layout.clone()));
         set("Theme", Value::from(self.theme.clone()));
         set("OutlineCorners", Value::from(CORNERS.iter().find(|c| c.0 == self.outline_corners).map_or("Window", |c| c.1)));
-        for (name, _, field) in COLORS {
-            set(name, Value::from(format!("#{:06X}FF", *field(&mut copy))));
+        for (name, _, _, get) in COLORS {
+            set(name, Value::from(format!("#{:06X}FF", get(self))));
         }
         set("Grid", Value::from(self.grid));
         set("DisplayGrids", Value::Object(self.display_grids.iter().map(|(id, &number)| (id.clone(), Value::from(number))).collect()));
@@ -871,9 +881,9 @@ mod tests {
         }
         crate::prop::check(300, |rng| {
             let mut s = Settings::default();
-            FLAGS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.flip());
-            NUMBERS.iter().for_each(|&(_, _, field, min, max, _)| *field(&mut s) = rng.range(min, max));
-            COLORS.iter().for_each(|(_, _, field)| *field(&mut s) = rng.below(0x100_0000) as u32);
+            FLAGS.iter().for_each(|(_, _, field, _)| *field(&mut s) = rng.flip());
+            NUMBERS.iter().for_each(|&(_, _, field, _, min, max, _)| *field(&mut s) = rng.range(min, max));
+            COLORS.iter().for_each(|(_, _, field, _)| *field(&mut s) = rng.below(0x100_0000) as u32);
             s.layout = ["Auto", "Spiral", "MainAndColumn", "my layout"][rng.below(4)].to_string();
             s.theme = ["Terminal", "System", "my theme", "night-2"][rng.below(4)].to_string();
             s.outline_corners = CORNERS[rng.below(CORNERS.len())].0;

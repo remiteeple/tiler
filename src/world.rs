@@ -56,7 +56,7 @@ pub enum Event {
     Added(WindowId),
     Removed(WindowId),
     StateChanged { hwnd: WindowId, new: WinState, old: WinState },
-    PositionChanged { hwnd: WindowId, new: Rect, old: Rect },
+    PositionChanged { hwnd: WindowId, new: Rect, old: Rect, internal: bool },
     TopmostChanged(WindowId),
     /// The user started / stopped dragging or resizing a window.
     MoveSizeStart(WindowId),
@@ -159,7 +159,7 @@ impl World {
             self.events.push_back(Event::StateChanged { hwnd, new: state, old: old_state });
         }
         if old_position != position {
-            self.events.push_back(Event::PositionChanged { hwnd, new: position, old: old_position });
+            self.events.push_back(Event::PositionChanged { hwnd, new: position, old: old_position, internal: false });
         }
     }
 
@@ -208,8 +208,13 @@ impl World {
 
     /// Dirty-checks every window; some changes (window styles, desktops) raise no events.
     pub fn refresh(&mut self) {
-        let candidates: Vec<WindowId> = std::iter::once(win::foreground()).chain(self.windows.keys().copied()).collect();
-        if let Some(old) = self.vd.update_current(candidates.into_iter()) {
+        let desktop_changed = if self.vd.can_switch() {
+            self.vd.update_current(std::iter::empty())
+        } else {
+            let candidates: Vec<WindowId> = std::iter::once(win::foreground()).chain(self.windows.keys().copied()).collect();
+            self.vd.update_current(candidates.into_iter())
+        };
+        if let Some(old) = desktop_changed {
             self.events.push_back(Event::DesktopChanged { old });
         }
         let mut all = win::top_level_windows();
@@ -260,7 +265,7 @@ impl World {
         }
         if w.position != target {
             let old = std::mem::replace(&mut w.position, target);
-            self.events.push_back(Event::PositionChanged { hwnd, new: target, old });
+            self.events.push_back(Event::PositionChanged { hwnd, new: target, old, internal: true });
         }
     }
 
