@@ -6,9 +6,39 @@ mod input;
 mod overlay;
 pub mod window;
 
-pub use config::ConfigWindow;
+pub use config::NativeConfigHost;
 pub use desktops::Desktops;
 pub use overlay::Overlay;
+
+use super::{Capabilities, Handler, Msg, OsInfo, Timer, WindowEvent};
+
+pub const CAPABILITIES: Capabilities = Capabilities {
+    elevation: true,
+    native_snap: true,
+    autostart: true,
+    window_picker: true,
+};
+
+pub const SUPER_KEY: &str = "Win";
+pub const ALT_KEY: &str = "Alt";
+pub const CTRL_KEY: &str = "Ctrl";
+pub const PRIMARY_MOD: &str = "Ctrl";
+
+pub fn os_info() -> OsInfo {
+    let build = desktops::os_build();
+    OsInfo {
+        name: format!("Windows {} (build {build})", if build >= 22000 { 11 } else { 10 }),
+        elevated: Some(unsafe { IsUserAnAdmin() != 0 }),
+    }
+}
+
+pub fn default_never_tiled() -> (&'static [&'static str], &'static [&'static str]) {
+    (&["Taskmgr"], &["OperationStatusWindow", "RAIL_WINDOW"])
+}
+
+pub fn built_with_platform() -> &'static [(&'static str, &'static str)] {
+    &[("windows-sys", "MIT or Apache-2.0")]
+}
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -28,7 +58,6 @@ use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS
 use windows_sys::Win32::UI::Shell::{IsUserAnAdmin, ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use super::{Handler, Msg, Timer, WindowEvent};
 use crate::tree::WindowId;
 use crate::ui::MenuItem;
 use window::wide;
@@ -198,12 +227,9 @@ pub fn set_timer(timer: Timer, interval: Option<u32>) {
     }
 }
 
-/// What this system calls the key that the core knows as the super key.
-pub const SUPER_KEY: &str = "Win";
-
-/// Aero Snap fights with tiling, so it is off while we run: for this session only, never in the
-/// user's profile. The profile therefore still says what the user wants, and that is what is put
-/// back at the end, also after an earlier run that ended without the chance to (it was killed).
+/// Aero Snap fights with tiling, so it is off while tiling is active: for this session only, never
+/// in the user's profile. When tiling is paused (or tiler exits/crashes), Windows' own snap setting
+/// is restored immediately so tiler never fights the user while paused.
 fn disable_snap() {
     unsafe { SystemParametersInfoW(SPI_SETWINARRANGING, 0, null_mut(), SPIF_SENDCHANGE) };
 }
@@ -211,6 +237,29 @@ fn disable_snap() {
 fn restore_snap() {
     if window::wants_snap() {
         unsafe { SystemParametersInfoW(SPI_SETWINARRANGING, 1, null_mut(), SPIF_SENDCHANGE) };
+    }
+}
+
+/// Syncs OS snap suppression with whether tiling is currently active (not paused).
+pub fn set_tiling_active(active: bool) {
+    if active {
+        disable_snap();
+    } else {
+        restore_snap();
+    }
+}
+
+/// Wakes the low-level input hook thread when `keys::wants_mouse()` changes.
+pub fn wake_input() {
+    input::wake();
+}
+
+/// Whether tiling is currently paused (changes the tray icon to the outlined paused variant).
+static PAUSED: AtomicBool = AtomicBool::new(false);
+
+pub fn set_tray_paused(paused: bool) {
+    if PAUSED.swap(paused, Ordering::Relaxed) != paused {
+        refresh_icon();
     }
 }
 
@@ -225,7 +274,12 @@ fn icon(which: usize) -> HICON {
         let on_taskbar = if window::is_taskbar_light() { crate::theme::ink::on_light(accent) } else { crate::theme::ink::legible(accent) };
         let small = unsafe { GetSystemMetrics(SM_CXSMICON) }.max(16);
         let (size, color) = [(32, on_taskbar), (small, on_taskbar), (small, accent)][which];
-        ICONS[which].store(overlay::logo(size, color) as isize, Ordering::Relaxed);
+        let drawn = if which == 1 && PAUSED.load(Ordering::Relaxed) {
+            overlay::logo_paused(size, color)
+        } else {
+            overlay::logo(size, color)
+        };
+        ICONS[which].store(drawn as isize, Ordering::Relaxed);
     }
     ICONS[which].load(Ordering::Relaxed) as HICON
 }
@@ -264,20 +318,24 @@ pub fn refresh_icon() {
     }
 }
 
-/// Asks for a dark context menu (the tray's), to go with the rest. There is no documented
-/// way: uxtheme exports this by ordinal only, as it has since Windows 10 1903. Without it the menus
-/// simply stay as the system draws them.
-unsafe fn dark_menus() {
+/// Sets native Win32 popup menus (tray and grid context menus) to dark or light mode to match
+/// the active tiler theme (and the OS theme when using System look). Uses uxtheme ordinals 135
+/// (`SetPreferredAppMode`: 2 = ForceDark, 3 = ForceLight) and 136 (`FlushMenuThemes`) on Windows 10 1903+.
+pub fn set_menu_dark(dark: bool) {
     if desktops::os_build() < 18362 {
         return;
     }
-    let uxtheme = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide("uxtheme.dll").as_ptr());
-    // 135: SetPreferredAppMode (2 = always dark); 136: FlushMenuThemes.
-    if let Some(set_preferred_app_mode) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(uxtheme, 135 as *const u8) {
-        std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(set_preferred_app_mode)(2);
-    }
-    if let Some(flush_menu_themes) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(uxtheme, 136 as *const u8) {
-        flush_menu_themes();
+    unsafe {
+        let uxtheme = windows_sys::Win32::System::LibraryLoader::LoadLibraryW(wide("uxtheme.dll").as_ptr());
+        if uxtheme.is_null() {
+            return;
+        }
+        if let Some(set_preferred_app_mode) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(uxtheme, 135 as *const u8) {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(i32) -> i32>(set_preferred_app_mode)(if dark { 2 } else { 3 });
+        }
+        if let Some(flush_menu_themes) = windows_sys::Win32::System::LibraryLoader::GetProcAddress(uxtheme, 136 as *const u8) {
+            flush_menu_themes();
+        }
     }
 }
 
@@ -332,7 +390,23 @@ pub fn config_dir() -> PathBuf {
 
 /// Opens a file or folder with whatever the user has associated with it.
 pub fn open_path(path: &Path) {
-    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    unsafe {
+        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(&path.to_string_lossy()).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Opens a URL in the user's default web browser.
+pub fn open_url(url: &str) {
+    unsafe {
+        ShellExecuteW(null_mut(), wide("open").as_ptr(), wide(url).as_ptr(), null(), null(), SW_SHOWNORMAL);
+    }
+}
+
+/// Restarts tiler (launched via explorer.exe so an elevated instance drops back to standard user privileges if desired).
+pub fn restart_self() {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = std::process::Command::new("explorer").arg(exe).spawn();
+    }
 }
 
 /// Shows a file in the file browser, selected; where there is no such file yet, the folder it would be in.
@@ -414,7 +488,7 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
         }));
         disable_snap();
         window::unsquare_all(); // corners an earlier run had no chance to give back
-        dark_menus();
+        set_menu_dark(true);
 
         let mut handler = make();
         TASKBAR_CREATED.store(RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()), Ordering::Relaxed);
@@ -438,13 +512,37 @@ pub fn run<H: Handler>(make: impl FnOnce() -> H) {
 
         let mut msg: MSG = std::mem::zeroed();
         'running: while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            // Esc in a text box of the settings window is meant for the window: out of the editor, or closed.
-            // So are the keys that go from row to row, or to another page, in a box of one line.
-            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP};
+            // Native keyboard shortcuts inside child EDIT controls of the settings window:
+            // - Ctrl+A selects all (Win32 EDIT omits it by default)
+            // - Ctrl+Backspace deletes the previous word instead of inserting a 0x7F box character
+            // - Ctrl+F focuses search, Ctrl+S applies in the multiline editor
+            // - Esc (and single-line Up/Down/Return/Tab) return control to the settings window.
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_TAB, VK_UP};
             let style = GetWindowLongW(msg.hwnd, GWL_STYLE) as u32;
-            let leaves = |key: u16| key == VK_ESCAPE || style & ES_MULTILINE as u32 == 0 && [VK_UP, VK_DOWN, VK_RETURN, VK_TAB].contains(&key);
-            if msg.message == WM_KEYDOWN && style & WS_CHILD != 0 && leaves(msg.wParam as u16) {
-                msg.hwnd = GetParent(msg.hwnd);
+            if style & WS_CHILD != 0 {
+                if msg.message == WM_CHAR && msg.wParam == 0x7F {
+                    continue; // swallow Ctrl+Backspace DEL control character
+                }
+                if msg.message == WM_KEYDOWN {
+                    let key = msg.wParam as u16;
+                    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                    let multiline = style & ES_MULTILINE as u32 != 0;
+                    if ctrl && key == 0x41 /* A */ {
+                        SendMessageW(msg.hwnd, 0x00B1 /* EM_SETSEL */, 0, -1);
+                        continue;
+                    }
+                    if ctrl && key == VK_BACK && !multiline {
+                        config::delete_prev_word(msg.hwnd);
+                        continue;
+                    }
+                    let leaves = key == VK_ESCAPE
+                        || (ctrl && key == 0x46 /* F */)
+                        || (ctrl && multiline && key == 0x53 /* S */)
+                        || (!multiline && [VK_UP, VK_DOWN, VK_RETURN, VK_TAB].contains(&key));
+                    if leaves {
+                        msg.hwnd = GetParent(msg.hwnd);
+                    }
+                }
             }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

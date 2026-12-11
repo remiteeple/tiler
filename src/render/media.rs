@@ -550,7 +550,7 @@ impl Scene {
         let (theme, interaction) = (&self.theme, self.drag.is_some() || self.seam.is_some());
         let (inset, width) = (4, theme.focus_border_width);
         let tile_radius = theme.focus_radius.unwrap_or(if theme::rounded(&self.settings, true) { 8 } else { 0 });
-        let card = |r: Rect, width: i32, fill: u8| Frame { rect: grown(r, -inset), color: theme.preview_border, width, radius: tile_radius, fill, opacity: 255, icon: None };
+        let card = |r: Rect, width: i32, fill: u8| Frame { rect: grown(r, -inset), color: theme.preview_border, width, radius: tile_radius, fill, opacity: 255, icon: None, scale: 1.0 };
         let mut wanted: Vec<Frame> = Vec::new();
         let preview = self.drag.as_ref().and_then(|drag| Some((drag.preview.as_ref()?, self.time - drag.aimed_since >= 0.15)));
         if let Some((preview, settled)) = preview {
@@ -569,7 +569,7 @@ impl Scene {
             None => shows_focus.then(focus).flatten().map(|rect| {
                 // It runs outside the window, its corners wider by its thickness.
                 let radius = theme.focus_radius.unwrap_or(CORNER).max(0);
-                Frame { rect: grown(rect, width.max(1)), color: theme.focus_border, width, radius: if radius > 0 { radius + width } else { 0 }, fill: 0, opacity: 255, icon: None }
+                Frame { rect: grown(rect, width.max(1)), color: theme.focus_border, width, radius: if radius > 0 { radius + width } else { 0 }, fill: 0, opacity: 255, icon: None, scale: 1.0 }
             }),
         };
         for glide in self.cards.iter_mut().flatten() {

@@ -20,6 +20,14 @@ pub struct Frame {
     pub opacity: u8,
     /// Shown in its middle: of a drop preview, the window that will be there.
     pub icon: Option<WindowId>,
+    /// DPI scaling of the display this frame is on (<= 0.0 falls back to the overlay's default).
+    pub scale: f64,
+}
+
+impl Frame {
+    pub fn effective_scale(&self, fallback: f64) -> f64 {
+        if self.scale > 0.0 { self.scale } else { fallback }
+    }
 }
 
 /// An outline on its way to where it should be. It eases towards its target a little every frame, so a
@@ -123,7 +131,7 @@ mod tests {
 
     #[test]
     fn outlines_glide_and_can_be_retargeted() {
-        let frame = |left| Frame { rect: Rect::new(left, 0, left + 100, 100), color: 0, width: 2, radius: 8, fill: 0, opacity: 255, icon: None };
+        let frame = |left| Frame { rect: Rect::new(left, 0, left + 100, 100), color: 0, width: 2, radius: 8, fill: 0, opacity: 255, icon: None, scale: 1.0 };
         let mut glide = Glide::new(frame(0));
         assert_eq!(0, glide.frame().opacity);
         assert!(!glide.step(0.004) && (1..255).contains(&glide.frame().opacity), "fading in");
@@ -145,11 +153,54 @@ pub type ToastRow = (String, String);
 /// An entry of a pop-up menu: id, label, checked, and whether it can be chosen (else greyed). `None` is a separator.
 pub type MenuItem<'a> = Option<(usize, &'a str, bool, bool)>;
 
+/// What the user did to the settings window; translated from native input by each platform's `ConfigHost`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfigEvent {
+    Nav(usize),
+    /// The row's main action: flip a toggle, take the next choice, ask for new keys, pick a colour.
+    Primary(usize),
+    Back(usize),
+    Forward(usize),
+    Clear(usize),
+    /// The tag of a row: a keybinding's "direct", a rule's on or off.
+    Direct(usize),
+    Reset,
+    Close,
+    Search,
+    /// What is typed in a text box of the open rule changed (`commit: false`), or the box lost focus (`commit: true`).
+    RuleTyped { commit: bool },
+    /// The eyedropper came back with a window (0 if cancelled).
+    Picked(WindowId),
+    /// A button of the editor: 0 leaves it, 1 discards changes, 2 applies what was typed.
+    Edit(u8),
+    /// The path below the editor: reveal the file in the OS file manager.
+    RevealFile,
+    /// The settings window came to the front: refresh displays, clipboard and open windows.
+    Activated,
+    /// The settings window lost focus: cancel any pending key capture.
+    Deactivated,
+    /// The grid picture finished a click or drag.
+    GridChanged,
+    /// A tool of the grid page (index in `render::settings::TOOLS`).
+    Tool(usize),
+    /// A display was chosen on the grid page (index from 0).
+    Display(usize),
+    /// Context menu of the grid page: bit 0 = cell tools included, bit 1 = keyboard placement.
+    Menu(u8),
+    /// Undo (redo: false) or redo (redo: true) on the grid or rules page.
+    Undo { redo: bool },
+    /// Move a rule up (down: false) or down (down: true).
+    Order { row: usize, down: bool },
+    /// A grid thumbnail was clicked (0 for none).
+    ChooseGrid(usize),
+    /// The window moved to a display with a new DPI (scaling * 1000, rounded).
+    DpiChanged(u32),
+}
+
 /// What the user did to the settings window.
 #[derive(Debug)]
 pub enum UiEvent {
-    /// Something happened in the settings window; meaningful only to `ConfigWindow::on_event`.
-    Config(usize, u32),
+    Config(ConfigEvent),
 }
 
 /// What the settings window wants after an event.

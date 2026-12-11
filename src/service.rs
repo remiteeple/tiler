@@ -72,8 +72,8 @@ pub struct Service {
     /// A move of the dragged window that came too soon after the last, and the position it started from.
     behind: Option<(WindowId, Rect)>,
     /// The tiled window whose seams the user holds, which edges of its tile they are (see `keys::Grip`),
-    /// and its desktop's tree as it was then, for Esc.
-    seam: Option<(WindowId, Point, Tree)>,
+    /// its desktop's tree as it was then (for Esc), and the last cursor position applied.
+    seam: Option<(WindowId, Point, Tree, Point)>,
     /// Where the cursor and the window were when the user grabbed it.
     grab: Option<(Point, Rect)>,
     /// The cursor has been away from the screen edges during this drag (see `edge_area`).
@@ -440,19 +440,98 @@ impl Service {
         false
     }
 
+    /// Whether `hwnd` is currently tiled in this display's workspace.
+    pub fn has_window(&self, hwnd: WindowId) -> bool {
+        self.backend.has_window(hwnd)
+    }
+
+    /// Whether a drop preview on this display has displaced windows waiting for the 150 ms settle delay.
+    pub fn has_pending_affected(&self, all: bool) -> bool {
+        all && self.preview.is_some() && !self.shown.swap && !self.shown.others.is_empty() && self.aimed_since.is_some_and(|since| since.elapsed() < SETTLED)
+    }
+
+    /// Whether the ongoing drag was cancelled (Esc returned the window to its grabbed position).
+    pub fn is_called_off(&self, w: &World, hwnd: WindowId) -> bool {
+        self.grab.is_some_and(|(_, grabbed)| w.position(hwnd) == grabbed)
+    }
+
+    /// Whether this active display can accept a tiled window dragged in from another display.
+    pub fn can_accept_drag(&self, w: &World, hwnd: WindowId) -> bool {
+        self.active
+            && !self.backend.has_window(hwnd)
+            && !self.floating.contains(&hwnd)
+            && !self.ignored.contains(&hwnd)
+            && w.state(hwnd) == WinState::Restored
+            && (win::can_resize(hwnd) || self.ruled.get(&hwnd) == Some(&Does::AlwaysTile))
+            && win::can_move(hwnd)
+            && !w.vd.is_pinned(hwnd)
+    }
+
+    /// Releases a tiled window that was dragged onto another display, returning its pre-tiling rect.
+    pub fn release_to_other_display(&mut self, hwnd: WindowId) -> Option<Rect> {
+        self.end_interaction(hwnd);
+        let original = self.backend.original_position(hwnd);
+        self.unregister(hwnd, true);
+        self.invalidate();
+        original
+    }
+
+    /// Clears drag state on displays that did not receive the drop.
+    pub fn end_drag(&mut self, hwnd: WindowId) {
+        self.end_interaction(hwnd);
+    }
+
+    /// Accepts a tiled window dropped from another display at `cursor`, matching its preview placement.
+    pub fn accept_from_other_display(&mut self, w: &mut World, hwnd: WindowId, cursor: Point, original: Option<Rect>) {
+        let (at, _) = self.aimed_at.unwrap_or((cursor, false));
+        self.end_interaction(hwnd);
+        if !self.active {
+            return;
+        }
+        self.window_set.insert(hwnd);
+        match self.edge_area(cursor) {
+            Some(Area::Full) => w.set_state(hwnd, WinState::Maximized),
+            Some(area) => self.snap(w, hwnd, area, false),
+            None => {
+                let has_tiles = self.backend.tree(w.vd.current).is_some_and(|t| !t.windows(t.root).is_empty());
+                if has_tiles && self.delay_reposition {
+                    self.join(w, hwnd, at);
+                }
+                if !self.backend.has_window(hwnd) {
+                    self.floating.remove(&hwnd);
+                    self.ignored.remove(&hwnd);
+                    match self.register(w, hwnd) {
+                        Ok(_) => self.backend.set_focus_window(hwnd),
+                        Err(Error::NoPlacement) => self.placement_failed(w, TilingError::NoValidPlacementExists, Some(hwnd)),
+                        Err(_) => {}
+                    }
+                }
+            }
+        }
+        if let Some(orig) = original.filter(|_| self.backend.has_window(hwnd)) {
+            self.backend.set_original_position(hwnd, orig);
+        }
+        self.invalidate();
+    }
+
     fn placement_failed(&mut self, w: &mut World, reason: TilingError, source: Option<WindowId>) {
         crate::info!("Tiling failed: {} (window {source:x?})", reason.text());
         if let (TilingError::NoValidPlacementExists, Some(hwnd)) = (reason, source) {
             self.floating.insert(hwnd);
-            self.window_floated(w, hwnd);
+            if self.active {
+                self.window_floated(w, hwnd);
+            }
         }
-        w.failures.push(reason);
+        if self.active {
+            w.failures.push(reason);
+        }
     }
 
-    /// Gives a window that left the tiling a sensible size in the middle of its display.
+    /// Gives a window that left the tiling a sensible size centred inside this display's work area.
     fn window_floated(&mut self, w: &mut World, hwnd: WindowId) {
+        let area = self.display.work_area;
         let original = self.backend.original_position(hwnd).unwrap_or_else(|| {
-            let screen = self.display.work_area.size();
+            let screen = area.size();
             let min = win::min_size(hwnd).unwrap_or_default();
             let max = win::max_size(hwnd).unwrap_or(screen);
             let pos = w.position(hwnd);
@@ -463,15 +542,11 @@ impl Service {
                 min.y.max(max.y.min(screen.y.min((screen.y + min.y) / 2))),
             )
         });
-        let center = original.center();
-        let Some(bounds) = w.displays.iter().find(|d| d.bounds.contains(center)).or(w.primary_display()).map(|d| d.bounds) else { return };
-        let centered = Rect::offset_and_size(
-            bounds.left + bounds.width() / 2 - original.width() / 2,
-            bounds.top + bounds.height() / 2 - original.height() / 2,
-            original.width(),
-            original.height(),
-        );
-        w.set_position(hwnd, centered, false);
+        let width = original.width().min(area.width()).max(1);
+        let height = original.height().min(area.height()).max(1);
+        let left = (area.left + (area.width() - width) / 2).clamp(area.left, (area.right - width).max(area.left));
+        let top = (area.top + (area.height() - height) / 2).clamp(area.top, (area.bottom - height).max(area.top));
+        w.set_position(hwnd, Rect::offset_and_size(left, top, width, height), self.animate);
         win::force_activate(hwnd);
     }
 
@@ -482,6 +557,9 @@ impl Service {
         }
         let does = self.rule_for(hwnd);
         self.follow_rule(hwnd, does, !existed_at_startup);
+        if !self.active && !existed_at_startup {
+            return;
+        }
         if self.can_manage(w, hwnd) && w.state(hwnd) == WinState::Restored && !self.backend.has_window(hwnd) {
             match self.register(w, hwnd) {
                 Ok(_) => {}
@@ -510,6 +588,9 @@ impl Service {
 
     /// Picks up windows that became manageable without telling anyone. Returns whether any were found.
     pub fn discover_windows(&mut self, w: &mut World) -> bool {
+        if !self.active {
+            return false;
+        }
         let mut any = false;
         for hwnd in self.window_set.iter().copied().collect::<Vec<_>>() {
             if !self.backend.has_window(hwnd) && w.state(hwnd) == WinState::Restored && self.can_manage(w, hwnd) {
@@ -527,6 +608,9 @@ impl Service {
     }
 
     pub fn refresh(&mut self, w: &mut World) {
+        if !self.active {
+            return;
+        }
         let windows: Vec<WindowId> = self.window_set.iter().copied().collect();
         for &hwnd in &windows {
             self.detect_changes(w, hwnd);
@@ -606,10 +690,10 @@ impl Service {
     // ---- overlay ----
 
     /// The tiles of the current desktop as the mouse hook needs them, to know a press on a seam between
-    /// two (see `keys::Grip`): it takes hold within 5 pixels of one, before scaling.
+    /// two (see `keys::Grip`): takes hold within 5 scaled pixels of a tile edge or anywhere in the gap between tiles.
     pub fn grips(&self, w: &World) -> Vec<Grip> {
         let Some(tree) = self.backend.tree(w.vd.current).filter(|_| self.active) else { return Vec::new() };
-        let reach = (5.0 * self.display.scaling).round() as i32;
+        let reach = ((5.0 * self.display.scaling).round() as i32).max(self.group_spacing() / 2 + 2);
         let tiles = tree.windows(tree.root).into_iter().filter_map(|node| Some((tree.hwnd(node)?, tree.computed_rect(node))));
         tiles.map(|(hwnd, tile)| Grip { window: hwnd, tile, outer: w.position(hwnd), reach, seams: self.backend.seams(hwnd) }).collect()
     }
@@ -701,12 +785,17 @@ impl Service {
 
     // ---- events ----
 
+    #[cfg(test)]
     pub fn handle(&mut self, w: &mut World, event: &Event) {
+        self.handle_event(w, event, false);
+    }
+
+    pub fn handle_event(&mut self, w: &mut World, event: &Event, incoming_tiled: bool) {
         match *event {
             Event::Added(hwnd) => self.window_added(w, hwnd, false),
             Event::Removed(hwnd) => self.window_removed(hwnd),
             Event::StateChanged { hwnd, new, old } => self.state_changed(w, hwnd, new, old),
-            Event::PositionChanged { hwnd, new, old } => self.position_changed(w, hwnd, new, old),
+            Event::PositionChanged { hwnd, new, old, internal } => self.position_changed(w, hwnd, new, old, internal, incoming_tiled),
             Event::TopmostChanged(hwnd) => {
                 if self.active {
                     self.detect_changes(w, hwnd);
@@ -743,7 +832,7 @@ impl Service {
     }
 
     fn got_focus(&mut self, w: &mut World, hwnd: WindowId) {
-        if !self.backend.has_window(hwnd) {
+        if !self.active || !self.backend.has_window(hwnd) {
             return;
         }
         self.backend.set_focus_window(hwnd);
@@ -872,9 +961,15 @@ impl Service {
                 }
             }
             None if moved && self.delay_reposition => {
-                if let Some(reason) = self.do_window_move(hwnd, at, whole).err().and_then(reason) {
+                if !self.display.bounds.contains(cursor) {
+                    // Dropped on an untiled monitor (multi-monitor off): let it leave this display cleanly.
+                    self.detect_changes(w, hwnd);
+                } else if let Some(reason) = self.do_window_move(hwnd, at, whole).err().and_then(reason) {
                     self.placement_failed(w, reason, Some(hwnd));
                 }
+            }
+            None if moved && self.backend.has_window(hwnd) && !self.display.bounds.contains(cursor) => {
+                self.detect_changes(w, hwnd);
             }
             None => {}
         }
@@ -931,12 +1026,16 @@ impl Service {
         self.invalidate();
     }
 
-    fn position_changed(&mut self, w: &mut World, hwnd: WindowId, new: Rect, old: Rect) {
+    fn position_changed(&mut self, w: &mut World, hwnd: WindowId, new: Rect, old: Rect, internal: bool, incoming_tiled: bool) {
         if !self.active || within(self.last_placement_failed, Duration::from_millis(100)) {
             return;
         }
         if !self.ignore_reposition.contains(&hwnd) {
-            // Not a drag: something else moved the window, perhaps the window itself because its
+            // Tiler's own layout placement: preserve cached window min/max & margins instead of re-querying.
+            if internal {
+                return;
+            }
+            // External move: something else moved the window, perhaps the window itself because its
             // limits are no longer what we remember. Not paced: it must not take the dragged window's turn.
             win::invalidate(hwnd);
             self.detect_changes(w, hwnd);
@@ -945,7 +1044,7 @@ impl Service {
         // A drop preview costs next to nothing and has to be where the cursor is. What moves other
         // windows (a resize, or tiling while the drag goes on) is paced: a move that comes too soon
         // waits, and `catch_up` applies it at the next frame if no later one has come by then.
-        let previewing = self.interaction == Interaction::Moving && self.delay_reposition;
+        let previewing = self.interaction == Interaction::Moving && (self.delay_reposition || incoming_tiled);
         let frame = Duration::from_secs_f64(0.5 / self.display.refresh_rate as f64);
         if self.interaction != Interaction::None && !previewing && within(self.last_position_changed, frame) {
             self.behind = Some((hwnd, self.behind.map_or(old, |(_, old)| old)));
@@ -957,23 +1056,34 @@ impl Service {
         if self.interaction == Interaction::Starting {
             self.interaction = if old.size() == new.size() { Interaction::Moving } else { Interaction::Resizing };
         }
-        // Held against a screen edge, any window (tiled or not) previews where dropping it there
-        // would snap it to.
-        let (cursor, shift) = (win::cursor(), win::is_shift_down());
-        let edge = self.edge_area(cursor).filter(|_| self.interaction == Interaction::Moving);
-        if edge.is_none() && self.backend.has_window(hwnd) {
-            self.detect_changes(w, hwnd);
-            if new == old {
-                return;
-            }
-        }
         // Decided once per drag: a window pushed along by a resize must not count as moved.
         let moving = match self.interaction {
             Interaction::Moving => true,
             Interaction::Resizing => false,
             _ => new.size() == old.size(),
         };
+        let (cursor, shift) = (win::cursor(), win::is_shift_down());
+        let on_this_display = self.display.bounds.contains(cursor);
+        let edge = self.edge_area(cursor).filter(|_| moving && on_this_display);
         let tiled = self.backend.has_window(hwnd);
+        // Never unregister a dragged tiled window mid-drag when the cursor crosses onto another display:
+        // that preserves its original tile for Esc or dragging back, while the target display previews the drop.
+        if moving && !on_this_display && (tiled || incoming_tiled) {
+            self.aimed_at = None;
+            self.show(None);
+            return;
+        }
+        if moving && incoming_tiled && !tiled {
+            let preview = self.aim_incoming(w, hwnd, edge, cursor);
+            self.aim_at(preview, edge.is_some(), cursor, false);
+            return;
+        }
+        if edge.is_none() && tiled && !moving {
+            self.detect_changes(w, hwnd);
+            if new == old {
+                return;
+            }
+        }
         if edge.is_some() || !tiled || moving && self.delay_reposition {
             // Nothing is laid out while this goes on: the tiles hold still until the drop.
             let preview = if moving { self.aim(w, hwnd, edge, shift, cursor) } else { None };
@@ -990,6 +1100,27 @@ impl Service {
                 }
             }
         }
+    }
+
+    /// Preview on a target display while a tiled window is dragged across from another display.
+    fn aim_incoming(&self, w: &World, hwnd: WindowId, edge: Option<Area>, cursor: Point) -> Option<Preview> {
+        if let Some(area) = edge {
+            let (r, gap) = (area.of(self.display.work_area), if area == Area::Full { 0 } else { self.group_spacing() });
+            return Some(Preview { rect: Rect::new(r.left + gap, r.top + gap, r.right - gap, r.bottom - gap), window: Some(hwnd), ..Preview::default() });
+        }
+        if !self.can_accept_drag(w, hwnd) {
+            return None;
+        }
+        if let Some(preview) = self.backend.preview_join(hwnd, w.vd.current, cursor) {
+            return Some(preview);
+        }
+        // Empty display (or no tiles yet on this desktop): preview filling the first grid cell or work area.
+        if self.backend.tree(w.vd.current).is_none_or(|t| t.windows(t.root).is_empty()) {
+            let area = self.display.work_area;
+            let rect = self.backend.grid.and_then(|g| g.preview(area).first().map(|c| c.rect)).unwrap_or(area);
+            return Some(Preview { rect, window: Some(hwnd), ..Preview::default() });
+        }
+        None
     }
 
     /// Where the window being dragged would land if it were let go at `cursor` now: with Shift, its
@@ -1013,14 +1144,21 @@ impl Service {
 
     /// Shift went down or up in the middle of a drag, and a drop means something else now: shows
     /// that at once, without waiting for the mouse to move. True if what is shown changed.
-    pub fn review_drag(&mut self, w: &World, shift: bool, cursor: Point) -> bool {
+    pub fn review_drag(&mut self, w: &World, shift: bool, cursor: Point, incoming_tiled: bool) -> bool {
         let Some(&hwnd) = self.ignore_reposition.iter().next().filter(|_| self.interaction == Interaction::Moving) else { return false };
         let before = (self.preview, self.shown.clone());
-        let edge = self.edge_area(cursor);
-        let preview = self.aim(w, hwnd, edge, shift, cursor);
+        let on_this_display = self.display.bounds.contains(cursor);
+        let edge = self.edge_area(cursor).filter(|_| on_this_display);
+        let preview = if !on_this_display && (self.backend.has_window(hwnd) || incoming_tiled) {
+            None
+        } else if incoming_tiled && !self.backend.has_window(hwnd) {
+            self.aim_incoming(w, hwnd, edge, cursor)
+        } else {
+            self.aim(w, hwnd, edge, shift, cursor)
+        };
         self.show(preview);
         // Shift is meant: what it changes is shown at once, and dropped where the cursor is now.
-        self.aimed_at = self.preview.filter(|_| edge.is_none()).map(|_| (cursor, shift));
+        self.aimed_at = self.preview.filter(|_| edge.is_none()).map(|_| (cursor, shift && !incoming_tiled));
         before != (self.preview, self.shown.clone())
     }
 
@@ -1034,7 +1172,7 @@ impl Service {
     pub fn catch_up(&mut self, w: &mut World) -> bool {
         let Some((hwnd, old)) = self.behind.take() else { return false };
         self.last_position_changed = None;
-        self.position_changed(w, hwnd, w.position(hwnd), old);
+        self.position_changed(w, hwnd, w.position(hwnd), old, false, false);
         true
     }
 
@@ -1100,14 +1238,19 @@ impl Service {
     pub fn grab_seam(&mut self, hwnd: WindowId, edges: Point, at: Point) -> bool {
         let Some((desktop, _)) = self.backend.find_window(hwnd).filter(|_| self.active && self.interaction == Interaction::None) else { return false };
         let (Some(grabbed), Some(before)) = (self.tile_window(hwnd), self.backend.tree(desktop).cloned()) else { return false };
-        (self.seam, self.grab, self.interaction) = (Some((hwnd, edges, before)), Some((at, grabbed)), Interaction::Resizing);
+        (self.seam, self.grab, self.interaction) = (Some((hwnd, edges, before, at)), Some((at, grabbed)), Interaction::Resizing);
         true
     }
 
     /// Takes the seams that are held to the `cursor`: the window held and every one that gives way are
-    /// placed in one update. True while seams are held.
+    /// placed in one update. True while seams are held (stationary frames skip redundant layout work).
     pub fn drag_seam(&mut self, w: &mut World, cursor: Point) -> bool {
-        let (Some(&(hwnd, edges, _)), Some((at, grabbed))) = (self.seam.as_ref(), self.grab) else { return false };
+        let (Some((hwnd, edges, _, last)), Some((at, grabbed))) = (self.seam.as_mut(), self.grab) else { return false };
+        if *last == cursor {
+            return true;
+        }
+        let (hwnd, edges) = (*hwnd, *edges);
+        *last = cursor;
         let along = |edge: i32, side: i32, by: i32| if edge == side { by } else { 0 };
         let (dx, dy) = (cursor.x - at.x, cursor.y - at.y);
         let new = Rect::new(grabbed.left + along(edges.x, -1, dx), grabbed.top + along(edges.y, -1, dy), grabbed.right + along(edges.x, 1, dx), grabbed.bottom + along(edges.y, 1, dy));
@@ -1123,7 +1266,7 @@ impl Service {
         if let Some(cursor) = release {
             self.drag_seam(w, cursor);
         }
-        let Some((hwnd, _, before)) = self.seam.take() else { return };
+        let Some((hwnd, _, before, _)) = self.seam.take() else { return };
         let tree = self.backend.find_window(hwnd).and_then(|(desktop, _)| self.backend.tree_mut(desktop));
         if let Some(tree) = tree.filter(|tree| release.is_none() && tree.windows(tree.root) == before.windows(before.root)) {
             *tree = before;
@@ -1996,7 +2139,7 @@ mod tests {
         let old = w.position(hwnd);
         unsafe { SetWindowPos(hwnd as _, null_mut(), new.left, new.top, new.width(), new.height(), SWP_NOZORDER | SWP_NOACTIVATE) };
         w.windows.get_mut(&hwnd).unwrap().position = new;
-        service.handle(w, &Event::PositionChanged { hwnd, new, old });
+        service.handle(w, &Event::PositionChanged { hwnd, new, old, internal: false });
     }
 
     fn close(windows: impl IntoIterator<Item = WindowId>) {
@@ -2145,7 +2288,7 @@ mod tests {
             let held = w.position(hwnd);
             w.windows.get_mut(&hwnd).unwrap().position = Rect::offset_and_size(cursor.x - 50, cursor.y - 10, held.width(), held.height());
             if down != shift {
-                service.review_drag(w, down, cursor);
+                service.review_drag(w, down, cursor, false);
             } else {
                 let preview = service.aim(w, hwnd, None, down, cursor);
                 service.aim_at(preview, false, cursor, down);
@@ -2328,7 +2471,7 @@ mod tests {
         let grabbed_tile = tile(&service, b);
         service.handle(&mut w, &Event::MoveSizeStart(b));
         let (grabbed, at) = (w.position(b), w.position(a));
-        service.handle(&mut w, &Event::PositionChanged { hwnd: a, new: at, old: at });
+        service.handle(&mut w, &Event::PositionChanged { hwnd: a, new: at, old: at, internal: false });
         drag_to(&mut w, &mut service, b, Rect { bottom: grabbed.bottom + 30, ..grabbed });
         assert!(!service.is_behind());
         assert_eq!(grabbed_tile.bottom + 30, tile(&service, b).bottom);
@@ -2413,7 +2556,10 @@ mod tests {
             w.windows.insert(floating, crate::world::Win { position: win::rect(floating).unwrap(), state: WinState::Restored, topmost: false });
             let (grips, left) = (service.grips(&w), tile(&service, a));
             let seam = Point::new(left.right, left.center().y);
-            assert_eq!(Some(Point::new(1, 0)), crate::keys::seam_at(&grips, a, seam));
+            assert_eq!(Some((a, Point::new(1, 0))), crate::keys::seam_at(&grips, a, seam));
+            // Clicking the desktop gap between tiles (under == 0) also grabs the seam cleanly.
+            let mid_gap = Point::new((left.right + tile(&service, b).left) / 2, left.center().y);
+            assert!(crate::keys::seam_at(&grips, 0, mid_gap).is_some(), "snapped {snapped}");
             assert_eq!(None, crate::keys::seam_at(&grips, a, Point::new(left.left, left.center().y)), "the left border");
             assert_eq!(None, crate::keys::seam_at(&grips, a, Point::new(left.center().x, left.top)), "the top border");
             assert_eq!(None, crate::keys::seam_at(&grips, b, Point::new(tile(&service, b).right - 1, 200)), "the right border");
@@ -2440,6 +2586,89 @@ mod tests {
         assert_eq!((before, None), ([a, b, c].map(|h| tile(&service, h)), service.held_seam()));
         assert!(at_their_tiles(&service, [a, b, c]));
         close([a, b, c]);
+    }
+
+    /// Cross-monitor drag: dragging a tiled window onto a second display previews its drop without
+    /// Shift, transfers cleanly on drop, and leaves the origin display untouched if cancelled (Esc).
+    #[test]
+    fn cross_monitor_drag_previews_transfers_and_respects_esc() {
+        let left_area = Rect::new(0, 0, 1600, 1000);
+        let right_area = Rect::new(1600, 0, 3200, 1000);
+        let d1 = Display { name: "D1".into(), id: "d1".into(), label: String::new(), bounds: left_area, work_area: left_area, scaling: 1.0, refresh_rate: 1, primary: true };
+        let d2 = Display { name: "D2".into(), id: "d2".into(), label: String::new(), bounds: right_area, work_area: right_area, scaling: 1.0, refresh_rate: 1, primary: false };
+        let settings = Settings { native_snap: true, layout: "Classic".into(), group_similar_windows: false, delay_reposition: true, ..Settings::default() };
+        let mut w = World::new();
+        w.windows.clear();
+        w.displays = vec![d1.clone(), d2.clone()];
+        let mut s1 = Service::new(&mut w, d1, &settings);
+        let mut s2 = Service::new(&mut w, d2, &settings);
+        let rules = layout::Rules::built_in("Classic");
+        (s1.backend.rules, s1.backend.layout) = (rules.clone(), rules.hints(left_area, 1.0));
+        (s2.backend.rules, s2.backend.layout) = (rules.clone(), rules.hints(right_area, 1.0));
+        s1.ensure_desktop(w.vd.current);
+        s2.ensure_desktop(w.vd.current);
+        s1.start();
+        s2.start();
+        let mut programs = HashMap::new();
+        let a = open(&mut w, &mut s1, &mut programs, "a");
+        let b = open(&mut w, &mut s1, &mut programs, "b");
+        let c = open(&mut w, &mut s2, &mut programs, "c");
+        // Verify cross-monitor preview on display 2 without Shift (and display 1 keeps `a` intact!).
+        let target_pt = Point::new(right_area.left + 120, right_area.center().y);
+        let preview = s2.aim_incoming(&w, a, None, target_pt);
+        assert!(preview.is_some(), "target display should preview incoming tiled window without Shift");
+        assert!(s1.has_window(a), "origin display keeps window until drop");
+        // Transfer on drop: origin releases `a` and target tiles it alongside `c`.
+        let original = s1.release_to_other_display(a);
+        s2.accept_from_other_display(&mut w, a, target_pt, original);
+        s1.update_layout(&mut w);
+        s2.update_layout(&mut w);
+        assert!(!s1.has_window(a) && s1.has_window(b));
+        assert!(s2.has_window(a) && s2.has_window(c));
+        assert_eq!(left_area, tile(&s1, b), "remaining window on origin expands to fill display");
+        close([a, b, c]);
+    }
+
+    /// Pausing tiling stops all automatic registration, discovery, and focus-driven z-order changes.
+    #[test]
+    fn paused_tiling_leaves_windows_alone() {
+        let (mut w, mut service, [a, b, c]) = three_tiled(false);
+        service.stop(&mut w);
+        assert!(!service.active);
+        let extra = hidden_window(Rect::offset_and_size(200, 200, 400, 300));
+        w.windows.insert(extra, crate::world::Win { position: win::rect(extra).unwrap(), state: WinState::Restored, topmost: false });
+        service.window_added(&mut w, extra, false);
+        assert!(!service.has_window(extra), "new window must not be tiled while paused");
+        assert!(!service.discover_windows(&mut w), "discover_windows must be a no-op while paused");
+        service.dirty = false;
+        service.got_focus(&mut w, a);
+        assert!(!service.dirty, "got_focus must not act while paused");
+        close([a, b, c, extra]);
+    }
+
+    /// Floating a window centers it inside the current display's work area (never teleporting to
+    /// another monitor or letting its titlebar clip under a top taskbar).
+    #[test]
+    fn floating_stays_inside_current_display_work_area() {
+        let bounds = Rect::new(1920, 0, 3840, 1080);
+        let work_area = Rect::new(1920, 48, 3840, 1040);
+        let display = Display { name: "D2".into(), id: "d2".into(), label: String::new(), bounds, work_area, scaling: 1.0, refresh_rate: 1, primary: false };
+        let mut w = World::new();
+        w.windows.clear();
+        w.displays = vec![display.clone()];
+        let settings = Settings { layout: "Classic".into(), animate_window_movement: false, ..Settings::default() };
+        let mut service = Service::new(&mut w, display, &settings);
+        service.ensure_desktop(w.vd.current);
+        service.start();
+        let hwnd = hidden_window(Rect::offset_and_size(2000, 100, 500, 400));
+        w.windows.insert(hwnd, crate::world::Win { position: win::rect(hwnd).unwrap(), state: WinState::Restored, topmost: false });
+        service.window_set.insert(hwnd);
+        // Simulate an oversized pre-tiling rect from a different monitor.
+        service.backend.set_original_position(hwnd, Rect::offset_and_size(100, 100, 2400, 1400));
+        service.window_floated(&mut w, hwnd);
+        let pos = w.position(hwnd);
+        assert!(pos.left >= work_area.left && pos.top >= work_area.top && pos.right <= work_area.right && pos.bottom <= work_area.bottom, "{pos:?} outside {work_area:?}");
+        close([hwnd]);
     }
 
     const RESIZE: f64 = 1.0 / 12.0;

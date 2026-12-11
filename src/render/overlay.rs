@@ -35,10 +35,11 @@ fn body_top(rows: &[ToastRow], row: i32) -> i32 {
 /// well under half the height of a display.
 const MOST_ROWS: usize = 12;
 
-/// The rows under the headline in columns: one, or two (the first the longer) where there are many.
-fn columns(rows: &[ToastRow]) -> Vec<&[ToastRow]> {
+/// The rows under the headline in columns: one, or two (the first the longer) where there are many
+/// and `two_columns` is allowed.
+fn columns(rows: &[ToastRow], two_columns: bool) -> Vec<&[ToastRow]> {
     let body = rows.get(1..).unwrap_or_default();
-    if body.len() <= MOST_ROWS {
+    if !two_columns || body.len() <= MOST_ROWS {
         return vec![body];
     }
     let (first, second) = body.split_at(body.len().div_ceil(2));
@@ -47,10 +48,10 @@ fn columns(rows: &[ToastRow]) -> Vec<&[ToastRow]> {
 
 /// Where the columns of rows go across the pop-up: each one's keys and labels as wide as the widest
 /// of them, from `pad` on, two gaps apart. (Left edge, width of the keys, width of the labels.)
-fn column_places(regular: &Font, rows: &[ToastRow], pad: i32, gap: i32) -> Vec<(i32, i32, i32)> {
+fn column_places(regular: &Font, rows: &[ToastRow], pad: i32, gap: i32, two_columns: bool) -> Vec<(i32, i32, i32)> {
     let mut left = pad;
     let widest = |column: &[ToastRow], part: fn(&ToastRow) -> &String| column.iter().map(|r| measure(regular, part(r))).max().unwrap_or(0);
-    columns(rows)
+    columns(rows, two_columns)
         .into_iter()
         .map(|column| {
             let (keys, labels) = (widest(column, |r| &r.0), widest(column, |r| &r.1));
@@ -61,22 +62,39 @@ fn column_places(regular: &Font, rows: &[ToastRow], pad: i32, gap: i32) -> Vec<(
         .collect()
 }
 
-/// How large the pop-up is with these rows at this scale, its border included.
-pub fn toast_size(theme: &Theme, rows: &[ToastRow], scale: f64) -> (i32, i32) {
+fn measure_toast(theme: &Theme, rows: &[ToastRow], scale: f64, two_columns: bool) -> (i32, i32) {
     let (size, border, _) = toast_scaled(theme, scale);
     let (pad, row, gap) = toast_metrics(size);
     let regular = text_font(Some(theme), size, false);
     let headline = rows.first().map_or(0, |(_, text)| measure(&text_font(Some(theme), size, true), text));
-    let across = column_places(&regular, rows, pad, gap).last().map_or(0, |&(left, keys, labels)| left - pad + keys + if keys > 0 { gap } else { 0 } + labels);
-    let down = columns(rows).iter().map(|column| column.len()).max().unwrap_or(0) as i32;
+    let across = column_places(&regular, rows, pad, gap, two_columns).last().map_or(0, |&(left, keys, labels)| left - pad + keys + if keys > 0 { gap } else { 0 } + labels);
+    let down = columns(rows, two_columns).iter().map(|column| column.len()).max().unwrap_or(0) as i32;
     let tall = if down > 0 { body_top(rows, row) + row * down } else { row };
     (headline.max(across) + 2 * (pad + border), tall + 2 * (pad + border))
 }
 
+/// How large the pop-up is with these rows at this scale, its border included.
+#[allow(dead_code)]
+pub fn toast_size(theme: &Theme, rows: &[ToastRow], scale: f64) -> (i32, i32) {
+    toast_size_in(theme, rows, scale, None)
+}
+
+/// Like `toast_size`, collapsing two columns to one and clamping to `max_width` on narrow/portrait displays.
+pub fn toast_size_in(theme: &Theme, rows: &[ToastRow], scale: f64, max_width: Option<i32>) -> (i32, i32) {
+    let two = measure_toast(theme, rows, scale, true);
+    match max_width {
+        Some(limit) if limit > 0 && two.0 > limit => {
+            let one = measure_toast(theme, rows, scale, false);
+            (one.0.min(limit), one.1)
+        }
+        _ => two,
+    }
+}
+
 /// The pop-up in the theme's palette (or its own colours), inside its border: a line of
 /// text, and under it what can be done, with the keys in one right-aligned column and what they do
-/// in the next; in two such pairs of columns where there is much that can be done. Outside its
-/// rounded corners the canvas stays clear.
+/// in the next; in two such pairs of columns where there is much that can be done and room for both.
+/// Outside its rounded corners the canvas stays clear.
 pub fn paint_toast(canvas: &mut Canvas, theme: &Theme, rows: &[ToastRow], scale: f64) {
     let (background, foreground, edge, ..) = theme.hint();
     let (size, border, radius) = toast_scaled(theme, scale);
@@ -90,8 +108,20 @@ pub fn paint_toast(canvas: &mut Canvas, theme: &Theme, rows: &[ToastRow], scale:
     if let Some((_, headline)) = rows.first() {
         canvas.text(&bold, headline, Rect::new(pad, pad, right - pad, pad + row), OPAQUE | foreground, Align::Left, Fit::End);
     }
-    let places = column_places(&regular, rows, pad, gap);
-    for (n, (column, &(left, keys_column, _))) in columns(rows).into_iter().zip(&places).enumerate() {
+    let two_fits = measure_toast(theme, rows, scale, true).0 <= right;
+    let cols = columns(rows, two_fits);
+    let places = column_places(&regular, rows, pad, gap, two_fits);
+    // Subtle hairline between the two command columns when both fit.
+    if cols.len() == 2 && !cols[0].is_empty() {
+        let line = (scale).round().max(1.0) as i32;
+        let x = places[1].0 - gap - line / 2;
+        let top = pad + body_top(rows, row) + (2.0 * scale) as i32;
+        let col_bottom = pad + body_top(rows, row) + row * cols[0].len() as i32 - (2.0 * scale) as i32;
+        if col_bottom > top {
+            canvas.rounded(Rect::new(x, top, x + line, col_bottom), 0, 0, 0, 0x70 << 24 | theme.palette.border);
+        }
+    }
+    for (n, (column, &(left, keys_column, _))) in cols.into_iter().zip(&places).enumerate() {
         // The last column has the rest of the width.
         let end = places.get(n + 1).map_or(right - pad, |next| next.0 - 2 * gap);
         for (i, (keys, label)) in column.iter().enumerate() {
@@ -145,6 +175,22 @@ pub fn logo(size: i32, color: u32) -> Option<Canvas> {
     let mut canvas = Canvas::new(size, size)?;
     for tile in logo_tiles(size, color) {
         canvas.pixmap_mut().draw_pixmap(0, 0, tile.pixmap().as_ref(), &tiny_skia::PixmapPaint::default(), tiny_skia::Transform::identity(), None);
+    }
+    Some(canvas)
+}
+
+/// Paused variant of the tray logo: outlined hollow tiles with soft translucent fill so paused
+/// tiling is immediately distinguishable from active tiling even at 16×16 in the notification area.
+pub fn logo_paused(size: i32, color: u32) -> Option<Canvas> {
+    let units = |count: i32| count * size / 16;
+    let gap = ((size / 8) & !1).max(2);
+    let (top, left) = (units(5), (size - gap) / 2);
+    let border = (size / 12).max(1);
+    let mut canvas = Canvas::new(size, size)?;
+    let ring = 0xCC << 24 | color;
+    let fill = 0x2E << 24 | color;
+    for r in [Rect::new(0, 0, size, top), Rect::new(0, top + gap, left, size), Rect::new(left + gap, top + gap, size, size)] {
+        canvas.rounded(r, units(2).max(1), border, ring, fill);
     }
     Some(canvas)
 }
@@ -222,6 +268,10 @@ pub(crate) mod tests {
         let ((keys, labels), (more_keys, more_labels)) = (widest(&many[1..=half]), widest(&many[half + 1..]));
         let across = keys + gap + labels + 2 * gap + more_keys + gap + more_labels;
         assert_eq!((across + 2 * pad, row * (1 + half as i32) + row / 3 + 2 * pad), toast_size(&theme, &many, 1.0));
+        // On a narrow display where two columns overflow, it collapses to one column and stays within limit.
+        let limit = (across + 2 * pad) - 40;
+        let (narrow_w, narrow_h) = toast_size_in(&theme, &many, 1.0, Some(limit));
+        assert!(narrow_w <= limit && narrow_h > row * (1 + half as i32), "{narrow_w}x{narrow_h} vs limit {limit}");
     }
 
     /// The pop-up's border is as thick as the theme says, in its own colour all round, and none at all
@@ -346,7 +396,7 @@ pub(crate) mod tests {
             let r = tile(held);
             stand_in(&mut scene, Rect::offset_and_size(cursor.x - 100, cursor.y - 16, r.width(), r.height()), icon(held), TITLES[held as usize]);
             // The cards above it all, as `App::update_overlay` makes them.
-            let card = |rect: Rect, color: u32, width: i32, fill: u8, hwnd: WindowId| Frame { rect, color, width, radius: 8, fill, opacity: 255, icon: icon(hwnd) };
+            let card = |rect: Rect, color: u32, width: i32, fill: u8, hwnd: WindowId| Frame { rect, color, width, radius: 8, fill, opacity: 255, icon: icon(hwnd), scale: 1.0 };
             let others = preview.others.iter().map(|&(r, hwnd)| card(r, theme.palette.muted, 1, 40, hwnd));
             let landing = (preview.rect, held);
             let carried = preview.carried.iter().chain([&landing]).map(|&(r, hwnd)| card(r, theme.preview_border, theme.focus_border_width, 64, hwnd));
@@ -398,7 +448,7 @@ pub(crate) mod tests {
                 picture.rounded(Rect::new(0, 0, width, height), 0, 0, 0, OPAQUE | 0x707070);
                 picture.text(&text_font(Some(&theme), 14, false), &format!("{name}: drop cards and the pop-up at {scale}x; its edge at 6 and 20 px, and at none"), Rect::new(16, 8, width, 32), OPAQUE | 0xFFFFFF, Align::Left, Fit::Clip);
                 // The cards of a drop: where the window lands, and where the one it moves aside goes.
-                let card = |left: i32, color: u32, width: i32, fill: u8| Frame { rect: Rect::offset_and_size(left, 44, 256, 140), color, width, radius: 8, fill, opacity: 255, icon: own };
+                let card = |left: i32, color: u32, width: i32, fill: u8| Frame { rect: Rect::offset_and_size(left, 44, 256, 140), color, width, radius: 8, fill, opacity: 255, icon: own, scale: 1.0 };
                 paint_card(&mut picture, &card(16, theme.preview_border, theme.focus_border_width, 64), 1.0, 16, 44);
                 paint_card(&mut picture, &card(304, theme.palette.muted, 1, 40), 1.0, 304, 44);
                 // The pop-up as `show_toast` puts it on screen: what is clear outside its corners shows what is under it.

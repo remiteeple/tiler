@@ -2,6 +2,10 @@
 //! the manner of a terminal UI. Its pages, their rows and where on them the mouse is; what the rows
 //! do is the settings window's own (see `platform::ConfigWindow`).
 
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::sync::LazyLock;
+
 use super::overlay::logo_tiles;
 use super::{measure, Align, Canvas, Fit, Font, OPAQUE};
 use crate::geom::Rect;
@@ -72,8 +76,15 @@ pub const CREDIT_HELP: &str = "Opens about: the version, the license, and where 
 const VALUE_END: i32 = RIGHT - 16;
 /// Where a rule of the list says whether it is on; what it does follows.
 const RULE_ON: i32 = VALUE_END - 270;
-/// The keys that move a rule up or down the list.
+/// The keys that move a rule up or down the list, and undo.
+#[cfg(target_os = "macos")]
+pub const REORDER: &str = "cmd+\u{2191}\u{2193}";
+#[cfg(not(target_os = "macos"))]
 pub const REORDER: &str = "ctrl+\u{2191}\u{2193}";
+#[cfg(target_os = "macos")]
+pub const UNDO_KEY: &str = "cmd+z";
+#[cfg(not(target_os = "macos"))]
+pub const UNDO_KEY: &str = "ctrl+z";
 /// What the rules page says while it has none.
 const NO_RULES: &str = "No rules yet. A rule says what tiler does with the windows of an app: never tile them, open them floating, or always tile them. Click pick a window, then the window.";
 pub const ROW: i32 = 28;
@@ -105,14 +116,14 @@ pub const BOX_LEFT: i32 = LEFT + 150;
 pub const BOX_RIGHT: i32 = VALUE_END;
 
 /// What the rows about a layout or a theme as a whole are about.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Subject {
     Layout,
     Theme,
 }
 
 /// What a row edits.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Field {
     /// Nothing: the name of the section that follows.
     Heading(&'static str),
@@ -227,6 +238,9 @@ pub enum Hit {
     Display(usize),
     Grid(usize),
     Tool(Tool, Option<(usize, usize)>),
+    /// The scrollbar of a scrollable list: the track (jumps toward the click) and the draggable thumb.
+    ScrollTrack,
+    ScrollThumb,
 }
 
 /// What can be done to the grid on its page, however it is asked for (a control, the menu, a key): a
@@ -302,13 +316,15 @@ pub struct Thumb {
     pub help: String,
 }
 
-/// What the mouse holds in the picture of the grid.
+/// What the mouse holds in the settings window (grid lines/cells or the list scrollbar).
 #[derive(Clone, Copy, PartialEq)]
 pub enum Grab {
     /// The line after this column, or after this row of it.
     Line(usize, Option<usize>),
     /// A cell: where the mouse took hold of it, and whether it has been carried off yet.
     Cell(usize, usize, (i32, i32), bool),
+    /// The scrollbar thumb: vertical offset (in client pixels) from the thumb's top where it was grabbed.
+    Scroll(i32),
 }
 /// What the window procedure paints and interprets input against.
 #[derive(Default)]
@@ -344,9 +360,8 @@ pub struct View {
     pub fade: f64,
     pub clock: Clock,
     pub mouse: (i32, i32),
-    /// The next window clicked makes a new rule, and the window the eyedropper came back with.
+    /// The next window clicked makes a new rule.
     pub picking: bool,
-    pub picked: isize,
     /// The rules page shows this rule, open, in place of the list, and what it matches now under it.
     pub rule: Option<usize>,
     /// The home page: how far the tiles of the logo still have to go to their places (in hundredths of
@@ -480,12 +495,75 @@ impl View {
         self.hits.iter().rev().find(|(r, _)| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)).map(|h| h.1)
     }
 
-    /// The mouse moved while it holds something in the picture of the grid: a line goes along,
-    /// a cell is carried. False where it holds nothing.
+    /// Scrollbar geometry in scaled client pixels: `(track_top, track_height, thumb_top, thumb_height)`.
+    /// `None` when the current list fits without scrolling.
+    pub fn scrollbar_metrics(&self) -> Option<(i32, i32, i32, i32)> {
+        let visible = self.visible();
+        if self.rows.len() <= visible || visible == 0 {
+            return None;
+        }
+        let s = |v: i32| (v as f64 * self.scale).round() as i32;
+        let top = s(self.rows_top() + self.shift.round() as i32);
+        let track = s(ROW * visible as i32).max(1);
+        let max_scroll = self.rows.len().saturating_sub(visible) as f64;
+        let thumb_h = ((track as f64 * visible as f64 / self.rows.len() as f64).round() as i32).max(s(24)).min(track);
+        let fraction = (self.scroll_y / (ROW as f64 * max_scroll).max(1.0)).clamp(0.0, 1.0);
+        let thumb_top = top + ((track - thumb_h) as f64 * fraction).round() as i32;
+        Some((top, track, thumb_top, thumb_h))
+    }
+
+    /// Jumps the scroll position so the scrollbar thumb tracks a drag or track click at `y` (client pixels).
+    pub fn scroll_to_thumb_top(&mut self, thumb_top: i32, immediate: bool) {
+        let Some((top, track, _, thumb_h)) = self.scrollbar_metrics() else { return };
+        let max_scroll = self.rows.len().saturating_sub(self.visible());
+        let travel = (track - thumb_h).max(1) as f64;
+        let fraction = ((thumb_top - top) as f64 / travel).clamp(0.0, 1.0);
+        let target = (fraction * max_scroll as f64).round() as usize;
+        self.scroll = target.min(max_scroll);
+        if immediate {
+            self.scroll_y = (ROW * self.scroll as i32) as f64;
+        }
+        self.hover();
+    }
+
+    /// Starts holding a scrollbar thumb or clicking the track. Returns `true` if handled.
+    pub fn grab_scrollbar(&mut self, y: i32, hit: Hit) -> bool {
+        let Some((_, _, thumb_top, thumb_h)) = self.scrollbar_metrics() else { return false };
+        match hit {
+            Hit::ScrollThumb => {
+                self.grab = Some(Grab::Scroll(y - thumb_top));
+                true
+            }
+            Hit::ScrollTrack => {
+                self.scroll_to_thumb_top(y - thumb_h / 2, false);
+                if let Some((_, _, new_top, _)) = self.scrollbar_metrics() {
+                    self.grab = Some(Grab::Scroll(y - new_top));
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether the point `(x, y)` is over a link-like target that warrants a pointing-hand cursor.
+    pub fn is_link_hit(&self, x: i32, y: i32) -> bool {
+        match self.hit(x, y) {
+            Some(Hit::File) => true,
+            Some(Hit::Nav(ABOUT)) if self.page == HOME && y > ((FOOT - 6 - ROW - 4) as f64 * self.scale) as i32 => true,
+            Some(Hit::Row(i)) => self.rows.get(i).is_some_and(|row| row.enabled && matches!(row.value, Value::Link(_))),
+            _ => false,
+        }
+    }
+
+    /// The mouse moved while it holds something (a grid line, a grid cell, or the scrollbar thumb).
+    /// Returns false when nothing is held.
     pub fn carry(&mut self, x: i32, y: i32) -> bool {
         let Some(grab) = self.grab else { return false };
         self.mouse = (x, y);
         match (grab, self.grid) {
+            (Grab::Scroll(offset), _) => {
+                self.scroll_to_thumb_top(y - offset, true);
+            }
             (Grab::Line(column, row), Some(mut grid)) => {
                 // Where on the display the mouse is, along the way this line moves.
                 let (size, along_x) = ((self.picture.right - self.picture.left).max(1) as f64 / self.display.0.max(1) as f64, row.is_none() == self.sideways);
@@ -520,12 +598,18 @@ impl View {
         true
     }
 
-    /// The mouse let go of what it held in the picture. A line stays where it was taken to. A cell
-    /// that was carried onto another trades places with it; one that was only clicked is the chosen one.
-    pub fn let_go(&mut self, x: i32, y: i32) {
+    /// The mouse let go of what it held. Returns `true` if a grid cell or line was released.
+    pub fn let_go(&mut self, x: i32, y: i32) -> bool {
         match self.grab.take() {
-            Some(Grab::Line(..)) => self.edited = self.grid,
-            Some(Grab::Cell(column, row, _, false)) => self.selected = Some((column, row)),
+            Some(Grab::Scroll(_)) => false,
+            Some(Grab::Line(..)) => {
+                self.edited = self.grid;
+                true
+            }
+            Some(Grab::Cell(column, row, _, false)) => {
+                self.selected = Some((column, row));
+                true
+            }
             Some(Grab::Cell(column, row, ..)) => {
                 let under = |r: &Rect| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
                 let onto = self.hits.iter().find_map(|(r, hit)| match *hit {
@@ -537,8 +621,9 @@ impl View {
                     // It is still the chosen one, where it is now.
                     (self.edited, self.selected) = (Some(grid), Some(if onto.0 == column { onto } else { (onto.0, row) }));
                 }
+                true
             }
-            None => {}
+            None => false,
         }
     }
 
@@ -574,6 +659,37 @@ impl View {
         let first = if next > 0 && heading(next - 1) { next - 1 } else { next };
         self.scroll = self.scroll.clamp((next + 1).saturating_sub(self.visible()), first);
     }
+
+    /// Moves the row cursor by a full page (`dir` = -1 for PageUp, +1 for PageDown).
+    pub fn page_step(&mut self, dir: isize) {
+        let visible = self.visible();
+        if visible == 0 || self.rows.is_empty() {
+            return;
+        }
+        let step = visible.saturating_sub(2).max(1) as isize;
+        if self.cursor.is_none() {
+            self.cursor = Some(self.scroll.min(self.rows.len() - 1));
+        }
+        self.move_cursor(dir * step);
+    }
+
+    /// Moves the row cursor to the first (`end == false`, Home) or last (`end == true`, End) non-heading row.
+    pub fn jump_edge(&mut self, end: bool) {
+        if self.visible() == 0 || self.rows.is_empty() {
+            return;
+        }
+        let heading = |row: usize| matches!(self.rows.get(row), Some(Row { field: Field::Heading(_), .. }));
+        let target = if end {
+            (0..self.rows.len()).rev().find(|&i| !heading(i))
+        } else {
+            (0..self.rows.len()).find(|&i| !heading(i))
+        };
+        if let Some(target) = target {
+            (self.cursor, self.notice) = (Some(target), false);
+            let first = if target > 0 && heading(target - 1) { target - 1 } else { target };
+            self.scroll = if end { self.rows.len().saturating_sub(self.visible()) } else { first.min(self.rows.len().saturating_sub(self.visible())) };
+        }
+    }
 }
 /// Where a page is named on the left: home is first in the list (the tour is part of it), the others
 /// follow, about is at the foot, and what the search found is by its box.
@@ -597,8 +713,8 @@ pub fn legend(view: &View) -> Vec<(&'static str, &'static str)> {
         WELCOME => vec![usual[0], usual[1], usual[2], usual[4]],
         KEYS => vec![usual[0], ("enter", "set keys"), ("\u{2190}\u{2192}", "direct"), ("del", "clear"), usual[3], usual[4]],
         RULES if view.rule.is_some() => vec![usual[0], usual[1], usual[2], (REORDER, "reorder"), ("del", "remove"), ("esc", "back")],
-        RULES => vec![usual[0], usual[1], ("enter", "open"), ("space", "on / off"), (REORDER, "reorder"), ("del", "remove"), ("ctrl+z", "undo"), usual[3], usual[4]],
-        GRID => vec![usual[0], usual[1], ("enter", "menu"), ("del", "delete"), ("ctrl+z", "undo"), usual[3], usual[4]],
+        RULES => vec![usual[0], usual[1], ("enter", "open"), ("space", "on / off"), (REORDER, "reorder"), ("del", "remove"), (UNDO_KEY, "undo"), usual[3], usual[4]],
+        GRID => vec![usual[0], usual[1], ("enter", "menu"), ("del", "delete"), (UNDO_KEY, "undo"), usual[3], usual[4]],
         _ => usual.to_vec(),
     }
 }
@@ -608,6 +724,14 @@ pub fn legend(view: &View) -> Vec<(&'static str, &'static str)> {
 const RESET_LABELS: [&str; 2] = ["reset all settings", "click again to reset"];
 /// What a row of keys says while it waits for the new ones.
 const PRESS: &str = "press the new keys\u{2026}";
+
+/// Cached set of lower-case key names so painting key caps never allocates or scans 256 keys per frame.
+static KEY_LABELS: LazyLock<HashSet<String>> = LazyLock::new(|| (0..=255).map(|key| keys::key_label(key).to_lowercase()).collect());
+
+thread_local! {
+    /// Cached rasterized hero logo tiles (`(size, accent, tiles)`) so the home/tour glide animates cheaply.
+    static HERO_TILES: RefCell<Option<(i32, u32, Vec<Canvas>)>> = const { RefCell::new(None) };
+}
 
 /// Paints the window as `view` has it, and notes where what can be clicked is.
 pub fn paint(view: &mut View, canvas: &mut Canvas) {
@@ -666,8 +790,7 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
     };
     // Keys as caps, as they are on a keyboard, and what the mouse does as it is said: how wide all of
     // it is, and the same drawn from `x` in the row at `y`.
-    let key_names: Vec<String> = (0..=255).map(|key| keys::key_label(key).to_lowercase()).collect();
-    let is_key = |part: &str| key_names.iter().any(|name| name == part);
+    let is_key = |part: &str| KEY_LABELS.contains(part);
     let width = |part: &str| measure(part) + if is_key(part) { s(16) } else { 0 };
     let (plus, cap_gap) = (measure("+"), s(6));
     let caps_width = |keys: &str| keys.split(" + ").map(|part| width(part) + plus + 2 * cap_gap).sum::<i32>() - plus - 2 * cap_gap;
@@ -803,10 +926,15 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
             Value::Typed => canvas.rounded(rect(BOX_LEFT - 8, y + 2, BOX_RIGHT + 8, y + ROW - 2), s(5), line, ink(rule()), ink(surface())),
         }
     }
-    if view.rows.len() > visible {
-        let (track, count) = (ROW * visible as i32, view.rows.len() as i32);
-        let thumb = rect(RIGHT + 18, top + track * scrolled / (ROW * count), RIGHT + 21, top + track * (scrolled + ROW * visible as i32) / (ROW * count));
-        canvas.rounded(thumb, line, 0, 0, ink(dim()));
+    if let Some((track_top, track_h, thumb_top, thumb_h)) = view.scrollbar_metrics() {
+        let track_hit = Rect::new(s(RIGHT + 14), track_top, s(RIGHT + 26), track_top + track_h);
+        let thumb_hit = Rect::new(s(RIGHT + 14), thumb_top, s(RIGHT + 26), thumb_top + thumb_h);
+        let dragging = matches!(view.grab, Some(Grab::Scroll(_)));
+        let hot = dragging || over(&thumb_hit);
+        let thumb_draw = Rect::new(s(RIGHT + if hot { 17 } else { 18 }), thumb_top, s(RIGHT + if hot { 22 } else { 21 }), thumb_top + thumb_h);
+        canvas.rounded(thumb_draw, s(2).max(line), 0, 0, ink(if dragging { accent() } else if hot { muted() } else { dim() }));
+        hits.push((track_hit, Hit::ScrollTrack));
+        hits.push((thumb_hit, Hit::ScrollThumb));
     }
 
     // Rows on their way into view or out of it are cut off where the list ends: what is above and
@@ -820,11 +948,18 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
     // Home, and the tour where it starts: the logo, the name and what tiler does.
     if view.page == HOME || view.page == WELCOME && view.step == 0 {
         // The logo, large, its tiles gliding into place as the page opens, as windows do when they are tiled.
-        let (size, apart) = (s(HERO), view.apart / 100.0);
-        for (tile, (x, y)) in logo_tiles(size, accent()).iter().zip(SCATTER) {
-            let at = |from: i32, by: f64| from + (by * apart * size as f64).round() as i32;
-            canvas.image(tile.pixmap(), at(s(LEFT), x), at(s(TOP + 8 + dy), y), size, level);
-        }
+        let (size, apart, color) = (s(HERO), view.apart / 100.0, accent());
+        HERO_TILES.with_borrow_mut(|cached| {
+            if !matches!(cached, Some((s, c, _)) if *s == size && *c == color) {
+                *cached = Some((size, color, logo_tiles(size, color)));
+            }
+            if let Some((_, _, tiles)) = cached.as_ref() {
+                for (tile, (x, y)) in tiles.iter().zip(SCATTER) {
+                    let at = |from: i32, by: f64| from + (by * apart * size as f64).round() as i32;
+                    canvas.image(tile.pixmap(), at(s(LEFT), x), at(s(TOP + 8 + dy), y), size, level);
+                }
+            }
+        });
         // Beside it, the name and what tiler does.
         let (beside, name) = (LEFT + HERO + 24, Font { size: (40.0 * scale).round() as f32, ..bold.clone() });
         canvas.text(&name, "tiler", rect(beside, TOP + 4 + dy, RIGHT, TOP + 56 + dy), ink(text()), Align::Left, Fit::Clip);
@@ -1058,7 +1193,11 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                     }
                 }
                 for cell in &view.cells {
-                    hits.push((on(&cell.rect), Hit::Cell(cell.column, cell.row)));
+                    let r = on(&cell.rect);
+                    if hovered == Some((cell.column, cell.row)) && pointed.is_none() {
+                        pointed = Some("Click to select, drag onto another cell to swap, or right-click for more.".into());
+                    }
+                    hits.push((r, Hit::Cell(cell.column, cell.row)));
                 }
                 // The lines between the columns and between the rows of a column, above the cells they run between.
                 let cell = |column: usize, row: usize| view.cells.iter().find(|cell| (cell.column, cell.row) == (column, row)).map(|cell| on(&cell.rect));
@@ -1079,6 +1218,7 @@ pub fn paint(view: &mut View, canvas: &mut Canvas) {
                         if view.grab == Some(Grab::Line(column, row)) || view.grab.is_none() && over(&r) {
                             let along_x = row.is_none() == view.sideways;
                             canvas.rounded(if along_x { Rect { left: r.left + grip - line, right: r.left + grip + line, ..r } } else { Rect { top: r.top + grip - line, bottom: r.top + grip + line, ..r } }, line, 0, 0, ink(accent()));
+                            pointed = Some("Drag to resize. Snaps to halves, thirds, and quarters.".into());
                         }
                         hits.push((r, Hit::Line(column, row)));
                     }

@@ -6,6 +6,7 @@
 #![cfg_attr(not(windows), allow(dead_code))]
 
 mod app;
+mod config;
 mod flex;
 mod geom;
 mod grid;
@@ -55,7 +56,7 @@ fn main() {
         }
         return;
     }
-    if settings::administrator_mode().exists() && platform::elevate() {
+    if platform::CAPABILITIES.elevation && settings::administrator_mode().exists() && platform::elevate() {
         return;
     }
     log::init(has("-v"));
@@ -64,8 +65,7 @@ fn main() {
     layout::keep_old_files();
     platform::run(app::App::new);
     if app::RESTART.load(std::sync::atomic::Ordering::Relaxed) {
-        // Through the shell, which starts us without administrator rights whether or not we have them now.
-        platform::open_path(&std::env::current_exe().unwrap_or_default());
+        platform::restart_self();
     }
 }
 

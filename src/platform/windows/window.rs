@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows_sys::core::BOOL;
 use windows_sys::Win32::Foundation::*;
@@ -121,10 +122,31 @@ fn ex_style(hwnd: WindowId) -> u32 {
 }
 
 pub fn class_name(hwnd: WindowId) -> String {
+    cached(hwnd, |c| &mut c.class_name, || raw_class_name(hwnd))
+}
+
+fn raw_class_name(hwnd: WindowId) -> String {
     let mut buf = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd as HWND, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
+
+/// Windows shell surfaces and tiler's own UI windows that should never be tracked or tiled.
+const IGNORED_CLASSES: &[&str] = &[
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+    "ForegroundStaging",
+    "MultitaskingViewFrame",
+    "TaskListThumbnailWnd",
+    "TilerSettings",
+    "TilerOverlay",
+    "TilerMessageWindow",
+    "TilerPicker",
+];
 
 fn cloaked(hwnd: WindowId) -> u32 {
     let mut value = 0u32;
@@ -143,17 +165,26 @@ pub fn is_top_level_visible(hwnd: WindowId, vd: &Desktops) -> bool {
         return false;
     }
     let ex = ex_style(hwnd);
-    if ex & WS_EX_TOOLWINDOW != 0 {
+    if ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) != 0 {
         return false;
     }
     let looks_like_app = ex & (WS_EX_APPWINDOW | WS_EX_WINDOWEDGE | WS_EX_ACCEPTFILES) != 0 || ex == WS_EX_TOPMOST || ex == 0;
-    looks_like_app
-        && match cloaked(hwnd) {
-            0 => true,
-            // Cloaked by the shell: still "visible" if that is only because it lives on another virtual desktop.
-            DWM_CLOAKED_SHELL => !vd.is_on_current(hwnd),
-            _ => false,
-        }
+    if !looks_like_app {
+        return false;
+    }
+    if IGNORED_CLASSES.contains(&class_name(hwnd).as_str()) {
+        return false;
+    }
+    // Skip zero-sized invisible helper windows (unless minimized, where GetWindowRect may be offscreen).
+    if unsafe { IsIconic(hwnd as HWND) } == 0 && rect(hwnd).is_some_and(|r| r.width() <= 0 || r.height() <= 0) {
+        return false;
+    }
+    match cloaked(hwnd) {
+        0 => true,
+        // Cloaked by the shell: still "visible" if that is only because it lives on another virtual desktop.
+        DWM_CLOAKED_SHELL => !vd.is_on_current(hwnd),
+        _ => false,
+    }
 }
 
 /// A window that belongs to another one and has no taskbar button of its own: a dialog, a tool
@@ -175,11 +206,13 @@ pub fn configuration(hwnd: WindowId, displays: &[Display]) -> Option<(Rect, WinS
         x if x == SW_SHOWMINIMIZED => WinState::Minimized,
         _ => WinState::Restored,
     };
-    // E.g. a browser in fullscreen
+    // E.g. a browser or game in fullscreen. When the taskbar is auto-hidden (`work_area == bounds`),
+    // a normal titled window tiled full-screen with 0px padding must not be mistaken for fullscreen.
     let close = |a: Rect, b: Rect| {
         (a.left - b.left).abs() <= 2 && (a.top - b.top).abs() <= 2 && (a.right - b.right).abs() <= 2 && (a.bottom - b.bottom).abs() <= 2
     };
-    if state == WinState::Restored && displays.iter().any(|d| close(d.bounds, position)) {
+    let borderless = style(hwnd) & WS_CAPTION == 0;
+    if state == WinState::Restored && displays.iter().any(|d| close(d.bounds, position) && (borderless || !close(d.work_area, d.bounds))) {
         state = WinState::Maximized;
     }
     Some((position, state, ex_style(hwnd) & WS_EX_TOPMOST != 0))
@@ -285,6 +318,8 @@ pub(super) struct Cached {
     // These never change during a window's life:
     can_access: Option<bool>,
     process_name: Option<String>,
+    class_name: Option<String>,
+    is_game: Option<bool>,
     /// The small icon and the large one, as pictures.
     icon: Option<Option<Rc<Pixmap>>>,
     big_icon: Option<Option<Rc<Pixmap>>>,
@@ -350,7 +385,7 @@ pub fn revalidate(hwnd: WindowId, pins: bool) {
             if e.style.is_some_and(|before| before != now) {
                 e.clear();
             }
-            (e.style, e.margins) = (Some(now), None);
+            e.style = Some(now);
             if pins {
                 e.pinned = None;
             }
@@ -363,7 +398,7 @@ pub fn forget(hwnd: WindowId) {
 }
 
 /// Whether the window is one of ours.
-pub(super) fn is_own(hwnd: WindowId) -> bool {
+pub fn is_own(hwnd: WindowId) -> bool {
     process_id(hwnd) == unsafe { GetCurrentProcessId() }
 }
 
@@ -460,13 +495,28 @@ const NOT_GAMES: &[&str] = &["\\epic games\\launcher\\", "\\riot games\\riot cli
 /// Steam's own window is made with a library games use (its class is SDL_app), and is no game.
 const LAUNCHERS: &[&str] = &["\\steamwebhelper.exe", "\\steam.exe"];
 
+thread_local! {
+    /// Cached Windows GameConfigStore executable paths, refreshed at most once a minute.
+    static KNOWN_GAMES: RefCell<Option<(Instant, HashSet<String>)>> = const { RefCell::new(None) };
+}
+
 /// A game or a program that renders in 3D, as far as can be told from outside: by the class of its
 /// window, by the folder its executable is in, or because Windows itself has it down as a game.
 pub fn is_game(hwnd: WindowId) -> bool {
-    looks_like_game(&class_name(hwnd), &exe_path(hwnd), &known_games())
+    cached(hwnd, |c| &mut c.is_game, || {
+        let class = class_name(hwnd);
+        let path = exe_path(hwnd);
+        KNOWN_GAMES.with_borrow_mut(|slot| {
+            let stale = slot.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_secs(60));
+            if stale {
+                *slot = Some((Instant::now(), known_games()));
+            }
+            looks_like_game(&class, &path, &slot.as_ref().unwrap().1)
+        })
+    })
 }
 
-fn looks_like_game(class: &str, path: &str, known: &[String]) -> bool {
+fn looks_like_game(class: &str, path: &str, known: &HashSet<String>) -> bool {
     let path = path.to_lowercase();
     // The class of a window is proof on its own: Java opens a game's window with LWJGL or GLFW.
     let game = GAME_CLASSES.contains(&class) || !NOT_GAMES.iter().any(|part| path.contains(part)) && (GAME_FOLDERS.iter().any(|folder| path.contains(folder)) || known.contains(&path));
@@ -474,8 +524,8 @@ fn looks_like_game(class: &str, path: &str, known: &[String]) -> bool {
 }
 
 /// The executables Windows has noted as games, for the Game Bar and Game Mode: full paths in lower case.
-fn known_games() -> Vec<String> {
-    let mut games = Vec::new();
+fn known_games() -> HashSet<String> {
+    let mut games = HashSet::new();
     unsafe {
         let mut children = null_mut();
         if RegOpenKeyExW(HKEY_CURRENT_USER, wide("System\\GameConfigStore\\Children").as_ptr(), 0, KEY_READ, &mut children) != 0 {
@@ -489,7 +539,7 @@ fn known_games() -> Vec<String> {
             let (mut path, mut size) = ([0u16; 1024], 2048u32);
             if RegGetValueW(children, name.as_ptr(), wide("MatchedExeFullPath").as_ptr(), RRF_RT_REG_SZ, null_mut(), path.as_mut_ptr() as *mut _, &mut size) == 0 {
                 let end = path.iter().position(|&c| c == 0).unwrap_or(path.len());
-                games.push(String::from_utf16_lossy(&path[..end]).to_lowercase());
+                games.insert(String::from_utf16_lossy(&path[..end]).to_lowercase());
             }
         }
         RegCloseKey(children);
@@ -720,12 +770,17 @@ pub fn force_activate(hwnd: WindowId) -> bool {
         }
         let mut focused = SetForegroundWindow(hwnd as HWND) != 0;
         if !focused {
-            // Simulate two Alt keypresses to disable the lock.
-            let key = |flags| INPUT {
+            BringWindowToTop(hwnd as HWND);
+            focused = SetForegroundWindow(hwnd as HWND) != 0;
+        }
+        if !focused {
+            // Left Alt masked with unassigned VK 0xE8 unlocks SetForegroundWindow without triggering
+            // app menu bars or synthesizing Right Alt / AltGr on European keyboard layouts.
+            let key = |vk: u16, flags: u32| INPUT {
                 r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_MENU, wScan: 0, dwFlags: KEYEVENTF_EXTENDEDKEY | flags, time: 0, dwExtraInfo: OWN_INPUT } },
+                Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: OWN_INPUT } },
             };
-            let inputs = [key(0), key(KEYEVENTF_KEYUP), key(0), key(KEYEVENTF_KEYUP)];
+            let inputs = [key(VK_MENU, 0), key(0xE8, 0), key(0xE8, KEYEVENTF_KEYUP), key(VK_MENU, KEYEVENTF_KEYUP)];
             SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32);
             focused = SetForegroundWindow(hwnd as HWND) != 0;
         }
@@ -777,18 +832,19 @@ mod tests {
 
     #[test]
     fn games_are_told_by_window_class_folder_or_windows() {
-        let known = [r"d:\elsewhere\game.exe".to_string(), r"c:\windows\system32\perfmon.exe".to_string(), r"c:\java\bin\javaw.exe".to_string()];
-        assert!(looks_like_game("UnityWndClass", r"C:\Tools\thing.exe", &[]));
-        assert!(looks_like_game("SomeClassOfItsOwn", r"D:\SteamLibrary\steamapps\common\Game\bin\game.exe", &[]));
+        let empty = HashSet::new();
+        let known: HashSet<String> = [r"d:\elsewhere\game.exe".to_string(), r"c:\windows\system32\perfmon.exe".to_string(), r"c:\java\bin\javaw.exe".to_string()].into_iter().collect();
+        assert!(looks_like_game("UnityWndClass", r"C:\Tools\thing.exe", &empty));
+        assert!(looks_like_game("SomeClassOfItsOwn", r"D:\SteamLibrary\steamapps\common\Game\bin\game.exe", &empty));
         assert!(looks_like_game("SomeClassOfItsOwn", r"D:\Elsewhere\Game.exe", &known));
         // A launcher is not a game, nor is everything Windows took for one; a Java game is told by its window.
-        assert!(!looks_like_game("Chrome_WidgetWin_1", r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe", &[]));
+        assert!(!looks_like_game("Chrome_WidgetWin_1", r"C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe", &empty));
         assert!(!looks_like_game("MMCMainFrame", r"C:\Windows\System32\perfmon.exe", &known));
         assert!(!looks_like_game("SunAwtFrame", r"C:\Java\bin\javaw.exe", &known) && looks_like_game("GLFW30", r"C:\Java\bin\javaw.exe", &known));
         assert!(!looks_like_game("Chrome_WidgetWin_1", r"C:\Program Files\Google\Chrome\Application\chrome.exe", &known));
         assert!(!looks_like_game("", "", &known));
         // Steam itself: its window is of a class that games have.
-        assert!(!looks_like_game("SDL_app", r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe", &[]) && looks_like_game("SDL_app", r"D:\Games\thing.exe", &[]));
+        assert!(!looks_like_game("SDL_app", r"C:\Program Files (x86)\Steam\bin\cef\cef.win7x64\steamwebhelper.exe", &empty) && looks_like_game("SDL_app", r"D:\Games\thing.exe", &empty));
     }
     /// A window whose program is busy for a while (here half a second, far short of what makes the
     /// system call it hung) holds up neither the update nor the windows that answer: it is moved by
